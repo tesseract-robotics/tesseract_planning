@@ -138,9 +138,11 @@ public:
   /**
    * @brief Generates a time-optimal trajectory
    * @param path Path that will be parameterized
-   * @param max_velocity Maximum velocity per joint
-   * @param max_acceleration Maximum acceleration per joint
+   * @param max_velocity Maximum velocity per joint, one per path dimension
+   * @param max_acceleration Maximum acceleration per joint, one per path dimension
    * @param time_step Time step used when integrating forward and backward
+   * @details The trajectory is invalid if the time step is not positive, a limit's size is not the path's dimension,
+   * the path velocity stalls at zero with zero acceleration, or the duration is not finite
    * @bug A negative path velocity error will occur if the path contains points that are close to but not equal to the
    * start or end point. A workaround (implemented in TimeOptimalTrajectoryGeneration::computeTimesteps) is to append an
    * extra joint that increments such that no point is ever repeated. See
