@@ -100,8 +100,13 @@ protected:
   void expectComputeError(const std::function<void(TimeOptimalTrajectoryGenerationCompositeProfile&)>& change,
                           const std::string& expected) const;
 
-  /** @brief Run compute on the program with the override profile, for the fixture's manipulator */
-  bool computeWithOverrideProfile(CompositeInstruction& program) const;
+  /** @brief Run compute on the program with profile, or else the override profile, for the fixture's manipulator */
+  bool computeWithOverrideProfile(CompositeInstruction& program,
+                                  TimeOptimalTrajectoryGenerationCompositeProfile::Ptr profile = nullptr) const;
+
+  /** @brief Time positions through compute, expecting success, increasing times and motion within the limits */
+  CompositeInstruction runWithinLimits(const std::vector<Eigen::VectorXd>& positions,
+                                       const TimeOptimalTrajectoryGenerationCompositeProfile::Ptr& profile) const;
 };
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, test1)  // NOLINT
@@ -303,8 +308,6 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, testLargeAccel)  // NOLINT
   }
 }
 
-// Caues the issue below. Workaround is applied when using computeTimestamps interface like in
-// testCommandLanguageInterface https://github.com/ros-industrial-consortium/tesseract_planning/issues/27
 TEST_F(TimeOptimalTrajectoryGenerationUnit, coreRejectsAReversal)  // NOLINT
 {
   // The second waypoint turns the path back towards the first
@@ -401,6 +404,10 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, testCommandLanguageInterface)  // NO
   EXPECT_TRUE(solver.compute(program, *env_, profiles));
   test_suite::expectTimesStrictlyIncreasing(program);
   test_suite::expectVelocitiesWithinLimits(program, profile->velocity_limits.col(1));
+  test_suite::expectAccelerationsWithinLimits(program, profile->acceleration_limits.col(1));
+
+  // The second waypoint turns the path back, so the motion stops there
+  EXPECT_TRUE(program[1].as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getVelocity().isZero(0.0));
 
   // Error
   std::string empty_name;
@@ -461,6 +468,7 @@ void runTrajectoryContainerInterfaceTest(const std::string& name,
   EXPECT_TRUE(solver.compute(program, env, profiles));
   test_suite::expectTimesStrictlyIncreasing(program);
   test_suite::expectVelocitiesWithinLimits(program, profile->velocity_limits.col(1));
+  test_suite::expectAccelerationsWithinLimits(program, profile->acceleration_limits.col(1));
   ASSERT_LT(program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime(), 5.0);
 }
 
@@ -513,11 +521,13 @@ void TimeOptimalTrajectoryGenerationUnit::expectComputeError(
   EXPECT_NE(message.find(expected), std::string::npos) << "expected '" << expected << "', got '" << message << "'";
 }
 
-bool TimeOptimalTrajectoryGenerationUnit::computeWithOverrideProfile(CompositeInstruction& program) const
+bool TimeOptimalTrajectoryGenerationUnit::computeWithOverrideProfile(
+    CompositeInstruction& program,
+    TimeOptimalTrajectoryGenerationCompositeProfile::Ptr profile) const
 {
   program.setManipulatorInfo(manip_);
   tesseract::common::ProfileDictionary profiles;
-  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createOverrideProfile());
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile ? std::move(profile) : createOverrideProfile());
   const TimeOptimalTrajectoryGeneration solver(name_);
   return solver.compute(program, *env_, profiles);
 }
@@ -545,15 +555,14 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, nonPositivePathToleranceIsRejected) 
     expectComputeError([path_tolerance](auto& p) { p.path_tolerance = path_tolerance; }, "path tolerance");
 }
 
-TEST_F(TimeOptimalTrajectoryGenerationUnit, minAngleChangeMustBeFiniteAndNotNegative)  // NOLINT
+TEST_F(TimeOptimalTrajectoryGenerationUnit, minAngleChangeHasAFloor)  // NOLINT
 {
   for (double min_angle_change :
-       { -0.001, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN() })
+       { 0.0, -0.001, 1e-6, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN() })
     expectComputeError([min_angle_change](auto& p) { p.min_angle_change = min_angle_change; }, "min angle change");
 
-  // Zero merges only exact duplicates
   auto profile = createOverrideProfile();
-  profile->min_angle_change = 0.0;
+  profile->min_angle_change = 1e-5;
   EXPECT_EQ(computeErrorMessage(name_, *env_, manip_, profile), "");
 }
 
@@ -1434,6 +1443,38 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, assignDataEndsAtTheDuration)  // NOL
   EXPECT_TRUE(last.getVelocity().isZero(0.0));
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, assignDataWritesTheWaypointsJoints)  // NOLINT
+{
+  // A third joint, appended so that the path does not turn back, is timed but not written
+  const Path path({ Eigen::Vector3d(0, 0, 1), Eigen::Vector3d(1, 0, 2), Eigen::Vector3d(0, 0, 3) }, 0.1);
+  const Trajectory trajectory(path, Eigen::Vector3d::Ones(), Eigen::Vector3d::Ones());
+  ASSERT_TRUE(trajectory.isValid());
+  const auto states = trajectory.getPointStates();
+  ASSERT_TRUE(states.has_value());
+
+  CompositeInstruction program;
+  for (const Eigen::Vector2d& q : { Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(0, 0) })
+    program.push_back(MoveInstruction(StateWaypoint({ "a", "b" }, q), MoveInstructionType::FREESPACE));
+  auto flattened = program.flatten(moveFilter);
+  InstructionsTrajectory waypoints(flattened);
+  ASSERT_TRUE(trajectory.assignData(waypoints, { 0, 1, 2 }));
+  for (Eigen::Index i = 0; i < 3; ++i)
+  {
+    ASSERT_EQ(waypoints.getVelocity(i).size(), 2);
+    ASSERT_EQ(waypoints.getAcceleration(i).size(), 2);
+    EXPECT_EQ(waypoints.getVelocity(i), (*states)[static_cast<std::size_t>(i)].velocity.head(2));
+    EXPECT_EQ(waypoints.getAcceleration(i), (*states)[static_cast<std::size_t>(i)].acceleration.head(2));
+  }
+
+  // A path with fewer joints than the waypoints writes nothing
+  const Path short_path({ Eigen::VectorXd::Zero(1), Eigen::VectorXd::Ones(1), Eigen::VectorXd::Constant(1, 2) }, 0.1);
+  const Trajectory short_trajectory(short_path, Eigen::VectorXd::Ones(1), Eigen::VectorXd::Ones(1));
+  ASSERT_TRUE(short_trajectory.isValid());
+  const CompositeInstruction before = program;
+  EXPECT_FALSE(short_trajectory.assignData(waypoints, { 0, 1, 2 }));
+  EXPECT_EQ(program, before);
+}
+
 TEST_F(TimeOptimalTrajectoryGenerationUnit, hugeVelocityLimitsLeaveOnlyTheAccelerationLimits)  // NOLINT
 {
   // A velocity limit far above what the acceleration limits allow does not bind, so the trajectory takes as long as
@@ -2043,6 +2084,114 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassCrossingTheLimitCurveAtA
   const Eigen::Vector4d max_acceleration(
       0.44328089824454459, 1.0310807118357996, 1.1691159653097756, 0.35654289255310595);
   expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.001 } });
+}
+
+namespace
+{
+CompositeInstruction programOf(const std::vector<Eigen::VectorXd>& positions)
+{
+  CompositeInstruction program;
+  for (const auto& q : positions)
+    program.push_back(
+        MoveInstruction(StateWaypoint({ "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6" }, q),
+                        MoveInstructionType::FREESPACE));
+  return program;
+}
+
+Eigen::VectorXd joints(double q1, double q2 = 0, double q3 = 0)
+{
+  return (Eigen::VectorXd(6) << q1, q2, q3, 0, 0, 0).finished();
+}
+
+const StateWaypointPoly& waypointAt(const CompositeInstruction& program, std::size_t i)
+{
+  return program.flatten(moveFilter)[i].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+}
+
+}  // namespace
+
+CompositeInstruction TimeOptimalTrajectoryGenerationUnit::runWithinLimits(
+    const std::vector<Eigen::VectorXd>& positions,
+    const TimeOptimalTrajectoryGenerationCompositeProfile::Ptr& profile) const
+{
+  CompositeInstruction program = programOf(positions);
+  EXPECT_TRUE(computeWithOverrideProfile(program, profile));
+  test_suite::expectTimesStrictlyIncreasing(program);
+  test_suite::expectVelocitiesWithinLimits(program, Eigen::VectorXd::Ones(6));
+  test_suite::expectAccelerationsWithinLimits(program, Eigen::VectorXd::Ones(6));
+  return program;
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, reversalsAreTimedWithAStop)  // NOLINT
+{
+  const auto profile = createOverrideProfile();
+  const auto run = [&](const std::vector<Eigen::VectorXd>& positions) { return runWithinLimits(positions, profile); };
+  const auto leg = [&](const Eigen::VectorXd& from, const Eigen::VectorXd& to) {
+    return Trajectory(Path({ from, to }, profile->path_tolerance), Eigen::VectorXd::Ones(6), Eigen::VectorXd::Ones(6))
+        .getDuration();
+  };
+
+  // Out and back, on one joint and on three: the turn is passed at rest, after the motion out
+  for (const Eigen::VectorXd& out : { joints(1), joints(1, -0.5, 0.25) })
+  {
+    const CompositeInstruction program = run({ joints(0), out, joints(0) });
+    const auto& turn = waypointAt(program, 1);
+    EXPECT_TRUE(turn.getVelocity().isZero(0.0));
+    expectSameBits(turn.getTime(), leg(joints(0), out));
+  }
+
+  // Several turns in a row, each after the legs before it
+  const CompositeInstruction back_and_forth = run({ joints(0), joints(1), joints(0), joints(1) });
+  EXPECT_TRUE(waypointAt(back_and_forth, 1).getVelocity().isZero(0.0));
+  EXPECT_TRUE(waypointAt(back_and_forth, 2).getVelocity().isZero(0.0));
+  expectSameBits(waypointAt(back_and_forth, 2).getTime(), leg(joints(0), joints(1)) + leg(joints(1), joints(0)));
+
+  // Turns among collinear waypoints, which go straight on
+  const CompositeInstruction mixed = run({ joints(0), joints(0.5), joints(1), joints(0.5), joints(0), joints(0.5) });
+  EXPECT_GT(waypointAt(mixed, 1).getVelocity().norm(), 0.0);
+  EXPECT_TRUE(waypointAt(mixed, 2).getVelocity().isZero(0.0));
+  EXPECT_GT(waypointAt(mixed, 3).getVelocity().norm(), 0.0);
+  EXPECT_TRUE(waypointAt(mixed, 4).getVelocity().isZero(0.0));
+
+  // A turn next to the final run, which moves the last point onto the goal
+  const CompositeInstruction near_goal = run({ joints(0), joints(1), joints(0), joints(0.0005) });
+  ASSERT_EQ(near_goal.size(), 3);
+  EXPECT_TRUE(waypointAt(near_goal, 1).getVelocity().isZero(0.0));
+
+  // A goal a hair away from the start, within min_angle_change, still timed
+  const CompositeInstruction hair = run({ joints(0), joints(1e-12) });
+  ASSERT_EQ(hair.size(), 2);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, sharpCornersBlendOrStop)  // NOLINT
+{
+  auto profile = createOverrideProfile();
+  const auto run = [&](const std::vector<Eigen::VectorXd>& positions) { return runWithinLimits(positions, profile); };
+
+  // A sharp corner on long segments still blends, so the motion goes on through it
+  const CompositeInstruction blended = run({ joints(0), joints(1), joints(0, 0.15) });
+  EXPECT_GT(waypointAt(blended, 1).getVelocity().norm(), 0.0);
+
+  // The same corner on segments too short for a blend the integration resolves stops instead
+  const CompositeInstruction stopped = run({ joints(0), joints(0.002), joints(0, 0.0003) });
+  EXPECT_TRUE(waypointAt(stopped, 1).getVelocity().isZero(0.0));
+
+  // Just short of a reversal: a turn of pi - 0.006, blended on long segments, stopped on short ones
+  const double turn = M_PI - 0.006;
+  const Eigen::VectorXd back = joints(std::cos(turn), std::sin(turn));
+  EXPECT_GT(waypointAt(run({ joints(0), joints(1), joints(1) + back }), 1).getVelocity().norm(), 0.0);
+  EXPECT_TRUE(waypointAt(run({ joints(0), joints(0.01), joints(0.01) + (0.01 * back) }), 1).getVelocity().isZero(0.0));
+
+  // Straight on, and nearly straight on, at deflections from 1e-6 to 1e-3 rad
+  for (double deflection : { 0.0, 1e-6, 1e-5, 1e-4, 1e-3 })
+    run({ joints(0), joints(0.5), joints(1.0, 0.5 * deflection) });
+
+  // A dense path, with segments shorter than the integration's switching-point scan
+  profile->min_angle_change = 1e-5;
+  std::vector<Eigen::VectorXd> dense;
+  for (int i = 0; i <= 600; ++i)
+    dense.push_back(joints(0.3 * std::sin(i * 0.0015), 0.3 * (1.0 - std::cos(i * 0.0015)), 0.0002 * i));
+  run(dense);
 }
 
 int main(int argc, char** argv)
