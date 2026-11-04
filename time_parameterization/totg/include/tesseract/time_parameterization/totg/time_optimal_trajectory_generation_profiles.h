@@ -84,6 +84,26 @@ struct TimeOptimalTrajectoryGenerationCompositeProfile : public tesseract::commo
    */
   double min_angle_change{ 0.001 };
 
+  /**
+   * @brief Start at the first waypoint's velocity instead of at rest
+   * @details The velocity must be within the scaled velocity limits and point forward along the path's first segment:
+   * its part across it at most 1e-9 plus 1e-3 times its part along it. The motion starts at the part along it, capped
+   * where it would exceed a joint's limit along the segment, and that is written back to the first waypoint. compute
+   * fails otherwise, as it does when the path leaves no room to slow down. A zero or empty velocity starts at rest; one
+   * measured at rest must be zeroed, as any other must point along the path. Default: false
+   */
+  bool use_start_velocity{ false };
+
+  /**
+   * @brief End at the last waypoint's velocity instead of at rest
+   * @details The velocity must be within the scaled velocity limits and point forward along the path's last segment:
+   * its part across it at most 1e-9 plus 1e-3 times its part along it. The motion ends at the part along it, capped
+   * where it would exceed a joint's limit along the segment, and that is written to the last waypoint kept. compute
+   * fails otherwise, as it does when the end velocity is out of reach. A zero or empty velocity ends at rest; one
+   * measured at rest must be zeroed, as any other must point along the path. Default: false
+   */
+  bool use_end_velocity{ false };
+
   bool operator==(const TimeOptimalTrajectoryGenerationCompositeProfile& rhs) const;
   bool operator!=(const TimeOptimalTrajectoryGenerationCompositeProfile& rhs) const;
 };
