@@ -305,28 +305,24 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, testLargeAccel)  // NOLINT
 
 // Caues the issue below. Workaround is applied when using computeTimestamps interface like in
 // testCommandLanguageInterface https://github.com/ros-industrial-consortium/tesseract_planning/issues/27
-// TEST(time_optimal_trajectory_generation, test_return_home)
-//{
-//  Eigen::VectorXd waypoint(6);
-//  std::list<Eigen::VectorXd> waypoints;
+TEST_F(TimeOptimalTrajectoryGenerationUnit, coreRejectsAReversal)  // NOLINT
+{
+  // The second waypoint turns the path back towards the first
+  std::list<Eigen::VectorXd> waypoints;
+  Eigen::VectorXd waypoint(6);
+  waypoint << 0, 0.7, -2.1, 0, -0.25, 0;
+  waypoints.push_back(waypoint);
+  waypoint << 0, 0, 0, 0, 0, 0;
+  waypoints.push_back(waypoint);
+  waypoint << 0, 0.70001, -2.1, 0, -0.25, 0;
+  waypoints.push_back(waypoint);
+  waypoint << 0, 0, 0, 0, 0, 0.1;
+  waypoints.push_back(waypoint);
 
-//  waypoint << 0, 0.7, -2.1, 0, -0.25, 0;
-//  waypoints.push_back(waypoint);
-//  waypoint << 0, 0, 0, 0, 0, 0;
-//  waypoints.push_back(waypoint);
-//  waypoint << 0, 0.70001, -2.1, 0, -0.25, 0;
-//  waypoints.push_back(waypoint);
-//  waypoint << 0, 0, 0, 0, 0, 0.1;
-//  waypoints.push_back(waypoint);
-
-//  Eigen::VectorXd max_velocities(6);
-//  max_velocities.setOnes();
-//  Eigen::VectorXd max_accelerations(6);
-//  max_accelerations.setOnes();
-
-//  Trajectory trajectory(Path(waypoints, 0.001), max_velocities, max_accelerations, 0.001);
-//  EXPECT_TRUE(trajectory.isValid());
-//}
+  const Path path(waypoints, 0.001);
+  EXPECT_TRUE(path.hasReversal());
+  EXPECT_FALSE(Trajectory(path, Eigen::VectorXd::Ones(6), Eigen::VectorXd::Ones(6), 0.001).isValid());
+}
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, profileConstructor)  // NOLINT
 {
@@ -1794,10 +1790,9 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassMeetsTheForwardPassWithi
   // next switching point meets the line of the forward pass's last step just past that end. The line does not hold
   // past the segment end, where the feasible acceleration jumps, so the passes join where their steps cross
   Eigen::MatrixXd waypoints(3, 2);
-  waypoints << 0.12274938639384528, 0.13548468888159299, 0.12262174888301772, 0.18102139001625728, 0.1228430909980637,
-      0.10006871872599005;
-  const Eigen::Vector2d max_velocity(0.13205787644131334, 0.032952184910544691);
-  const Eigen::Vector2d max_acceleration(1.0380499033797284, 0.48937450858036602);
+  waypoints << 0, 0, -0.005466473965423926, 0.011238042683789242, -0.005468985662769015, 0.011235226345422393;
+  const Eigen::Vector2d max_velocity(0.81964485923939512, 2.6065515523468634);
+  const Eigen::Vector2d max_acceleration(0.45870671270054414, 0.2559942213499049);
   expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.01 } });
 }
 
