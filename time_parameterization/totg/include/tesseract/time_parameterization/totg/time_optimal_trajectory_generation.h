@@ -70,7 +70,8 @@ public:
    * min_angle_change of a kept one's input position. When nothing moves, only the first move instruction is kept.
    * Other instructions keep their place relative to the motion. Where the path turns back, or a corner would blend
    * at a radius below 1e-4, the motion stops: the waypoint there has zero velocity and the acceleration the motion
-   * leaves it with. Throws if the profile's min_angle_change is below 1e-5.
+   * leaves it with. Throws if the profile's min_angle_change is below 1e-5. The motion starts and ends at rest, unless
+   * the profile's use_start_velocity or use_end_velocity takes the first or last waypoint's velocity instead.
    *
    * A waypoint at a blended corner is moved onto the blend, where its time, velocity and acceleration are taken, by up
    * to the profile's path_tolerance (the Euclidean distance in joint space). It stays within the joint ranges of the
@@ -193,12 +194,19 @@ public:
    * @param max_velocity Maximum velocity per joint
    * @param max_acceleration Maximum acceleration per joint
    * @param time_step Time step used when integrating forward and backward
-   * @details Invalid if the time step is not positive or the path has a reversal (Path::hasReversal)
+   * @param start_path_velocity The path velocity the trajectory starts at
+   * @param end_path_velocity The path velocity the trajectory ends at
+   * @details Invalid if the time step is not positive or the path has a reversal (Path::hasReversal). Also invalid if
+   * either path velocity is negative or not finite, if it exceeds the limit at its end of the path (within rounding of
+   * it, the limit is taken instead), if the path does not leave room to slow down from the start velocity for a later
+   * limit, or if the end velocity is out of reach
    */
   Trajectory(const Path& path,
              const Eigen::VectorXd& max_velocity,
              const Eigen::VectorXd& max_acceleration,
-             double time_step = 0.001);
+             double time_step = 0.001,
+             double start_path_velocity = 0.0,
+             double end_path_velocity = 0.0);
 
   /** @brief Call this method after constructing the object to make sure the
      trajectory generation succeeded without errors. If this method returns
