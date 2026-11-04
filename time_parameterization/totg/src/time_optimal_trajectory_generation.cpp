@@ -144,6 +144,25 @@ bool stopsAtCorner(const Eigen::VectorXd& before,
   return blend && blend->radius < MIN_BLEND_RADIUS;
 }
 
+/**
+ * @brief Write states[j] to waypoint kept[j], moving it where the state has a position; of a state with more joints
+ * than the waypoints, only their joints
+ */
+void writePointStates(InstructionsTrajectory& trajectory,
+                      const std::vector<std::size_t>& kept,
+                      const std::vector<totg::Trajectory::PointState>& states)
+{
+  const Eigen::Index dof = trajectory.dof();
+  for (std::size_t j = 0; j < kept.size(); ++j)
+  {
+    const totg::Trajectory::PointState& state = states[j];
+    const auto i = static_cast<Eigen::Index>(kept[j]);
+    trajectory.setData(i, state.velocity.head(dof), state.acceleration.head(dof), state.time);
+    if (state.position)
+      trajectory.getPosition(i) = state.position->head(dof);
+  }
+}
+
 /** @brief Whether any non-move instruction lies between the moves moves[first] and moves[second] */
 bool hasInstructionsBetween(
     const tesseract::command_language::CompositeInstruction& composite,
@@ -449,8 +468,7 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
   }
   assert(states.size() == kept.size());
 
-  for (std::size_t j = 0; j < kept.size(); ++j)
-    trajectory.setData(static_cast<Eigen::Index>(kept[j]), states[j].velocity, states[j].acceleration, states[j].time);
+  writePointStates(trajectory, kept, states);
 
   removeDroppedWaypoints(composite_instruction, flattened, kept);
   return true;
@@ -597,6 +615,7 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
   Eigen::VectorXd start_config = *path_iterator1;
   mapping_.reserve(path.size());
   mapping_.push_back(0);
+  blended_.push_back(false);
   double l{ 0 };
   // No zero-length segment has a direction, so none is stored. A line that no blend follows is kept at any positive
   // length, so a goal a hair away is still reached; one that a blend follows only when longer than 1e-6
@@ -633,12 +652,14 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
                                     std::to_string(mapping_.size()) + " has an end that is not");
 
       mapping_.push_back(l + (blend_length / 2.0));
+      blended_.push_back(blend_length > 0.0);
       add_segment(std::move(blend_segment));
     }
     else
     {
       add_segment(std::make_unique<LinearPathSegment>(start_config, *path_iterator2));
       mapping_.push_back(l);
+      blended_.push_back(false);
       start_config = *path_iterator2;
     }
     path_iterator1 = path_iterator2;
@@ -678,6 +699,7 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
 Path::Path(const Path& path)
   : length_(path.length_)
   , mapping_(path.mapping_)
+  , blended_(path.blended_)
   , switching_points_(path.switching_points_)
   , segment_ends_(path.segment_ends_)
   , has_reversal_(path.has_reversal_)
@@ -690,6 +712,8 @@ Path::Path(const Path& path)
 double Path::getLength() const { return length_; }
 
 const std::vector<double>& Path::getMapping() const { return mapping_; }
+
+bool Path::isBlended(std::size_t i) const { return blended_.at(i); }
 
 PathSegment* Path::getPathSegment(double& s) const
 {
@@ -1612,12 +1636,7 @@ bool Trajectory::assignData(InstructionsTrajectory& trajectory, const std::vecto
     return false;
   }
 
-  for (std::size_t j = 0; j < kept.size(); ++j)
-  {
-    const PointState& state = (*states)[j];
-    trajectory.setData(
-        static_cast<Eigen::Index>(kept[j]), state.velocity.head(dof), state.acceleration.head(dof), state.time);
-  }
+  writePointStates(trajectory, kept, *states);
   return true;
 }
 
@@ -1657,6 +1676,10 @@ std::optional<std::vector<Trajectory::PointState>> Trajectory::getPointStates(do
   {
     states[j].velocity = getVelocity(path_data[j]);
     states[j].acceleration = getAcceleration(path_data[j]);
+
+    // The blend's exact middle, not the timing's rounded readout of it
+    if (path_.isBlended(j))
+      states[j].position = path_.getConfig(dist_mapping[j]);
   }
   return states;
 }
