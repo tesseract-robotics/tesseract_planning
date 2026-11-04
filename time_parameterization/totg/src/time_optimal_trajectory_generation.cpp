@@ -39,6 +39,7 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <iterator>
+#include <optional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -71,10 +72,78 @@ constexpr double EPS = 0.000001;
 // Waypoint directions whose dot product is at most this turn back, as MoveIt2 tests them
 constexpr double REVERSAL_COS = -1.0 + 1e-5;
 
+/** @brief Whether the path through before, corner and after turns back at corner, as compute and Path both test it */
+static bool turnsBack(const Eigen::VectorXd& before, const Eigen::VectorXd& corner, const Eigen::VectorXd& after)
+{
+  return (corner - before).normalized().dot((after - corner).normalized()) <= REVERSAL_COS;
+}
+
+// Corner blends of a smaller radius approach the integration's resolution; the path velocity there is about
+// sqrt(amax * radius) anyway, so stopping costs little
+constexpr double MIN_BLEND_RADIUS = 1e-4;
+
 namespace tesseract::time_parameterization
 {
 namespace
 {
+/** @brief The circular arc that blends a corner: it leaves the corner distance back along start_direction */
+struct CornerBlend
+{
+  Eigen::VectorXd start_direction;
+  Eigen::VectorXd end_direction;
+  double angle{ 0 };
+  double distance{ 0 };
+  double radius{ 0 };
+};
+
+/**
+ * @brief The blend from the line through start and intersection onto the line through intersection and end, deviating
+ * at most max_deviation from intersection; nothing where either side is shorter than 1e-6 or the path goes straight on
+ */
+std::optional<CornerBlend> cornerBlend(const Eigen::VectorXd& start,
+                                       const Eigen::VectorXd& intersection,
+                                       const Eigen::VectorXd& end,
+                                       double max_deviation)
+{
+  if ((intersection - start).norm() < 0.000001 || (end - intersection).norm() < 0.000001)
+    return std::nullopt;
+
+  CornerBlend blend;
+  blend.start_direction = (intersection - start).normalized();
+  blend.end_direction = (end - intersection).normalized();
+  if ((blend.start_direction - blend.end_direction).norm() < 0.000001)
+    return std::nullopt;
+
+  // The directions differ, so the angle is not zero; clamping keeps acos from a NaN where rounding takes the dot
+  // product below -1 (https://github.com/ros-planning/moveit/pull/1861)
+  blend.angle = acos(std::max(-1.0, blend.start_direction.dot(blend.end_direction)));
+
+  // The paper multiplies start_distance and end_distance by 0.5 but the original implementation does not
+  const double start_distance = (start - intersection).norm();
+  const double end_distance = (end - intersection).norm();
+  const double deviation_distance = max_deviation * sin(0.5 * blend.angle) / (1.0 - cos(0.5 * blend.angle));
+  blend.distance = std::min({ start_distance, end_distance, deviation_distance });
+  blend.radius = blend.distance / tan(0.5 * blend.angle);
+  return blend;
+}
+
+/**
+ * @brief Whether the corner at waypoint corner turns back, or blends at a radius the integration cannot resolve, as
+ * Path would blend it within max_deviation
+ */
+bool stopsAtCorner(const Eigen::VectorXd& before,
+                   const Eigen::VectorXd& corner,
+                   const Eigen::VectorXd& after,
+                   double max_deviation)
+{
+  if (turnsBack(before, corner, after))
+    return true;
+
+  const std::optional<CornerBlend> blend =
+      cornerBlend(0.5 * (before + corner), corner, 0.5 * (corner + after), max_deviation);
+  return blend && blend->radius < MIN_BLEND_RADIUS;
+}
+
 /** @brief Whether any non-move instruction lies between the moves moves[first] and moves[second] */
 bool hasInstructionsBetween(
     const tesseract::command_language::CompositeInstruction& composite,
@@ -179,9 +248,10 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
   if (!(ci_profile->path_tolerance > 0.0))
     throw std::runtime_error("TimeOptimalTrajectoryGeneration, path tolerance must be greater than zero!");
 
-  // With NaN or infinity every waypoint would repeat the start; below zero not even an exact duplicate would
-  if (!std::isfinite(ci_profile->min_angle_change) || ci_profile->min_angle_change < 0.0)
-    throw std::runtime_error("TimeOptimalTrajectoryGeneration, min angle change must be finite and not negative!");
+  // With NaN or infinity every waypoint would repeat the start; below 1e-5 dedup keeps segments too short for the
+  // corner blends
+  if (!std::isfinite(ci_profile->min_angle_change) || ci_profile->min_angle_change < 1e-5)
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, min angle change must be finite and at least 1e-5!");
 
   // The core takes one symmetric limit per joint, so each joint gets the tighter of its two sides, scaled
   const Eigen::Index num_joints = jg->numJoints();
@@ -332,33 +402,55 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
     return true;
   }
 
-  // Append a dummy joint as a workaround to https://github.com/ros-industrial-consortium/tesseract_planning/issues/27
-  std::list<Eigen::VectorXd> new_points;
-  double dummy = 1.0;
-  for (auto& point : points)
+  // A corner that turns back, or is too sharp to blend at a size the integration resolves, is passed at rest: the path
+  // is cut there, and each piece is timed from rest to rest
+  std::vector<std::size_t> cuts{ 0 };
+  for (std::size_t i = 1; i + 1 < points.size(); ++i)
   {
-    Eigen::VectorXd new_point(point.size() + 1);
-    new_point << point, dummy;
-    new_points.push_back(new_point);
-    dummy += 1.0;
+    if (stopsAtCorner(points[i - 1], points[i], points[i + 1], ci_profile->path_tolerance))
+      cuts.push_back(i);
+  }
+  cuts.push_back(points.size() - 1);
+
+  std::vector<std::unique_ptr<totg::Trajectory>> pieces;
+  for (std::size_t k = 0; k + 1 < cuts.size(); ++k)
+  {
+    const auto piece_begin = points.begin() + static_cast<std::ptrdiff_t>(cuts[k]);
+    const auto piece_end = points.begin() + static_cast<std::ptrdiff_t>(cuts[k + 1]) + 1;
+    const totg::Path path(std::list<Eigen::VectorXd>(piece_begin, piece_end), ci_profile->path_tolerance);
+    pieces.push_back(std::make_unique<totg::Trajectory>(path, max_velocity, max_acceleration, 0.001));
+    if (!pieces.back()->isValid())
+    {
+      TESSERACT_LOG_ERROR("Unable to parameterize trajectory.");
+      return false;
+    }
   }
 
-  Eigen::VectorXd max_velocity_dummy_appended(num_joints + 1);
-  max_velocity_dummy_appended << max_velocity, std::numeric_limits<double>::max();
-  Eigen::VectorXd max_acceleration_dummy_appended(num_joints + 1);
-  max_acceleration_dummy_appended << max_acceleration, std::numeric_limits<double>::max();
-
-  // Now actually call the algorithm
-  totg::Path path(new_points, ci_profile->path_tolerance);
-  totg::Trajectory parameterized(path, max_velocity_dummy_appended, max_acceleration_dummy_appended, 0.001);
-  if (!parameterized.isValid())
+  // Every piece is timed before any waypoint is written, so a failure leaves them as they were. Each piece starts where
+  // the one before stops; the waypoint they share takes the later piece's state, at rest with its starting acceleration
+  std::vector<totg::Trajectory::PointState> states;
+  states.reserve(kept.size());
+  double time_offset{ 0 };
+  for (std::size_t k = 0; k < pieces.size(); ++k)
   {
-    TESSERACT_LOG_ERROR("Unable to parameterize trajectory.");
-    return false;
+    std::optional<std::vector<totg::Trajectory::PointState>> piece_states = pieces[k]->getPointStates(time_offset);
+    if (!piece_states)
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the motion from waypoint {} to {} cannot be timed",
+                          kept[cuts[k]],
+                          kept[cuts[k + 1]]);
+      return false;
+    }
+    if (!states.empty())
+      states.pop_back();
+    states.insert(
+        states.end(), std::make_move_iterator(piece_states->begin()), std::make_move_iterator(piece_states->end()));
+    time_offset += pieces[k]->getDuration();
   }
+  assert(states.size() == kept.size());
 
-  if (!parameterized.assignData(trajectory, kept))
-    return false;
+  for (std::size_t j = 0; j < kept.size(); ++j)
+    trajectory.setData(static_cast<Eigen::Index>(kept[j]), states[j].velocity, states[j].acceleration, states[j].time);
 
   removeDroppedWaypoints(composite_instruction, flattened, kept);
   return true;
@@ -402,7 +494,8 @@ public:
                       const Eigen::VectorXd& end,
                       double max_deviation)
   {
-    if ((intersection - start).norm() < 0.000001 || (end - intersection).norm() < 0.000001)
+    const std::optional<CornerBlend> blend = cornerBlend(start, intersection, end, max_deviation);
+    if (!blend)
     {
       length_ = 0.0;
       radius = 1.0;
@@ -412,44 +505,13 @@ public:
       return;
     }
 
-    const Eigen::VectorXd start_direction = (intersection - start).normalized();
-    const Eigen::VectorXd end_direction = (end - intersection).normalized();
+    radius = blend->radius;
+    length_ = blend->angle * radius;
 
-    if ((start_direction - end_direction).norm() < 0.000001)
-    {
-      length_ = 0.0;
-      radius = 1.0;
-      center = intersection;
-      x = Eigen::VectorXd::Zero(start.size());
-      y = Eigen::VectorXd::Zero(start.size());
-      return;
-    }
-
-    // directions must be different at this point so angle is always non-zero
-    // Calls to acos can result in nan values if not careful due to numerical floating point errors.
-    // If there is a possibility of calling acos on values that are approximately -1.
-    // Then it will result in nan, which leads to a segfault
-    // This was solved by addeding std::max(-1.0, start_direction.dot(end_direction))
-    // See https://github.com/ros-planning/moveit/pull/1861 for more details
-    const double angle = acos(std::max(-1.0, start_direction.dot(end_direction)));
-    const double start_distance = (start - intersection).norm();
-    const double end_distance = (end - intersection).norm();
-
-    // enforce max deviation
-    // The paper multiplies start_distance and end_distance by 0.5 but the original implementation
-    // does not.
-    double l1 = start_distance;
-    double l2 = end_distance;
-    double l3 = max_deviation * sin(0.5 * angle) / (1.0 - cos(0.5 * angle));
-    double distance = std::min(l1, l2);
-    distance = std::min(distance, l3);
-
-    radius = distance / tan(0.5 * angle);
-    length_ = angle * radius;
-
-    center = intersection + (end_direction - start_direction).normalized() * radius / cos(0.5 * angle);
-    x = (intersection - distance * start_direction - center).normalized();
-    y = start_direction;
+    center =
+        intersection + (blend->end_direction - blend->start_direction).normalized() * radius / cos(0.5 * blend->angle);
+    x = (intersection - blend->distance * blend->start_direction - center).normalized();
+    y = blend->start_direction;
   }
 
   Eigen::VectorXd getConfig(double s) const override
@@ -516,9 +578,7 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
   {
     path_iterator3 = path_iterator2;
     ++path_iterator3;
-    if (path_iterator3 != path.end() &&
-        (*path_iterator2 - *path_iterator1).normalized().dot((*path_iterator3 - *path_iterator2).normalized()) <=
-            REVERSAL_COS)
+    if (path_iterator3 != path.end() && turnsBack(*path_iterator1, *path_iterator2, *path_iterator3))
       has_reversal_ = true;
 
     if (max_deviation > 0.0 && path_iterator3 != path.end())
@@ -1324,43 +1384,66 @@ bool Trajectory::assignData(InstructionsTrajectory& trajectory, const std::vecto
     }
   }
 
-  // Time every point before writing any, so a failure leaves the waypoints as they were
-  std::vector<double> times(kept.size());
-  std::vector<PathData> path_data(kept.size());
+  const std::optional<std::vector<PointState>> states = getPointStates();
+  if (!states)
+    return false;
+
+  const Eigen::Index dof = trajectory.dof();
+  if (states->front().velocity.size() < dof)
+  {
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, a path of {} joints for waypoints of {}",
+                        states->front().velocity.size(),
+                        dof);
+    return false;
+  }
+
   for (std::size_t j = 0; j < kept.size(); ++j)
+  {
+    const PointState& state = (*states)[j];
+    trajectory.setData(
+        static_cast<Eigen::Index>(kept[j]), state.velocity.head(dof), state.acceleration.head(dof), state.time);
+  }
+  return true;
+}
+
+std::optional<std::vector<Trajectory::PointState>> Trajectory::getPointStates(double time_offset) const
+{
+  const auto& dist_mapping = path_.getMapping();
+  std::vector<PointState> states(dist_mapping.size());
+  std::vector<PathData> path_data(dist_mapping.size());
+  for (std::size_t j = 0; j < states.size(); ++j)
   {
     // The first point is at the start and the last at the end, so only the points between are looked up
     double time = 0.0;
-    if (j + 1 == kept.size())
+    if (j + 1 == states.size())
       time = getDuration();
     else if (j > 0)
       time = getTime(dist_mapping[j]);
     path_data[j] = getPathData(time);
-    times[j] = time;
+    states[j].time = time_offset + time;
 
     // Written as a negation so a NaN time fails too
-    if (j > 0 && !(times[j] > times[j - 1]))
+    if (j > 0 && !(states[j].time > states[j - 1].time))
     {
-      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} is timed at {}, not after the previous one at "
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, path point {} is timed at {}, not after the previous one "
+                          "at "
                           "{}",
-                          kept[j],
-                          times[j],
-                          times[j - 1]);
-      return false;
+                          j,
+                          states[j].time,
+                          states[j - 1].time);
+      return std::nullopt;
     }
   }
 
   // The path ends at rest at the last waypoint
   path_data.back().path_vel = 0.0;
 
-  for (std::size_t j = 0; j < kept.size(); ++j)
+  for (std::size_t j = 0; j < states.size(); ++j)
   {
-    trajectory.setData(static_cast<Eigen::Index>(kept[j]),
-                       getVelocity(path_data[j]).head(trajectory.dof()),
-                       getAcceleration(path_data[j]).head(trajectory.dof()),
-                       times[j]);
+    states[j].velocity = getVelocity(path_data[j]);
+    states[j].acceleration = getAcceleration(path_data[j]);
   }
-  return true;
+  return states;
 }
 
 std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectorySegment(double time) const
