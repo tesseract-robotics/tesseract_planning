@@ -31,6 +31,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <boost/algorithm/string.hpp>
 #include <tesseract/common/logging.h>
 #include <yaml-cpp/yaml.h>
+#include <stdexcept>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/command_language/poly/move_instruction_poly.h>
@@ -84,6 +85,12 @@ OMPLRealVectorMoveProfile::OMPLRealVectorMoveProfile(const YAML::Node& config,
 
     if (YAML::Node n = config["collision_check_config"])
       collision_check_config = n.as<tesseract::collision::CollisionCheckConfig>();
+
+    if (YAML::Node n = config["clearance_distance"])
+    {
+      clearance_distance = n.as<double>();
+      StateCollisionValidator::checkClearanceDistance(clearance_distance);
+    }
   }
   catch (const std::exception& e)
   {
@@ -520,12 +527,20 @@ std::unique_ptr<ompl::base::StateValidityChecker> OMPLRealVectorMoveProfile::cre
     const std::shared_ptr<const tesseract::kinematics::JointGroup>& manip,
     const OMPLStateExtractor& state_extractor) const
 {
+  StateCollisionValidator::checkClearanceDistance(clearance_distance);
+
   if (collision_check_config.type == tesseract::collision::CollisionEvaluatorType::DISCRETE ||
       collision_check_config.type == tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE)
   {
     return std::make_unique<StateCollisionValidator>(
-        simple_setup.getSpaceInformation(), *env, manip, contact_manager_config, state_extractor);
+        simple_setup.getSpaceInformation(), *env, manip, contact_manager_config, state_extractor, clearance_distance);
   }
+
+  // No StateCollisionValidator, so nothing would compute clearance: reject the request instead of ignoring it
+  if (clearance_distance != 0.0)
+    throw std::invalid_argument("OMPLRealVectorMoveProfile, clearance_distance > 0 requires collision check type "
+                                "DISCRETE or LVS_DISCRETE; with any other type no StateCollisionValidator computes "
+                                "clearance");
 
   return nullptr;
 }
@@ -572,6 +587,7 @@ bool OMPLRealVectorMoveProfile::operator==(const OMPLRealVectorMoveProfile& rhs)
   equal &= (solver_config == rhs.solver_config);
   equal &= (contact_manager_config == rhs.contact_manager_config);
   equal &= (collision_check_config == rhs.collision_check_config);
+  equal &= (clearance_distance == rhs.clearance_distance);
   return equal;
 }
 
