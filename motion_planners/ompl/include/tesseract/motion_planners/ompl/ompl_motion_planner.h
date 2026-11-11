@@ -120,9 +120,11 @@ public:
    *
    * On success the response message is "Found valid solution (termination: <ENTRY>[, <ENTRY>...])" with one entry
    * per planned segment, in program order. An entry is "<TOKEN> deadline_reached=<true|false>": the segment's
-   * OMPLTerminationReason token (toString), and whether its last solve returned at or after the planning_time
-   * deadline. When no segment needed planning the message is "Found valid solution". A failed optimizing solve's
-   * message is "Failed to find valid solution: termination: <ENTRY>".
+   * OMPLTerminationReason token (toString), and whether the segment's planning_time budget had run out when its
+   * solve ended: true when its last solve returned at or after the deadline, or the work after that solve (pricing
+   * the solution with the objective) used up the rest of the budget; false only when the solve ended with budget left.
+   * TIME_LIMIT always carries deadline_reached=true. When no segment needed planning the message is "Found valid
+   * solution". A failed optimizing solve's message is "Failed to find valid solution: termination: <ENTRY>".
    *
    * An exception thrown on a planner thread (for example by a user-supplied optimization objective) is rethrown
    * here, unchanged, after every planner thread of that segment has stopped. The first exception stops the other

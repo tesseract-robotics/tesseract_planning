@@ -464,11 +464,12 @@ public:
     auto path = std::make_shared<ompl::geometric::PathGeometric>(si_, pdef_->getStartState(0), goal_state);
     si_->freeState(goal_state);
 
-    const ompl::base::Cost cost = path->cost(pdef_->getOptimizationObjective());
-    const std::vector<const ompl::base::State*> states(path->getStates().begin(), path->getStates().end());
     pdef_->addSolutionPath(path, false, 0.0, getName());
-    if (pdef_->getIntermediateSolutionCallback())
+    // The path is priced only to report it: with no reports the solve never evaluates the objective
+    if (pdef_->getIntermediateSolutionCallback() && reports_ > 0)
     {
+      const ompl::base::Cost cost = path->cost(pdef_->getOptimizationObjective());
+      const std::vector<const ompl::base::State*> states(path->getStates().begin(), path->getStates().end());
       for (std::size_t i = 0; i < reports_; ++i)
         pdef_->getIntermediateSolutionCallback()(this, states, cost);
     }
@@ -478,6 +479,44 @@ public:
 private:
   std::size_t reports_;
   bool wait_for_deadline_;
+};
+
+/** @brief Planning time (s) of SlowPricingTimeLimitReportsDeadlineReached: short, as only the race is under test */
+constexpr double RACE_PLANNING_TIME_S = 0.2;
+/**
+ * @brief How long (s) SlowPricingObjective takes to price a motion: longer than RACE_PLANNING_TIME_S, so pricing a
+ * solution returned at any point within the budget ends past the deadline
+ */
+constexpr double SLOW_PRICING_DELAY_S = 2.5 * RACE_PLANNING_TIME_S;
+
+/**
+ * @brief Path length whose motion cost takes SLOW_PRICING_DELAY_S to evaluate, as an expensive objective (clearance)
+ * does. Never satisfied (path length is positive, the default threshold zero).
+ */
+class SlowPricingObjective : public ompl::base::PathLengthOptimizationObjective
+{
+public:
+  using ompl::base::PathLengthOptimizationObjective::PathLengthOptimizationObjective;
+
+  ompl::base::Cost motionCost(const ompl::base::State* s1, const ompl::base::State* s2) const override
+  {
+    std::this_thread::sleep_for(std::chrono::duration<double>(SLOW_PRICING_DELAY_S));
+    return ompl::base::PathLengthOptimizationObjective::motionCost(s1, s2);
+  }
+};
+
+/** @brief Optimizes SlowPricingObjective */
+class SlowPricingProfile : public OMPLRealVectorMoveProfile
+{
+public:
+  std::unique_ptr<ompl::base::OptimizationObjective>
+  createOptimizationObjective(const ompl::geometric::SimpleSetup& simple_setup,
+                              const std::shared_ptr<const Environment>& /*env*/,
+                              const std::shared_ptr<const tesseract::kinematics::JointGroup>& /*manip*/,
+                              const OMPLStateExtractor& /*state_extractor*/) const override
+  {
+    return std::make_unique<SlowPricingObjective>(simple_setup.getSpaceInformation());
+  }
 };
 
 /** @brief Creates StraightPathPlanner; the type is unused by planning */
@@ -698,9 +737,9 @@ void testProfileSerialization(const std::shared_ptr<OMPLRealVectorMoveProfile>& 
                                                                                                           name);
 }
 
-/** @brief expectedMessage's deadline_reached for a segment whose last solve returned at or after its deadline */
+/** @brief expectedMessage's deadline_reached for a segment whose budget had run out (OMPLMotionPlanner::solve) */
 constexpr bool DEADLINE_REACHED = true;
-/** @brief expectedMessage's deadline_reached for a segment whose last solve returned before its deadline */
+/** @brief expectedMessage's deadline_reached for a segment whose solve ended with budget left */
 constexpr bool BEFORE_DEADLINE = false;
 
 /** @brief One segment's entry in a response message: its reason token and whether its solve reached the deadline */
@@ -1201,6 +1240,23 @@ TEST(OMPLTermination, TimeLimitReported)  // NOLINT
   auto env = createEnvironment();
   auto profile = createProfile();
   profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT", DEADLINE_REACHED));
+}
+
+TEST(OMPLTermination, SlowPricingTimeLimitReportsDeadlineReached)  // NOLINT
+{
+  // The first-solution planner returns its solution at once, well before the deadline; pricing that solution then
+  // takes longer than the whole budget, so the loop ends on its own deadline check with no criterion met. The budget
+  // ran out, so TIME_LIMIT carries deadline_reached=true, whatever the last solve's own return time.
+  auto env = createEnvironment(Obstacle::NONE);
+  auto profile = createProfile<SlowPricingProfile>();
+  profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(0, false) };
+  profile->solver_config.planning_time = RACE_PLANNING_TIME_S;
   profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
 
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);

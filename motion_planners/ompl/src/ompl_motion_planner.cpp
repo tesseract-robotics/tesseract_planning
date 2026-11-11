@@ -149,22 +149,52 @@ constexpr std::array<OMPLTerminationReason, 7> ALL_TERMINATION_REASONS{
   OMPLTerminationReason::TIME_LIMIT,
 };
 
+/**
+ * @brief Why one segment's solve ended, and deadline_reached as OMPLMotionPlanner::solve defines it. TIME_LIMIT is
+ * built only by timeLimit(), always with deadline_reached = true: the budget ran out by definition.
+ */
+class SegmentTermination
+{
+public:
+  /** @brief The budget ran out without the best solution meeting any criterion */
+  static SegmentTermination timeLimit() { return { OMPLTerminationReason::TIME_LIMIT, true }; }
+
+  /**
+   * @brief A criterion, the first solution or the missing objective ended the solve
+   * @param deadline_reached Whether the planning budget had run out when the solve ended
+   * @throws std::logic_error for TIME_LIMIT, which only timeLimit() builds
+   */
+  static SegmentTermination ended(OMPLTerminationReason reason, bool deadline_reached)
+  {
+    if (reason == OMPLTerminationReason::TIME_LIMIT)
+      throw std::logic_error("OMPLMotionPlanner: TIME_LIMIT is built by SegmentTermination::timeLimit only");
+    return { reason, deadline_reached };
+  }
+
+  /** @brief The segment's entry in the response message: "<TOKEN> deadline_reached=<true|false>" */
+  std::string token() const
+  {
+    return toString(reason_) + DEADLINE_REACHED_PREFIX + (deadline_reached_ ? "true" : "false");
+  }
+
+private:
+  SegmentTermination(OMPLTerminationReason reason, bool deadline_reached)
+    : reason_(reason), deadline_reached_(deadline_reached)
+  {
+  }
+
+  OMPLTerminationReason reason_;
+  bool deadline_reached_;
+};
+
 /** @brief The outcome of planning one segment */
 struct ParallelPlanResult
 {
   bool success{ false };
   std::string message;
   /** @brief Why the solve ended; set on success, and on failure when the optimize loop ended */
-  std::optional<OMPLTerminationReason> reason;
-  /** @brief Whether the last solve returned at or after the planning_time deadline; reported next to reason */
-  bool deadline_reached{ false };
+  std::optional<SegmentTermination> termination;
 };
-
-/** @brief One segment's entry in the response message: "<TOKEN> deadline_reached=<true|false>" */
-std::string terminationToken(OMPLTerminationReason reason, bool deadline_reached)
-{
-  return toString(reason) + DEADLINE_REACHED_PREFIX + (deadline_reached ? "true" : "false");
-}
 
 /**
  * @brief Port of ompl::base::CostConvergenceTerminationCondition::processNewSolution
@@ -492,15 +522,12 @@ ompl::base::PlannerStatus solveInParallel(const ompl::base::ProblemDefinitionPtr
   return { pdef->hasSolution(), pdef->hasApproximateSolution() };
 }
 
-ParallelPlanResult failure(std::string message,
-                           std::optional<OMPLTerminationReason> reason = std::nullopt,
-                           bool deadline_reached = false)
+ParallelPlanResult failure(std::string message, std::optional<SegmentTermination> termination = std::nullopt)
 {
   ParallelPlanResult result;
   result.success = false;
   result.message = std::move(message);
-  result.reason = reason;
-  result.deadline_reached = deadline_reached;
+  result.termination = termination;
   return result;
 }
 }  // namespace
@@ -576,13 +603,13 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
   ompl::base::PlannerStatus status;
   std::optional<OMPLTerminationReason> reason;
   // Whether the last solve returned at or after the planning_time deadline
-  bool deadline_reached{ false };
+  bool solve_ran_to_deadline{ false };
   const ompl::time::point end = ompl::time::now() + ompl::time::seconds(solver_config.planning_time);
   if (!solver_config.optimize)
   {
     // Solve problem. Results are stored in the response
     status = solveInParallel(pdef, planners, solver_config.planning_time);
-    deadline_reached = ompl::time::now() >= end;
+    solve_ran_to_deadline = ompl::time::now() >= end;
     if (status == ompl::base::PlannerStatus::EXACT_SOLUTION)
       reason = OMPLTerminationReason::FIRST_SOLUTION;
   }
@@ -613,7 +640,7 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
       // Solve problem. Results are stored in the response
       ompl::base::PlannerStatus localResult =
           solveInParallel(pdef, planners, std::max(ompl::time::seconds(end - ompl::time::now()), 0.0), stop_early);
-      deadline_reached = ompl::time::now() >= end;
+      solve_ran_to_deadline = ompl::time::now() >= end;
       if (!localResult)
         continue;
 
@@ -654,30 +681,36 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
       // The count ends the loop only between solves: a solve that ran to the deadline was not ended by it. An anytime
       // planner (AIT*, EIT*) files every improvement into the problem definition, so its one solve can hold
       // max_solutions solutions by the time the deadline ends it.
-      else if (!deadline_reached && pdef->getSolutionCount() >= static_cast<std::size_t>(solver_config.max_solutions))
+      else if (!solve_ran_to_deadline &&
+               pdef->getSolutionCount() >= static_cast<std::size_t>(solver_config.max_solutions))
         reason = OMPLTerminationReason::MAX_SOLUTIONS;
 
       if (reason)
         break;
     }
-
-    // The budget ran out without the best solution meeting any criterion, or without an exact solution
-    if (!reason)
-      reason = OMPLTerminationReason::TIME_LIMIT;
   }
 
+  // deadline_reached, as OMPLMotionPlanner::solve defines it: the budget had run out when the solve ended, because the
+  // last solve ran to the deadline or the work after it (pricing the solution) used up the rest
+  std::optional<SegmentTermination> termination;
   if (reason)
-    TESSERACT_LOG_DEBUG("OMPL solve ended: {}", terminationToken(*reason, deadline_reached));
+    termination = SegmentTermination::ended(*reason, solve_ran_to_deadline || ompl::time::now() >= end);
+  else if (solver_config.optimize)
+    // The optimize loop ran out of budget without the best solution meeting any criterion, or without an exact one
+    termination = SegmentTermination::timeLimit();
+
+  if (termination)
+    TESSERACT_LOG_DEBUG("OMPL solve ended: {}", termination->token());
 
   if (status != ompl::base::PlannerStatus::EXACT_SOLUTION)
   {
     std::string message(ERROR_FAILED_TO_FIND_VALID_SOLUTION);
-    if (reason)
-      message += std::string(TERMINATION_PREFIX) + terminationToken(*reason, deadline_reached);
-    return failure(std::move(message), reason, deadline_reached);
+    if (termination)
+      message += std::string(TERMINATION_PREFIX) + termination->token();
+    return failure(std::move(message), termination);
   }
 
-  if (!reason)
+  if (!termination)
     throw std::logic_error("OMPLMotionPlanner: an exact solution was found without a termination reason");
 
   if (solver_config.simplify)
@@ -694,8 +727,7 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
   ParallelPlanResult result;
   result.success = true;
   result.message = "SUCCESS";
-  result.reason = reason;
-  result.deadline_reached = deadline_reached;
+  result.termination = termination;
   return result;
 }
 }  // namespace
@@ -849,7 +881,7 @@ PlannerResponse OMPLMotionPlanner::solve(const PlannerRequest& request) const
       response.data = std::make_shared<CachedSimpleSetups>(cached_simple_setups);
       return response;
     }
-    termination_tokens.push_back(terminationToken(status.reason.value(), status.deadline_reached));
+    termination_tokens.push_back(status.termination.value().token());
 
     // Extract Solution
     const std::vector<tesseract::common::JointId>& joint_ids = manip->getJointIds();
