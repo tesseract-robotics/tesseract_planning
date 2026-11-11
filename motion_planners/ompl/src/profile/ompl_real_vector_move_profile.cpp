@@ -42,6 +42,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/utils.h>
 
 #include <tesseract/motion_planners/types.h>
+#include <tesseract/motion_planners/ompl/clearance_errors.h>
 #include <tesseract/motion_planners/ompl/profile/ompl_real_vector_move_profile.h>
 #include <tesseract/motion_planners/ompl/utils.h>
 
@@ -538,9 +539,9 @@ std::unique_ptr<ompl::base::StateValidityChecker> OMPLRealVectorMoveProfile::cre
 
   // No StateCollisionValidator, so nothing would compute clearance: reject the request instead of ignoring it
   if (clearance_distance != 0.0)
-    throw std::invalid_argument("OMPLRealVectorMoveProfile, clearance_distance > 0 requires collision check type "
-                                "DISCRETE or LVS_DISCRETE; with any other type no StateCollisionValidator computes "
-                                "clearance");
+    throw ClearanceCollisionTypeError("OMPLRealVectorMoveProfile, clearance_distance > 0 requires collision check "
+                                      "type DISCRETE or LVS_DISCRETE; with any other type no StateCollisionValidator "
+                                      "computes clearance");
 
   return nullptr;
 }

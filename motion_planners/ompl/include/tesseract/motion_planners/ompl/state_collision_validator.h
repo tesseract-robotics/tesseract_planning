@@ -86,7 +86,7 @@ public:
   /**
    * @param clearance_distance Reporting distance (m) of clearance(). 0 (the default) leaves clearance() to OMPL's base
    * class; a value > 0 builds the clearance managers.
-   * @throws std::invalid_argument if clearance_distance is negative or not finite
+   * @throws ClearanceDistanceOutOfRangeError if clearance_distance is negative or not finite
    */
   StateCollisionValidator(const ompl::base::SpaceInformationPtr& space_info,
                           const tesseract::environment::Environment& env,
@@ -108,7 +108,7 @@ public:
 
   /**
    * @brief The one rule for a clearance_distance: finite and >= 0
-   * @throws std::invalid_argument otherwise
+   * @throws ClearanceDistanceOutOfRangeError otherwise
    */
   static void checkClearanceDistance(double clearance_distance);
 

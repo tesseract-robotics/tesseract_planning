@@ -27,10 +27,10 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <Eigen/Core>
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 #include <string>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <tesseract/motion_planners/ompl/clearance_errors.h>
 #include <tesseract/motion_planners/ompl/utils.h>
 #include <tesseract/motion_planners/ompl/state_collision_validator.h>
 
@@ -85,8 +85,8 @@ StateCollisionValidator::StateCollisionValidator(
 void StateCollisionValidator::checkClearanceDistance(double clearance_distance)
 {
   if (!std::isfinite(clearance_distance) || clearance_distance < 0.0)
-    throw std::invalid_argument("clearance_distance must be finite and >= 0, got " +
-                                std::to_string(clearance_distance));
+    throw ClearanceDistanceOutOfRangeError("clearance_distance must be finite and >= 0, got " +
+                                           std::to_string(clearance_distance));
 }
 
 void StateCollisionValidator::setStateTransforms(tesseract::collision::DiscreteContactManager& cm,

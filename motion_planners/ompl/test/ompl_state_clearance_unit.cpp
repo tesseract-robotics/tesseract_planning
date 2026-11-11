@@ -60,11 +60,14 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/move_instruction.h>
 
 #include <tesseract/motion_planners/ompl/cereal_serialization.h>
+#include <tesseract/motion_planners/ompl/clearance_errors.h>
 #include <tesseract/motion_planners/ompl/compound_state_validator.h>
 #include <tesseract/motion_planners/ompl/profile/ompl_real_vector_move_profile.h>
 #include <tesseract/motion_planners/ompl/state_collision_validator.h>
 #include <tesseract/motion_planners/ompl/utils.h>
 
+using tesseract::motion_planners::ClearanceCollisionTypeError;
+using tesseract::motion_planners::ClearanceDistanceOutOfRangeError;
 using tesseract::motion_planners::OMPLRealVectorMoveProfile;
 using tesseract::motion_planners::OMPLStateExtractor;
 
@@ -372,9 +375,9 @@ TEST(StateCollisionValidator, ClearanceSkipsAllowedPairs)  // NOLINT
 TEST(StateCollisionValidator, ClearanceDistanceRejectsNegativeAndNonFinite)  // NOLINT
 {
   const ClearanceScene scene;
-  EXPECT_THROW(scene.validator(-WIDE_CLEARANCE_DISTANCE), std::invalid_argument);                  // NOLINT
-  EXPECT_THROW(scene.validator(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);  // NOLINT
-  EXPECT_THROW(scene.validator(std::numeric_limits<double>::infinity()), std::invalid_argument);   // NOLINT
+  EXPECT_THROW(scene.validator(-WIDE_CLEARANCE_DISTANCE), ClearanceDistanceOutOfRangeError);                  // NOLINT
+  EXPECT_THROW(scene.validator(std::numeric_limits<double>::quiet_NaN()), ClearanceDistanceOutOfRangeError);  // NOLINT
+  EXPECT_THROW(scene.validator(std::numeric_limits<double>::infinity()), ClearanceDistanceOutOfRangeError);   // NOLINT
 }
 
 TEST(StateCollisionValidator, ClearanceSharedAcrossThreads)  // NOLINT
@@ -469,7 +472,7 @@ TEST(OMPLRealVectorMoveProfile, ClearanceValidatorFollowsCollisionCheckType)  //
                            tesseract::collision::CollisionEvaluatorType::NONE })
   {
     profile.collision_check_config.type = type;
-    EXPECT_THROW(profile.collisionStateValidator(scene), std::invalid_argument);  // NOLINT
+    EXPECT_THROW(profile.collisionStateValidator(scene), ClearanceCollisionTypeError);  // NOLINT
 
     // ... and the default builds no state collision validator, as before
     profile.clearance_distance = 0.0;
@@ -518,7 +521,7 @@ TEST(OMPLRealVectorMoveProfile, PlannerCheckerReportsClearance)  // NOLINT
   {  // No StateCollisionValidator under continuous checking: the profile refuses a clearance_distance
     profile.collision_check_config.type = tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS;
     profile.clearance_distance = WIDE_CLEARANCE_DISTANCE;
-    EXPECT_THROW(profileSimpleSetup(profile, scene), std::invalid_argument);  // NOLINT
+    EXPECT_THROW(profileSimpleSetup(profile, scene), ClearanceCollisionTypeError);  // NOLINT
   }
 }
 
@@ -581,7 +584,7 @@ TEST(OMPLRealVectorMoveProfile, ClearanceDistanceValidated)  // NOLINT
     for (const double value : invalid_values)
     {
       profile.clearance_distance = value;
-      EXPECT_THROW(profile.collisionStateValidator(scene), std::invalid_argument);  // NOLINT
+      EXPECT_THROW(profile.collisionStateValidator(scene), ClearanceDistanceOutOfRangeError);  // NOLINT
     }
   }
 
