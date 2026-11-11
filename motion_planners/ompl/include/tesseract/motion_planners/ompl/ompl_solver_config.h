@@ -45,10 +45,21 @@ struct OMPLPlannerConfigurator;
  * best path cost over the last @ref solutions_window solutions and ends the loop once @ref solutions_window solutions
  * were seen and a new solution moves that average by less than a relative @ref epsilon.
  *
- * It is fed the best path cost once per solve of the optimize loop that holds an exact solution (approximate
- * solutions are not fed), not through the problem definition's intermediate-solution callback. A planner that spends
- * the whole planning time in one solve (for example RRTstar) therefore feeds it once. Like OMPL's condition, it
- * assumes positive path costs.
+ * It is fed exact solution costs from two sources, while OMPLSolverConfig::optimize is set:
+ * - During a solve, every solution a planner reports through the problem definition's intermediate-solution
+ *   callback, and the solve ends as soon as the average converges. Of the planners OMPLPlannerType names, RRTstar,
+ *   BITstar, AITstar and EITstar report (OMPL 1.7 RRTstar.cpp:513-526, BITstar.cpp:965-973, AITstar.cpp:1163-1168,
+ *   EITstar.cpp:1064-1069); each reports only solutions that reach the goal. So an anytime planner that spends the
+ *   whole planning time in one solve is cut short once its cost converges.
+ * - After a solve in which no planner reported a solution, the best exact path cost, once. This feeds the planners
+ *   that report nothing (SBL, EST, LBKPIECE1, BKPIECE1, KPIECE1, BiTRRT, RRT, RRTConnect, TRRT, PRM, PRMstar,
+ *   LazyPRMstar, SPARS). A solution already reported in that solve is not fed again.
+ *
+ * While it is set, the problem definition's intermediate-solution callback is replaced for the solve by one that feeds
+ * this test and then calls the callback set before; that callback is restored afterwards, also when the solve throws.
+ * With RRTstar this has a side effect of OMPL's: with any callback set, RRTstar skips a sample equal to its nearest
+ * tree state (RRTstar.cpp:268). With several planners, the reports of all of them feed the one average. Once
+ * converged it stays converged. Like OMPL's condition, it assumes positive path costs.
  */
 struct OMPLCostConvergence
 {
@@ -80,7 +91,12 @@ struct OMPLSolverConfig
   /** @brief Max planning time allowed in seconds */
   double planning_time = 5.0;
 
-  /** @brief The max number of solutions. If max solutions are hit it will exit even if other threads are running. */
+  /**
+   * @brief With @ref optimize, the optimize loop stops between solves once the problem definition holds this many
+   * solutions, an exact one among them, after a solve that returned before the deadline, and reports MAX_SOLUTIONS
+   * (see OMPLTerminationReason for the precedence). A solve that ran to the deadline never reports it, whatever the
+   * count. Without @ref optimize it is unused.
+   */
   int max_solutions = 10;
 
   /**
@@ -136,16 +152,8 @@ struct OMPLSolverConfig
    *   isSatisfied() while it optimizes (RRTstar, PRMstar, LazyPRMstar, PRM, SPARS) therefore ends its solve as soon
    *   as its best cost meets the threshold, instead of running to the deadline. The profile's objective is restored
    *   afterwards. This needs an objective on the profile: without one, only the check below applies.
-   * - After every solve of the optimize loop, for planners that return at their first solution (RRTConnect, RRT,
-   *   ...).
-   *
-   * Reported reasons:
-   * - The objective's own isSatisfied() is checked first and reports OBJECTIVE_SATISFIED, also when the threshold
-   *   holds too.
-   * - Only exact solutions count: an approximate solution never meets the threshold.
-   * - A solve that ran to the deadline reports TIME_LIMIT, even when its solution meets the threshold: the time
-   *   limit, not the threshold, ended it. This is the case for a planner that neither checks isSatisfied() nor
-   *   returns at its first solution.
+   * - After every solve of the optimize loop, on the best solution, whether or not that solve ran to the deadline.
+   *   Only an exact solution meets it. Its place in the precedence of reasons is given on OMPLTerminationReason.
    *
    * Ranking: a planner that reports its solution as optimized marks it so when the wrapped isSatisfied() accepts it,
    * and OMPL ranks optimized solutions ahead of all others whatever their cost (ompl::base::PlannerSolution::operator<,
@@ -158,7 +166,8 @@ struct OMPLSolverConfig
    * @brief End the optimize loop once the best path cost converges, see OMPLCostConvergence.
    *
    * Unset (the default) disables it. Requires @ref optimize; a solve with this set and @ref optimize false fails.
-   * As with @ref cost_threshold, a solve that ran to the deadline reports TIME_LIMIT, even when the cost converged.
+   * Converged is reported as COST_CONVERGED whether convergence cut the solve short or the deadline ended the solve in
+   * which it converged; its place in the precedence of reasons is given on OMPLTerminationReason.
    */
   std::optional<OMPLCostConvergence> cost_convergence;
 

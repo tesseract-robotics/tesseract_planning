@@ -40,15 +40,18 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 namespace tesseract::motion_planners
 {
 /**
- * @brief Why the OMPL solve of one planned segment ended.
+ * @brief Which criterion the solution returned for one planned segment satisfies.
  *
- * OMPLMotionPlanner::solve reports one per planned segment in a successful response's message, see
- * OMPLMotionPlanner::solve. The string form of each value (toString) is its enumerator name.
+ * OMPLMotionPlanner::solve reports one per planned segment, next to whether that segment's solve reached its
+ * planning_time deadline (see OMPLMotionPlanner::solve for the message). The reason answers "which criterion does the
+ * returned solution satisfy", not "what stopped the clock": whether the deadline was reached is the separate fact.
+ * The string form of each value (toString) is its enumerator name.
  *
- * A token names the check that ended the loop, not the outcome: only the response's success says the goal was
- * reached. OBJECTIVE_SATISFIED is also reported on a failed solve, where the best solution may be approximate.
- * MAX_SOLUTIONS is reported on a failed solve only when the planner returned before the deadline holding
- * approximate solutions alone; a failed solve that ran to the deadline reports TIME_LIMIT.
+ * With OMPLSolverConfig::optimize, the optimize loop judges the best solution after every solve against the criteria
+ * set, strongest first, and the first that holds ends the loop and is the reason:
+ * OBJECTIVE_SATISFIED, then COST_THRESHOLD, then COST_CONVERGED, then MAX_SOLUTIONS. Only an exact solution meets a
+ * criterion. TIME_LIMIT is reported when none holds by the deadline. Without optimize, the reason is FIRST_SOLUTION.
+ * NO_OBJECTIVE is reported when optimize is set but the problem has no objective.
  */
 enum class OMPLTerminationReason
 {
@@ -56,30 +59,28 @@ enum class OMPLTerminationReason
   FIRST_SOLUTION,
   /** @brief OMPLSolverConfig::optimize is true but the problem has no optimization objective */
   NO_OBJECTIVE,
-  /**
-   * @brief The optimization objective's own isSatisfied() accepted the best path cost. That solution may be
-   * approximate on a failed solve: the token does not mean the goal was reached.
-   */
+  /** @brief The optimization objective's own isSatisfied() accepts the cost of the returned exact solution */
   OBJECTIVE_SATISFIED,
   /**
-   * @brief The best exact solution's cost is at least as good as OMPLSolverConfig::cost_threshold, and the solve
-   * ended before the deadline (see OMPLSolverConfig::cost_threshold)
+   * @brief The returned exact solution's cost is at least as good as OMPLSolverConfig::cost_threshold under the
+   * objective's isCostBetterThan, whether or not its solve ran to the deadline
    */
   COST_THRESHOLD,
   /**
-   * @brief OMPLSolverConfig::cost_convergence found that the best path cost stopped improving, and the solve
-   * ended before the deadline. It counts exact solutions only.
+   * @brief OMPLSolverConfig::cost_convergence has converged on the exact solutions fed to it, whether convergence
+   * cut the solve short or the deadline ended the solve in which it converged
    */
   COST_CONVERGED,
   /**
-   * @brief The problem definition holds OMPLSolverConfig::max_solutions solutions, and the solve ended before the
-   * deadline. Approximate solutions count too, so on a failed solve the token does not mean the goal was reached.
+   * @brief The loop stopped between solves because the problem definition held OMPLSolverConfig::max_solutions
+   * solutions, an exact one among them, after a solve that returned before the deadline. A solve that ran to the
+   * deadline never reports it: an anytime planner (AIT*, EIT*) files every improvement into the problem
+   * definition, so its one solve can hold max_solutions solutions by the time the deadline ends it.
    */
   MAX_SOLUTIONS,
   /**
-   * @brief OMPLSolverConfig::planning_time elapsed. Also reported when a solve that ran to the deadline met the cost
-   * threshold, converged or reached max_solutions: an anytime planner (AIT*, EIT*) files every improvement into the
-   * problem definition within one solve that only the deadline ends.
+   * @brief None of the criteria set holds for the returned solution: planning_time ran out without an exact solution,
+   * or with one that meets no criterion
    */
   TIME_LIMIT,
 };
@@ -117,9 +118,11 @@ public:
    *
    * Note: This does not use the request information because everything is provided by config parameter
    *
-   * On success the response message is "Found valid solution (termination: <TOKEN>[, <TOKEN>...])" with one
-   * OMPLTerminationReason token (toString) per planned segment, in program order. When no segment needed planning
-   * the message is "Found valid solution".
+   * On success the response message is "Found valid solution (termination: <ENTRY>[, <ENTRY>...])" with one entry
+   * per planned segment, in program order. An entry is "<TOKEN> deadline_reached=<true|false>": the segment's
+   * OMPLTerminationReason token (toString), and whether its last solve returned at or after the planning_time
+   * deadline. When no segment needed planning the message is "Found valid solution". A failed optimizing solve's
+   * message is "Failed to find valid solution: termination: <ENTRY>".
    *
    * An exception thrown on a planner thread (for example by a user-supplied optimization objective) is rethrown
    * here, unchanged, after every planner thread of that segment has stopped. The first exception stops the other

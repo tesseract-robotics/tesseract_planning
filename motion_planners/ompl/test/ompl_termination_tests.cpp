@@ -20,15 +20,20 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <ompl/base/goals/GoalSampleableRegion.h>
 #include <ompl/base/objectives/PathLengthOptimizationObjective.h>
 #include <ompl/base/objectives/StateCostIntegralObjective.h>
+#include <ompl/geometric/PathGeometric.h>
 #include <ompl/geometric/SimpleSetup.h>
 #include <ompl/geometric/planners/rrt/RRTConnect.h>
 #include <ompl/util/Exception.h>
 #include <ompl/util/RandomNumbers.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -100,6 +105,37 @@ constexpr double SHORT_PLANNING_TIME_S = 1.0;
 
 /** @brief No solve of this problem collects this many solutions within GENEROUS_PLANNING_TIME_S */
 constexpr int UNREACHABLE_MAX_SOLUTIONS = std::numeric_limits<int>::max();
+
+/*
+ * The improvements EIT* and AIT* report through the intermediate-solution callback on this problem (box, SEED, one
+ * planner, macOS arm64, libc++): path lengths 6.22, 4.72, 3.32, 2.07, 2.01 rad within the first 0.7 s of the solve,
+ * then rarely: EIT* reported its 10th at 24 s, AIT* only 9 within GENEROUS_PLANNING_TIME_S. OMPL's default
+ * OMPLCostConvergence (window 10) therefore cannot be the test of the in-solve feed here.
+ */
+/**
+ * @brief Convergence window for the anytime-planner tests: the 5th report fills it within the first 0.7 s of the solve
+ */
+constexpr std::size_t ANYTIME_SOLUTIONS_WINDOW = 5;
+/**
+ * @brief Convergence epsilon for the anytime-planner tests (dimensionless fraction): the 5th report moves the
+ * average from 4.08 to 3.67 rad, 10.2 %, so 0.2 converges there with a factor of ~2 to spare
+ */
+constexpr double ANYTIME_EPSILON = 0.2;
+
+/** @brief The OMPLCostConvergence of the anytime-planner tests */
+OMPLCostConvergence anytimeConvergence()
+{
+  OMPLCostConvergence convergence;
+  convergence.solutions_window = ANYTIME_SOLUTIONS_WINDOW;
+  convergence.epsilon = ANYTIME_EPSILON;
+  return convergence;
+}
+
+/**
+ * @brief A max_solutions EIT* collects within SHORT_PLANNING_TIME_S on this problem: it files each reported
+ * improvement into the problem definition, and reports 7 within the first 0.72 s (see ANYTIME_SOLUTIONS_WINDOW)
+ */
+constexpr int ANYTIME_REACHABLE_MAX_SOLUTIONS = 5;
 
 /**
  * @brief A path length (rad, joint space) every RRTConnect solution of this problem beats. The straight line from
@@ -401,6 +437,140 @@ struct OmplExceptionConfigurator : public OMPLPlannerConfigurator
   OMPLPlannerType getType() const override { return OMPLPlannerType::RRTConnect; }
 };
 
+/**
+ * @brief A planner that returns the straight path from the start state to the goal at once, as a first-solution
+ * planner does, and reports it through the problem definition's intermediate-solution callback @p reports times per
+ * solve, as an anytime planner reports each improvement.
+ *
+ * Every solution costs the same, so OMPLCostConvergence converges on exactly its solutions_window-th feed: the number
+ * of solutions held when the solve ends tells how many feeds the solves made. With @p wait_for_deadline, each solve
+ * first waits until its termination condition fires, then reports and returns.
+ */
+class StraightPathPlanner : public ompl::base::Planner
+{
+public:
+  StraightPathPlanner(const ompl::base::SpaceInformationPtr& si, std::size_t reports, bool wait_for_deadline)
+    : Planner(si, "StraightPathPlanner"), reports_(reports), wait_for_deadline_(wait_for_deadline)
+  {
+  }
+
+  ompl::base::PlannerStatus solve(const ompl::base::PlannerTerminationCondition& ptc) override
+  {
+    while (wait_for_deadline_ && !ptc)
+      std::this_thread::sleep_for(std::chrono::milliseconds(DEADLINE_POLL_INTERVAL_MS));
+
+    ompl::base::State* goal_state = si_->allocState();
+    pdef_->getGoal()->as<ompl::base::GoalSampleableRegion>()->sampleGoal(goal_state);
+    auto path = std::make_shared<ompl::geometric::PathGeometric>(si_, pdef_->getStartState(0), goal_state);
+    si_->freeState(goal_state);
+
+    const ompl::base::Cost cost = path->cost(pdef_->getOptimizationObjective());
+    const std::vector<const ompl::base::State*> states(path->getStates().begin(), path->getStates().end());
+    pdef_->addSolutionPath(path, false, 0.0, getName());
+    if (pdef_->getIntermediateSolutionCallback())
+    {
+      for (std::size_t i = 0; i < reports_; ++i)
+        pdef_->getIntermediateSolutionCallback()(this, states, cost);
+    }
+    return ompl::base::PlannerStatus::EXACT_SOLUTION;
+  }
+
+private:
+  std::size_t reports_;
+  bool wait_for_deadline_;
+};
+
+/** @brief Creates StraightPathPlanner; the type is unused by planning */
+struct StraightPathConfigurator : public OMPLPlannerConfigurator
+{
+  StraightPathConfigurator(std::size_t reports, bool wait_for_deadline)
+    : reports(reports), wait_for_deadline(wait_for_deadline)
+  {
+  }
+
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override
+  {
+    return std::make_shared<StraightPathPlanner>(si, reports, wait_for_deadline);
+  }
+  OMPLPlannerType getType() const override { return OMPLPlannerType::RRTConnect; }
+
+  /** @brief Intermediate-solution reports per solve */
+  std::size_t reports;
+  /** @brief Whether each solve waits for its termination condition before it reports and returns */
+  bool wait_for_deadline;
+};
+
+/**
+ * @brief RRTConnect that records, after each of its solves, the cost of the best solution the problem holds: the cost
+ * the optimize loop feeds OMPLCostConvergence once per solve
+ */
+class CostRecordingRRTConnect : public ompl::geometric::RRTConnect
+{
+public:
+  CostRecordingRRTConnect(const ompl::base::SpaceInformationPtr& si, std::shared_ptr<std::vector<double>> costs)
+    : RRTConnect(si), costs_(std::move(costs))
+  {
+  }
+
+  ompl::base::PlannerStatus solve(const ompl::base::PlannerTerminationCondition& ptc) override
+  {
+    const ompl::base::PlannerStatus status = ompl::geometric::RRTConnect::solve(ptc);
+    if (pdef_->hasExactSolution())
+      costs_->push_back(pdef_->getSolutionPath()->cost(pdef_->getOptimizationObjective()).value());
+    return status;
+  }
+
+private:
+  std::shared_ptr<std::vector<double>> costs_;
+};
+
+/** @brief Creates CostRecordingRRTConnect, all recording into @ref costs */
+struct CostRecordingRRTConnectConfigurator : public OMPLPlannerConfigurator
+{
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override
+  {
+    return std::make_shared<CostRecordingRRTConnect>(std::move(si), costs);
+  }
+  OMPLPlannerType getType() const override { return OMPLPlannerType::RRTConnect; }
+
+  /** @brief The best cost after each solve (objective cost units), in solve order */
+  std::shared_ptr<std::vector<double>> costs{ std::make_shared<std::vector<double>>() };
+};
+
+/**
+ * @brief The 1-based feed at which OMPL's convergence rule declares convergence over @p costs, if any.
+ *
+ * An independent restatement of OMPL 1.7 CostConvergenceTerminationCondition::processNewSolution
+ * (CostConvergenceTerminationCondition.cpp:53-69), the oracle for the step at which the planner's port converges.
+ */
+std::optional<std::size_t> convergenceStep(const std::vector<double>& costs, const OMPLCostConvergence& config)
+{
+  double average{ 0.0 };
+  for (std::size_t feed = 1; feed <= costs.size(); ++feed)
+  {
+    const auto window = static_cast<double>(std::min(feed, config.solutions_window));
+    const double lower = (1.0 - config.epsilon) * average;
+    const double upper = (1.0 + config.epsilon) * average;
+    average = ((window - 1.0) * average + costs[feed - 1]) / window;
+    if (std::min(feed, config.solutions_window) == config.solutions_window && average > lower && average < upper)
+      return feed;
+  }
+  return std::nullopt;
+}
+
+/** @brief An intermediate-solution callback a user set on the problem definition; counts its calls */
+struct CountingCallback
+{
+  void operator()(const ompl::base::Planner* /*planner*/,
+                  const std::vector<const ompl::base::State*>& /*states*/,
+                  const ompl::base::Cost /*cost*/) const
+  {
+    ++*calls;
+  }
+
+  std::shared_ptr<std::atomic<std::size_t>> calls{ std::make_shared<std::atomic<std::size_t>>(0) };
+};
+
 /** @brief Path length; remembers the last objective it created, to check which objective a problem holds */
 class RecordingObjectiveProfile : public OMPLRealVectorMoveProfile
 {
@@ -528,7 +698,31 @@ void testProfileSerialization(const std::shared_ptr<OMPLRealVectorMoveProfile>& 
                                                                                                           name);
 }
 
-std::string expectedMessage(const std::string& tokens) { return "Found valid solution (termination: " + tokens + ")"; }
+/** @brief expectedMessage's deadline_reached for a segment whose last solve returned at or after its deadline */
+constexpr bool DEADLINE_REACHED = true;
+/** @brief expectedMessage's deadline_reached for a segment whose last solve returned before its deadline */
+constexpr bool BEFORE_DEADLINE = false;
+
+/** @brief One segment's entry in a response message: its reason token and whether its solve reached the deadline */
+std::string entry(const std::string& token, bool deadline_reached)
+{
+  return token + " deadline_reached=" + (deadline_reached ? "true" : "false");
+}
+
+/** @brief The success message for @p entries, one per planned segment */
+std::string expectedMessage(const std::vector<std::string>& entries)
+{
+  std::string message = "Found valid solution (termination: " + entries.front();
+  for (auto it = std::next(entries.begin()); it != entries.end(); ++it)
+    message += ", " + *it;
+  return message + ")";
+}
+
+/** @brief The success message for one planned segment */
+std::string expectedMessage(const std::string& token, bool deadline_reached)
+{
+  return expectedMessage(std::vector<std::string>{ entry(token, deadline_reached) });
+}
 }  // namespace
 
 // Keep this test first in the file: every OMPL RNG draws its seed from one process-wide generator, so the plan
@@ -557,7 +751,7 @@ TEST(OMPLTermination, DefaultsUnchanged)  // NOLINT
   ASSERT_TRUE(response.successful) << response.message;
 
   // Default config: optimize with a path length objective until max_solutions (10) solutions exist
-  EXPECT_EQ(response.message, expectedMessage("MAX_SOLUTIONS"));
+  EXPECT_EQ(response.message, expectedMessage("MAX_SOLUTIONS", BEFORE_DEADLINE));
 
   const auto moves = response.results.flatten(&moveFilter);
   ASSERT_EQ(moves.size(), reference.size());
@@ -582,7 +776,7 @@ TEST(OMPLTermination, DefaultProfileConfigUnchanged)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("MAX_SOLUTIONS"));
+  EXPECT_EQ(response.message, expectedMessage("MAX_SOLUTIONS", BEFORE_DEADLINE));
 }
 
 TEST(OMPLTermination, ObjectiveThresholdReportsObjectiveSatisfied)  // NOLINT
@@ -595,7 +789,7 @@ TEST(OMPLTermination, ObjectiveThresholdReportsObjectiveSatisfied)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("OBJECTIVE_SATISFIED"));
+  EXPECT_EQ(response.message, expectedMessage("OBJECTIVE_SATISFIED", BEFORE_DEADLINE));
 }
 
 TEST(OMPLTermination, CostThresholdReportsCostThreshold)  // NOLINT
@@ -609,7 +803,7 @@ TEST(OMPLTermination, CostThresholdReportsCostThreshold)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD"));
+  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD", BEFORE_DEADLINE));
 }
 
 TEST(OMPLTermination, CostThresholdEndsOptimizingPlannerSolve)  // NOLINT
@@ -628,15 +822,16 @@ TEST(OMPLTermination, CostThresholdEndsOptimizingPlannerSolve)  // NOLINT
   const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD"));
+  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD", BEFORE_DEADLINE));
   // Evidence that the threshold, not the deadline, ended the solve; the reason above is the gate
   EXPECT_LT(elapsed_s, GENEROUS_PLANNING_TIME_S);
 }
 
-TEST(OMPLTermination, CostThresholdMetAtDeadlineReportsTimeLimit)  // NOLINT
+TEST(OMPLTermination, CostThresholdMetAtDeadlineReportsCostThreshold)  // NOLINT
 {
   // RunsToDeadlinePlanner holds a solution that meets the threshold but only returns when the deadline fires. The
-  // deadline ended the solve, so the reason is TIME_LIMIT, not COST_THRESHOLD.
+  // reason names the criterion the solution meets, COST_THRESHOLD; that the deadline ended the solve is reported
+  // next to it.
   auto env = createEnvironment();
   auto profile = createProfile<OMPLRealVectorMoveProfile, RunsToDeadlineConfigurator>();
   profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
@@ -646,7 +841,7 @@ TEST(OMPLTermination, CostThresholdMetAtDeadlineReportsTimeLimit)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT"));
+  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD", DEADLINE_REACHED));
 }
 
 TEST(OMPLTermination, ApproximateSolutionNeverMeetsCostThreshold)  // NOLINT
@@ -662,7 +857,7 @@ TEST(OMPLTermination, ApproximateSolutionNeverMeetsCostThreshold)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   EXPECT_FALSE(response.successful);
-  EXPECT_EQ(response.message, "Failed to find valid solution: termination: TIME_LIMIT");
+  EXPECT_EQ(response.message, "Failed to find valid solution: termination: " + entry("TIME_LIMIT", DEADLINE_REACHED));
 }
 
 TEST(OMPLTermination, UnreachableCostThresholdReportsTimeLimit)  // NOLINT
@@ -676,7 +871,7 @@ TEST(OMPLTermination, UnreachableCostThresholdReportsTimeLimit)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT"));
+  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT", DEADLINE_REACHED));
 }
 
 TEST(OMPLTermination, CostThresholdRespectsMaximizingObjective)  // NOLINT
@@ -691,7 +886,7 @@ TEST(OMPLTermination, CostThresholdRespectsMaximizingObjective)  // NOLINT
     profile->solver_config.cost_threshold = MAXIMIZING_REACHABLE_THRESHOLD_RAD;
     PlannerResponse response = planner.solve(createRequest(env, profile));
     ASSERT_TRUE(response.successful) << response.message;
-    EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD"));
+    EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD", BEFORE_DEADLINE));
   }
 
   {  // No path is this long, so under maximization no solution meets it
@@ -701,7 +896,7 @@ TEST(OMPLTermination, CostThresholdRespectsMaximizingObjective)  // NOLINT
     profile->solver_config.cost_threshold = MAXIMIZING_UNREACHABLE_THRESHOLD_RAD;
     PlannerResponse response = planner.solve(createRequest(env, profile));
     ASSERT_TRUE(response.successful) << response.message;
-    EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT"));
+    EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT", DEADLINE_REACHED));
   }
 }
 
@@ -720,7 +915,8 @@ TEST(OMPLTermination, ObjectiveSatisfiedTakesPrecedenceOverCostThreshold)  // NO
     profile->solver_config.cost_threshold = PATH_LENGTH_THRESHOLD_RAD;
     PlannerResponse response = planner.solve(createRequest(env, profile));
     ASSERT_TRUE(response.successful) << response.message;
-    EXPECT_EQ(response.message, expectedMessage("OBJECTIVE_SATISFIED")) << "optimizing planner: " << optimizing_planner;
+    EXPECT_EQ(response.message, expectedMessage("OBJECTIVE_SATISFIED", BEFORE_DEADLINE))
+        << "optimizing planner: " << optimizing_planner;
   }
 }
 
@@ -739,7 +935,7 @@ TEST(OMPLTermination, CostThresholdRestoresProfileObjective)  // NOLINT
   // Success
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD"));
+  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD", BEFORE_DEADLINE));
   ASSERT_NE(profile->created_objective, nullptr);
   const auto cached = std::static_pointer_cast<CachedSimpleSetups>(response.data);
   ASSERT_NE(cached, nullptr);
@@ -770,9 +966,234 @@ TEST(OMPLTermination, CostConvergenceEndsBeforePlanningTime)  // NOLINT
   const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED"));
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
   // Evidence that convergence, not the deadline, ended the solve; the reason above is the gate
   EXPECT_LT(elapsed_s, GENEROUS_PLANNING_TIME_S);
+}
+
+TEST(OMPLTermination, CostConvergenceEndsEITstarSolve)  // NOLINT
+{
+  // EIT* spends the whole planning time in one solve and reports every improvement through the intermediate-solution
+  // callback. Convergence must end that solve, not wait for the deadline.
+  auto env = createEnvironment();
+  auto profile = createProfile<OMPLRealVectorMoveProfile, EITstarConfigurator>();
+  profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+  profile->solver_config.cost_convergence = anytimeConvergence();
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  const auto start = std::chrono::steady_clock::now();
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
+  // Evidence that convergence, not the deadline, ended the solve; the reason above is the gate
+  EXPECT_LT(elapsed_s, GENEROUS_PLANNING_TIME_S);
+}
+
+TEST(OMPLTermination, CostConvergenceEndsAITstarSolve)  // NOLINT
+{
+  // As CostConvergenceEndsEITstarSolve, for AIT*. RRTstar reports through the callback too, but not usefully here:
+  // without the box its first solution is the straight line, the optimum, so it reports once and never converges.
+  auto env = createEnvironment();
+  auto profile = createProfile<OMPLRealVectorMoveProfile, AITstarConfigurator>();
+  profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+  profile->solver_config.cost_convergence = anytimeConvergence();
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  const auto start = std::chrono::steady_clock::now();
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
+  // Evidence that convergence, not the deadline, ended the solve; the reason above is the gate
+  EXPECT_LT(elapsed_s, GENEROUS_PLANNING_TIME_S);
+}
+
+TEST(OMPLTermination, CostConvergenceFeedsFirstSolutionPlannerOncePerSolve)  // NOLINT
+{
+  // RRTConnect reports no intermediate solutions, so each solve of the optimize loop feeds its best cost once. The
+  // loop must end on exactly the solve at which OMPL's rule converges over those costs.
+  auto env = createEnvironment();
+  auto configurator = std::make_shared<CostRecordingRRTConnectConfigurator>();
+  auto profile = createProfile();
+  profile->solver_config.planners = { configurator };
+  profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+  profile->solver_config.cost_convergence = OMPLCostConvergence{};
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
+
+  const std::vector<double>& costs = *configurator->costs;
+  const std::optional<std::size_t> step = convergenceStep(costs, *profile->solver_config.cost_convergence);
+  ASSERT_TRUE(step.has_value());
+  EXPECT_EQ(*step, costs.size());
+
+  // One solution per solve, so the problem holds as many solutions as there were feeds
+  const auto cached = std::static_pointer_cast<CachedSimpleSetups>(response.data);
+  ASSERT_NE(cached, nullptr);
+  ASSERT_EQ(cached->size(), 1U);
+  EXPECT_EQ(cached->front()->getProblemDefinition()->getSolutionCount(), costs.size());
+}
+
+TEST(OMPLTermination, CostConvergenceFeedsReportedSolutionOnce)  // NOLINT
+{
+  // Each solve returns one solution and reports it once through the intermediate-solution callback. A solution fed
+  // through the callback must not be fed again after its solve: convergence on equal costs then takes exactly
+  // solutions_window solves, where a double feed would take half as many.
+  const OMPLCostConvergence convergence;
+  for (const std::size_t reports : { std::size_t{ 0 }, std::size_t{ 1 } })
+  {
+    auto env = createEnvironment(Obstacle::NONE);
+    auto profile = createProfile();
+    profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(reports, false) };
+    profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+    profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+    profile->solver_config.cost_convergence = convergence;
+
+    OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+    PlannerResponse response = planner.solve(createRequest(env, profile));
+    ASSERT_TRUE(response.successful) << response.message;
+    EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE)) << "reports per solve: " << reports;
+
+    const auto cached = std::static_pointer_cast<CachedSimpleSetups>(response.data);
+    ASSERT_NE(cached, nullptr);
+    ASSERT_EQ(cached->size(), 1U);
+    EXPECT_EQ(cached->front()->getProblemDefinition()->getSolutionCount(), convergence.solutions_window)
+        << "reports per solve: " << reports;
+  }
+}
+
+TEST(OMPLTermination, CostConvergenceChainsAndRestoresUserCallback)  // NOLINT
+{
+  // While cost_convergence is set, the optimize loop takes the problem definition's intermediate-solution callback.
+  // A callback the user set must still be called, and must be the problem definition's callback again after the
+  // solve, whether the solve succeeded or threw.
+  auto env = createEnvironment(Obstacle::NONE);
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+
+  const OMPLCostConvergence convergence;
+  auto profile = createProfile();
+  profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(1, false) };
+  profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+  profile->solver_config.cost_convergence = convergence;
+
+  // A first solve builds the cached problem; it had no callback, and has none after
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  const auto cached = std::static_pointer_cast<CachedSimpleSetups>(response.data);
+  ASSERT_NE(cached, nullptr);
+  ASSERT_EQ(cached->size(), 1U);
+  const ompl::base::ProblemDefinitionPtr& pdef = cached->front()->getProblemDefinition();
+  EXPECT_FALSE(static_cast<bool>(pdef->getIntermediateSolutionCallback()));
+
+  // Success: one report per solve, and convergence after solutions_window solves
+  const CountingCallback user_callback;
+  pdef->setIntermediateSolutionCallback(user_callback);
+  PlannerRequest request = createRequest(env, profile);
+  request.data = response.data;
+  response = planner.solve(request);
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
+  EXPECT_EQ(user_callback.calls->load(), convergence.solutions_window);
+  EXPECT_NE(pdef->getIntermediateSolutionCallback().target<CountingCallback>(), nullptr);
+
+  // Exception: plan the same cached problem again with a planner that throws
+  profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(1, false),
+                                      std::make_shared<const OmplExceptionConfigurator>() };
+  request = createRequest(env, profile);
+  request.data = response.data;
+  EXPECT_THROW(planner.solve(request), ompl::Exception);  // NOLINT
+  EXPECT_NE(pdef->getIntermediateSolutionCallback().target<CountingCallback>(), nullptr);
+}
+
+TEST(OMPLTermination, CostConvergedAtDeadlineReportsCostConverged)  // NOLINT
+{
+  // The planner reports solutions_window equal-cost solutions only once the deadline has fired, so convergence is
+  // reached in the solve that the deadline ended. The reason names the criterion, COST_CONVERGED; that the deadline
+  // ended the solve is reported next to it.
+  auto env = createEnvironment(Obstacle::NONE);
+  const OMPLCostConvergence convergence;
+  auto profile = createProfile();
+  profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(convergence.solutions_window,
+                                                                                       true) };
+  profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+  profile->solver_config.cost_convergence = convergence;
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", DEADLINE_REACHED));
+}
+
+TEST(OMPLTermination, CostThresholdTakesPrecedenceOverCostConvergence)  // NOLINT
+{
+  // One solve returns a solution that meets the threshold and reports it solutions_window times, so convergence holds
+  // after that solve too. The fixed precedence names the threshold.
+  auto env = createEnvironment(Obstacle::NONE);
+  const OMPLCostConvergence convergence;
+  auto profile = createProfile();
+  profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(convergence.solutions_window,
+                                                                                       false) };
+  profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
+  profile->solver_config.cost_threshold = PATH_LENGTH_THRESHOLD_RAD;
+  profile->solver_config.cost_convergence = convergence;
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_THRESHOLD", BEFORE_DEADLINE));
+}
+
+TEST(OMPLTermination, CostConvergenceTakesPrecedenceOverMaxSolutions)  // NOLINT
+{
+  // One solve returns one solution, reaching max_solutions = 1, and reports it solutions_window times, so convergence
+  // holds after that solve too. The fixed precedence names convergence.
+  auto env = createEnvironment(Obstacle::NONE);
+  const OMPLCostConvergence convergence;
+  auto profile = createProfile();
+  profile->solver_config.planners = { std::make_shared<const StraightPathConfigurator>(convergence.solutions_window,
+                                                                                       false) };
+  profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = 1;
+  profile->solver_config.cost_convergence = convergence;
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
+}
+
+TEST(OMPLTermination, AnytimePlannerSolutionCountAtDeadlineReportsTimeLimit)  // NOLINT
+{
+  // EIT* files every improvement into the problem definition within its one solve, which only the deadline ends. Its
+  // solution count reaching max_solutions inside that solve is bookkeeping, not the loop stopping on the count: with
+  // no criterion set, the reason is TIME_LIMIT.
+  auto env = createEnvironment();
+  auto profile = createProfile<OMPLRealVectorMoveProfile, EITstarConfigurator>();
+  profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
+  profile->solver_config.max_solutions = ANYTIME_REACHABLE_MAX_SOLUTIONS;
+
+  OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(createRequest(env, profile));
+  ASSERT_TRUE(response.successful) << response.message;
+  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT", DEADLINE_REACHED));
+
+  // The case under test: the solve did collect max_solutions solutions
+  const auto cached = std::static_pointer_cast<CachedSimpleSetups>(response.data);
+  ASSERT_NE(cached, nullptr);
+  ASSERT_EQ(cached->size(), 1U);
+  EXPECT_GE(cached->front()->getProblemDefinition()->getSolutionCount(),
+            static_cast<std::size_t>(profile->solver_config.max_solutions));
 }
 
 TEST(OMPLTermination, TimeLimitReported)  // NOLINT
@@ -785,7 +1206,7 @@ TEST(OMPLTermination, TimeLimitReported)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT"));
+  EXPECT_EQ(response.message, expectedMessage("TIME_LIMIT", DEADLINE_REACHED));
 }
 
 TEST(OMPLTermination, FirstSolutionWhenNotOptimizing)  // NOLINT
@@ -798,7 +1219,7 @@ TEST(OMPLTermination, FirstSolutionWhenNotOptimizing)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("FIRST_SOLUTION"));
+  EXPECT_EQ(response.message, expectedMessage("FIRST_SOLUTION", BEFORE_DEADLINE));
 
   // The first solution must beat PATH_LENGTH_THRESHOLD_RAD for the threshold tests to test the threshold
   double path_length_rad{ 0.0 };
@@ -819,7 +1240,7 @@ TEST(OMPLTermination, NoObjectiveReported)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("NO_OBJECTIVE"));
+  EXPECT_EQ(response.message, expectedMessage("NO_OBJECTIVE", BEFORE_DEADLINE));
 }
 
 TEST(OMPLTermination, OneReasonPerPlannedSegment)  // NOLINT
@@ -832,7 +1253,8 @@ TEST(OMPLTermination, OneReasonPerPlannedSegment)  // NOLINT
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile, true));
   ASSERT_TRUE(response.successful) << response.message;
-  EXPECT_EQ(response.message, expectedMessage("FIRST_SOLUTION, FIRST_SOLUTION"));
+  EXPECT_EQ(response.message,
+            expectedMessage({ entry("FIRST_SOLUTION", BEFORE_DEADLINE), entry("FIRST_SOLUTION", BEFORE_DEADLINE) }));
 }
 
 TEST(OMPLTermination, ConvergenceRequiresOptimize)  // NOLINT
