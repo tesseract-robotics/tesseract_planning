@@ -542,13 +542,17 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
           break;
         }
 
-        if (convergence && exact && convergence->processNewSolution(obj_cost.value()))
+        // Convergence and the solution count follow the same rule: an anytime planner (AIT*, EIT*) files every
+        // improvement into the problem definition, so its one solve can hold max_solutions solutions, or converge,
+        // by the time the deadline ends it
+        if (convergence && exact && convergence->processNewSolution(obj_cost.value()) && returned_before_deadline)
         {
           reason = OMPLTerminationReason::COST_CONVERGED;
           break;
         }
 
-        if (pdef->getSolutionCount() >= static_cast<std::size_t>(solver_config.max_solutions))
+        if (returned_before_deadline &&
+            pdef->getSolutionCount() >= static_cast<std::size_t>(solver_config.max_solutions))
         {
           reason = OMPLTerminationReason::MAX_SOLUTIONS;
           break;

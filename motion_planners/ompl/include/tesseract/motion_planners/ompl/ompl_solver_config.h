@@ -158,6 +158,7 @@ struct OMPLSolverConfig
    * @brief End the optimize loop once the best path cost converges, see OMPLCostConvergence.
    *
    * Unset (the default) disables it. Requires @ref optimize; a solve with this set and @ref optimize false fails.
+   * As with @ref cost_threshold, a solve that ran to the deadline reports TIME_LIMIT, even when the cost converged.
    */
   std::optional<OMPLCostConvergence> cost_convergence;
 

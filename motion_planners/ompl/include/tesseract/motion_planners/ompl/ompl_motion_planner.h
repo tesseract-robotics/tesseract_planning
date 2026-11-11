@@ -45,9 +45,10 @@ namespace tesseract::motion_planners
  * OMPLMotionPlanner::solve reports one per planned segment in a successful response's message, see
  * OMPLMotionPlanner::solve. The string form of each value (toString) is its enumerator name.
  *
- * A token names the check that ended the loop, not the outcome. OBJECTIVE_SATISFIED and MAX_SOLUTIONS are also
- * reported on a failed solve, where the best solution may be approximate, so neither token means the goal was
- * reached: only the response's success does.
+ * A token names the check that ended the loop, not the outcome: only the response's success says the goal was
+ * reached. OBJECTIVE_SATISFIED is also reported on a failed solve, where the best solution may be approximate.
+ * MAX_SOLUTIONS is reported on a failed solve only when the planner returned before the deadline holding
+ * approximate solutions alone; a failed solve that ran to the deadline reports TIME_LIMIT.
  */
 enum class OMPLTerminationReason
 {
@@ -66,16 +67,20 @@ enum class OMPLTerminationReason
    */
   COST_THRESHOLD,
   /**
-   * @brief OMPLSolverConfig::cost_convergence found that the best path cost stopped improving. It counts exact
-   * solutions only.
+   * @brief OMPLSolverConfig::cost_convergence found that the best path cost stopped improving, and the solve
+   * ended before the deadline. It counts exact solutions only.
    */
   COST_CONVERGED,
   /**
-   * @brief The problem definition holds OMPLSolverConfig::max_solutions solutions. Approximate solutions count too,
-   * so on a failed solve the token does not mean the goal was reached.
+   * @brief The problem definition holds OMPLSolverConfig::max_solutions solutions, and the solve ended before the
+   * deadline. Approximate solutions count too, so on a failed solve the token does not mean the goal was reached.
    */
   MAX_SOLUTIONS,
-  /** @brief OMPLSolverConfig::planning_time elapsed */
+  /**
+   * @brief OMPLSolverConfig::planning_time elapsed. Also reported when a solve that ran to the deadline met the cost
+   * threshold, converged or reached max_solutions: an anytime planner (AIT*, EIT*) files every improvement into the
+   * problem definition within one solve that only the deadline ends.
+   */
   TIME_LIMIT,
 };
 
