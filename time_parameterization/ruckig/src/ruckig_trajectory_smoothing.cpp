@@ -49,9 +49,36 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/kinematics/joint_group.h>
 #include <tesseract/environment/environment.h>
 
+// Ruckig is linked statically. Hide the code its headers instantiate here, so that another Ruckig loaded in the same
+// process neither binds to it nor replaces it. Include the standard headers Ruckig uses first: library functions
+// declared hidden do not link.
+#include <algorithm>
+#include <array>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <exception>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <vector>
+#ifdef __GNUC__
+#pragma GCC visibility push(hidden)
+#endif
 #include <ruckig/input_parameter.hpp>
 #include <ruckig/ruckig.hpp>
 #include <ruckig/trajectory.hpp>
+#ifdef __GNUC__
+#pragma GCC visibility pop
+#endif
 
 namespace tesseract::time_parameterization
 {
