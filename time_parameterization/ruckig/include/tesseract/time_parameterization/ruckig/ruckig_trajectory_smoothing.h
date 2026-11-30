@@ -44,8 +44,13 @@ public:
   RuckigTrajectorySmoothing& operator=(RuckigTrajectorySmoothing&&) = delete;
 
   /**
-   * @brief Smooth the program's velocities and accelerations with Ruckig, stretching its times where needed
-   * @details When it returns false, the cause is logged and the program is unchanged.
+   * @brief Check each segment of the program with Ruckig and stretch the segments that fail
+   * @details A segment passes if Ruckig reaches its end state from its start state within the limits in exactly the
+   * segment's duration. A stretched waypoint's state is scaled as a time scaling scales it, velocity by 1 / f and
+   * acceleration by 1 / f^2, with the larger factor f of its two segments. Waypoint velocities and accelerations are
+   * first clamped into the limits in use, which changes a state beyond them without reporting it, so the program must
+   * be timed against the same limits. Ruckig's trajectories are not written into the program. When it returns false,
+   * the cause is logged and the program is unchanged.
    * @return True if successful, otherwise false
    */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,

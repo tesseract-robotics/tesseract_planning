@@ -37,7 +37,6 @@
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <memory>
 #include <tesseract/common/logging.h>
-#include <cassert>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing.h>
@@ -120,53 +119,12 @@ std::string toString(ruckig::Result result)
 
 RuckigTrajectorySmoothing::RuckigTrajectorySmoothing(std::string name) : TimeParameterization(std::move(name)) {}
 
-void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_input,
-                        InstructionsTrajectory& trajectory,
-                        Eigen::Index current_index,
-                        Eigen::Index next_index,
-                        const Eigen::Ref<const Eigen::VectorXd>& min_velocity,
-                        const Eigen::Ref<const Eigen::VectorXd>& max_velocity,
-                        const Eigen::Ref<const Eigen::VectorXd>& min_acceleration,
-                        const Eigen::Ref<const Eigen::VectorXd>& max_acceleration)
-{
-  // Set current state
-  const auto& current_position = trajectory.getPosition(current_index);
-  Eigen::VectorXd& current_velocity = trajectory.getVelocity(current_index);
-  Eigen::VectorXd& current_accleration = trajectory.getAcceleration(current_index);
-
-  // clamp due to small numerical errors
-  current_velocity = current_velocity.array().min(max_velocity.array()).max(min_velocity.array());
-  current_accleration = current_accleration.array().min(max_acceleration.array()).max(min_acceleration.array());
-
-  const Eigen::VectorXd& next_position = trajectory.getPosition(next_index);
-  Eigen::VectorXd& next_velocity = trajectory.getVelocity(next_index);
-  Eigen::VectorXd& next_accleration = trajectory.getAcceleration(next_index);
-
-  // clamp due to small numerical errors
-  next_velocity = next_velocity.array().min(max_velocity.array()).max(min_velocity.array());
-  next_accleration = next_accleration.array().min(max_acceleration.array()).max(min_acceleration.array());
-
-  // Update input
-  ruckig_input.current_position =
-      std::vector<double>(current_position.data(), current_position.data() + current_position.rows());
-  ruckig_input.current_velocity =
-      std::vector<double>(current_velocity.data(), current_velocity.data() + current_velocity.rows());
-  ruckig_input.current_acceleration =
-      std::vector<double>(current_accleration.data(), current_accleration.data() + current_accleration.rows());
-
-  ruckig_input.target_position = std::vector<double>(next_position.data(), next_position.data() + next_position.rows());
-  ruckig_input.target_velocity = std::vector<double>(next_velocity.data(), next_velocity.data() + next_velocity.rows());
-  ruckig_input.target_acceleration =
-      std::vector<double>(next_accleration.data(), next_accleration.data() + next_accleration.rows());
-}
-
 bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeInstruction& composite_instruction,
                                         const tesseract::environment::Environment& env,
                                         const tesseract::common::ProfileDictionary& profiles) const
 {
-  // Smooth a copy, so that the program is unchanged on failure
-  tesseract::command_language::CompositeInstruction smoothed{ composite_instruction };
-  auto flattened = smoothed.flatten(tesseract::command_language::moveFilter);
+  // Nothing is written to the program until smoothing has succeeded, so that it is unchanged on failure
+  auto flattened = composite_instruction.flatten(tesseract::command_language::moveFilter);
   if (flattened.size() < 2)
     return true;
 
@@ -325,8 +283,8 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   }
 
   // Create input parameters
-  const auto dof = static_cast<std::size_t>(jg->numJoints());
-  const auto num_waypoints = flattened.size();
+  const Eigen::Index n_dof = jg->numJoints();
+  const auto dof = static_cast<std::size_t>(n_dof);
   ruckig::InputParameter<ruckig::DynamicDOFs> ruckig_input{ dof };
   ruckig::Ruckig<ruckig::DynamicDOFs> otg{ dof };
   ruckig::Trajectory<ruckig::DynamicDOFs> ruckig_trajectory{ dof };
@@ -352,129 +310,134 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   ruckig_input.max_jerk = std::vector<double>(max_jerk.data(), max_jerk.data() + max_jerk.rows());
 
-  // Get origina data
-  std::vector<Eigen::VectorXd> original_velocities;
-  std::vector<Eigen::VectorXd> original_accelerations;
-  Eigen::VectorXd original_duration_from_previous;
-
-  original_velocities.reserve(num_waypoints);
-  original_accelerations.reserve(num_waypoints);
-  original_duration_from_previous.resize(static_cast<Eigen::Index>(num_waypoints));
-
-  original_velocities.push_back(trajectory.getVelocity(0));
-  original_accelerations.push_back(trajectory.getAcceleration(0));
-  // Durations are measured from the first waypoint's time, which stays fixed
-  const double start_time = trajectory.getTimeFromStart(0);
-  original_duration_from_previous[0] = 0;
-  double previous_time = start_time;
-  for (Eigen::Index i = 1; i < static_cast<Eigen::Index>(num_waypoints); ++i)
+  // The original states, one column per waypoint, clamped into the limits against rounding errors
+  const auto n = static_cast<Eigen::Index>(flattened.size());
+  Eigen::MatrixXd velocities(n_dof, n);
+  Eigen::MatrixXd accelerations(n_dof, n);
+  Eigen::VectorXd original_times(n);
+  for (Eigen::Index k = 0; k < n; ++k)
   {
-    original_velocities.push_back(trajectory.getVelocity(i));
-    original_accelerations.push_back(trajectory.getAcceleration(i));
-    const double current_time = trajectory.getTimeFromStart(i);
-    original_duration_from_previous(i) = current_time - previous_time;
-    previous_time = current_time;
+    velocities.col(k) =
+        trajectory.getVelocity(k).array().min(max_scaled_velocity.array()).max(min_scaled_velocity.array());
+    accelerations.col(k) =
+        trajectory.getAcceleration(k).array().min(max_scaled_acceleration.array()).max(min_scaled_acceleration.array());
+    original_times(k) = trajectory.getTimeFromStart(k);
   }
 
-  // Smooth trajectory
+  // Each segment has its own duration extension factor. A waypoint takes the larger factor of its two segments, and
+  // its state is scaled as a time scaling by that factor scales it: velocity by 1 / f, acceleration by 1 / f^2.
+  Eigen::VectorXd factors = Eigen::VectorXd::Ones(n - 1);
+  auto waypointFactor = [&factors, n](Eigen::Index k) {
+    return std::max(k > 0 ? factors(k - 1) : 1.0, k < n - 1 ? factors(k) : 1.0);
+  };
+
+  Eigen::VectorXd times = original_times;
+
+  // A segment is checked again whenever its duration or the factor of either waypoint has changed since it last
+  // passed, so that every segment of the result has passed with exactly its own states and duration
+  struct Checked
+  {
+    double duration{ -1 };
+    double start_factor{ -1 };
+    double end_factor{ -1 };
+  };
+  std::vector<Checked> passed(static_cast<std::size_t>(n - 1));
+
   ruckig::Result ruckig_result{};
   Eigen::Index failed_segment{ 0 };
   double failed_segment_duration{ 0 };
   double failed_ruckig_duration{ 0 };
   double failed_duration_extension_factor{ 1 };
-  double duration_extension_factor{ 1 };
-  bool smoothing_complete{ false };
-  while ((duration_extension_factor < ci_profile->max_duration_extension_factor) && !smoothing_complete)
+  std::vector<Eigen::Index> failed;
+  while (true)
   {
-    for (Eigen::Index waypoint_idx = 0; waypoint_idx < static_cast<Eigen::Index>(num_waypoints) - 1; ++waypoint_idx)
+    failed.clear();
+    for (Eigen::Index i = 0; i < n - 1; ++i)
     {
-      // Get Next Input
-      getNextRuckigInput(ruckig_input,
-                         trajectory,
-                         waypoint_idx,
-                         waypoint_idx + 1,
-                         min_scaled_velocity,
-                         max_scaled_velocity,
-                         min_scaled_acceleration,
-                         max_scaled_acceleration);
+      const double segment_duration = times(i + 1) - times(i);
+      const double start_factor = waypointFactor(i);
+      const double end_factor = waypointFactor(i + 1);
+      Checked& last = passed[static_cast<std::size_t>(i)];
+      if (last.duration == segment_duration && last.start_factor == start_factor && last.end_factor == end_factor)
+        continue;
+
+      Eigen::Map<Eigen::VectorXd>(ruckig_input.current_position.data(), n_dof) = trajectory.getPosition(i);
+      Eigen::Map<Eigen::VectorXd>(ruckig_input.current_velocity.data(), n_dof) = velocities.col(i) / start_factor;
+      Eigen::Map<Eigen::VectorXd>(ruckig_input.current_acceleration.data(), n_dof) =
+          accelerations.col(i) / (start_factor * start_factor);
+      Eigen::Map<Eigen::VectorXd>(ruckig_input.target_position.data(), n_dof) = trajectory.getPosition(i + 1);
+      Eigen::Map<Eigen::VectorXd>(ruckig_input.target_velocity.data(), n_dof) = velocities.col(i + 1) / end_factor;
+      Eigen::Map<Eigen::VectorXd>(ruckig_input.target_acceleration.data(), n_dof) =
+          accelerations.col(i + 1) / (end_factor * end_factor);
 
       // The segment fits if Ruckig can reach the next waypoint in the segment's own duration. Given that duration
       // as its minimum, Ruckig returns it exactly when it can, and a longer one when it cannot.
-      const double segment_duration =
-          trajectory.getTimeFromStart(waypoint_idx + 1) - trajectory.getTimeFromStart(waypoint_idx);
       // A segment longer than Ruckig's limit passes when its time-optimal trajectory fits, which leaves blocked
       // intervals beyond that limit unchecked
       ruckig_input.minimum_duration =
           segment_duration <= MAX_RUCKIG_DURATION ? std::optional<double>(segment_duration) : std::nullopt;
       ruckig_result = otg.calculate(ruckig_input, ruckig_trajectory);
-      const bool fits =
-          (ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration);
-
-      if ((waypoint_idx == static_cast<Eigen::Index>(num_waypoints) - 2) && fits)
+      if (ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration)
       {
-        smoothing_complete = true;
-        break;
+        last = { segment_duration, start_factor, end_factor };
+        continue;
       }
 
-      // Extend the trajectory duration if Ruckig could not reach the waypoint in time
-      if (!fits)
+      if (failed.empty())
       {
-        failed_segment = waypoint_idx;
+        failed_segment = i;
         failed_segment_duration = segment_duration;
         failed_ruckig_duration = ruckig_trajectory.get_duration();
-        failed_duration_extension_factor = duration_extension_factor;
-        duration_extension_factor *= ci_profile->duration_extension_fraction;
-        Eigen::VectorXd new_duration_from_previous = original_duration_from_previous;
-
-        double time_from_start = start_time;
-        for (Eigen::Index time_stretch_idx = 1; time_stretch_idx < static_cast<Eigen::Index>(num_waypoints);
-             ++time_stretch_idx)
-        {
-          assert(time_stretch_idx < original_duration_from_previous.rows());
-          const double duration_from_previous =
-              duration_extension_factor * original_duration_from_previous(time_stretch_idx);
-          new_duration_from_previous(time_stretch_idx) = duration_from_previous;
-          time_from_start += duration_from_previous;
-
-          // re-calculate waypoint velocity and acceleration
-          const double timestep =
-              new_duration_from_previous.sum() / static_cast<double>(new_duration_from_previous.rows() - 1);
-          Eigen::VectorXd new_velocity =
-              (1 / duration_extension_factor) * original_velocities[static_cast<std::size_t>(time_stretch_idx)];
-          Eigen::VectorXd new_acceleration = (new_velocity - trajectory.getVelocity(time_stretch_idx - 1)) / timestep;
-          trajectory.setData(time_stretch_idx, new_velocity, new_acceleration, time_from_start);
-        }
-        // Begin the while() loop again
-        break;
+        failed_duration_extension_factor = factors(i);
       }
+      failed.push_back(i);
+    }
+
+    if (failed.empty())
+      break;
+
+    // Stretch every failed segment
+    for (const Eigen::Index i : failed)
+    {
+      factors(i) *= ci_profile->duration_extension_fraction;
+      if (factors(i) >= ci_profile->max_duration_extension_factor)
+      {
+        if (ruckig_result == ruckig::Result::Working)
+          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} needs {} s but has {} s at "
+                              "duration extension factor {}.",
+                              failed_segment,
+                              failed_segment + 1,
+                              failed_ruckig_duration,
+                              failed_segment_duration,
+                              failed_duration_extension_factor);
+        else
+          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} failed with Ruckig result {} "
+                              "({}) at duration extension factor {}.",
+                              failed_segment,
+                              failed_segment + 1,
+                              toString(ruckig_result),
+                              static_cast<int>(ruckig_result),
+                              failed_duration_extension_factor);
+        return false;
+      }
+    }
+
+    // A segment stretched by f moves every later waypoint by (f - 1) times the segment's duration. Unstretched times
+    // are kept exactly.
+    double shift{ 0 };
+    for (Eigen::Index k = 1; k < n; ++k)
+    {
+      shift += (factors(k - 1) - 1) * (original_times(k) - original_times(k - 1));
+      times(k) = original_times(k) + shift;
     }
   }
 
-  if (!smoothing_complete)
+  // Write the smoothed states into the program
+  for (Eigen::Index k = 0; k < n; ++k)
   {
-    if (ruckig_result == ruckig::Result::Working)
-      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} needs {} s but has {} s at "
-                          "duration extension factor {}.",
-                          failed_segment,
-                          failed_segment + 1,
-                          failed_ruckig_duration,
-                          failed_segment_duration,
-                          failed_duration_extension_factor);
-    else
-      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} failed with Ruckig result {} "
-                          "({}) at duration extension factor {}.",
-                          failed_segment,
-                          failed_segment + 1,
-                          toString(ruckig_result),
-                          static_cast<int>(ruckig_result),
-                          failed_duration_extension_factor);
-    return false;
+    const double factor = waypointFactor(k);
+    trajectory.setData(k, velocities.col(k) / factor, accelerations.col(k) / (factor * factor), times(k));
   }
-
-  // Write the smoothed states into the program's own instructions
-  InstructionsTrajectory result(composite_instruction.flatten(tesseract::command_language::moveFilter));
-  for (Eigen::Index i = 0; i < trajectory.size(); ++i)
-    result.setData(i, trajectory.getVelocity(i), trajectory.getAcceleration(i), trajectory.getTimeFromStart(i));
 
   return true;
 }
