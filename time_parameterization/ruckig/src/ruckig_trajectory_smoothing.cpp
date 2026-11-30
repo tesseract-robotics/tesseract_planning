@@ -84,73 +84,6 @@ namespace tesseract::time_parameterization
 {
 RuckigTrajectorySmoothing::RuckigTrajectorySmoothing(std::string name) : TimeParameterization(std::move(name)) {}
 
-#ifdef WITH_ONLINE_CLIENT
-bool RuckigTrajectorySmoothing::compute(TrajectoryContainer& trajectory,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_velocity,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_acceleration,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_jerk,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_velocity_scaling_factors,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_acceleration_scaling_factors,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_jerk_scaling_factors) const
-{
-  if (trajectory.size() < 2)
-    return true;
-
-  if (max_velocity.size() != trajectory.dof() || max_acceleration.size() != trajectory.dof())
-    return false;
-
-  // Create input parameters
-  const std::size_t end_index = trajectory.size() - 1;
-  ruckig::InputParameter<trajectory.dof()> input;
-
-  input.max_velocity = std::vector<double>(max_velocity.data(), max_velocity.data() + max_velocity.rows());
-  input.max_acceleration =
-      std::vector<double>(max_acceleration.data(), max_acceleration.data() + max_acceleration.rows());
-  //  input.max_jerk = {4.0, 3.0, 2.0};
-
-  {  // Set start position
-    const Eigen::VectorXd& position = trajectory.getPosition(static_cast<Eigen::Index>(0));
-    const Eigen::VectorXd& velocity = trajectory.getVelocity(static_cast<Eigen::Index>(0));
-    const Eigen::VectorXd& accleration = trajectory.getAcceleration(static_cast<Eigen::Index>(0));
-
-    input.current_position = std::vector<double>(position.data(), position.data() + position.rows());
-
-    if (velocity.rows() != 0)
-      input.current_velocity = std::vector<double>(velocity.data(), velocity.data() + velocity.rows());
-
-    if (accleration.rows() != 0)
-      input.current_acceleration = std::vector<double>(accleration.data(), accleration.data() + accleration.rows());
-  }
-
-  {  // Set end position
-    const Eigen::VectorXd& position = trajectory.getPosition(static_cast<Eigen::Index>(end_index));
-    const Eigen::VectorXd& velocity = trajectory.getVelocity(static_cast<Eigen::Index>(end_index));
-    const Eigen::VectorXd& accleration = trajectory.getAcceleration(static_cast<Eigen::Index>(end_index));
-
-    input.target_position = std::vector<double>(position.data(), position.data() + position.rows());
-
-    if (velocity.rows() != 0)
-      input.target_velocity = std::vector<double>(velocity.data(), velocity.data() + velocity.rows());
-
-    if (accleration.rows() != 0)
-      input.target_acceleration = std::vector<double>(accleration.data(), accleration.data() + accleration.rows());
-  }
-
-  // Add intermediate positions
-  for (std::size_t j = 1; j < trajectory.size() - 1; j++)
-    input.intermediate_positions.push_back(std::vector<double>(position.data(), position.data() + position.rows()));
-
-  // We don't need to pass the control rate (cycle time) when using only offline features
-  ruckig::Ruckig<trajectory.dof()> otg;
-  ruckig::Trajectory<trajectory.dof()> trajectory;
-
-  // Calculate the trajectory in an offline manner (outside of the control loop)
-  ruckig::Result result = otg.calculate(input, trajectory);
-  if (result != ruckig::Result::Finished)
-    return false;
-}
-#else
-
 void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_input,
                         InstructionsTrajectory& trajectory,
                         Eigen::Index current_index,
@@ -386,5 +319,4 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   return true;
 }
-#endif
 }  // namespace tesseract::time_parameterization
