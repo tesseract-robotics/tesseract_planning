@@ -53,6 +53,21 @@ struct RuckigTrajectorySmoothingCompositeProfile : public tesseract::common::Pro
   double max_duration_extension_factor{ 10 };
 
   /**
+   * @brief The factor the velocity limits are scaled by
+   * @details Must be greater than 0 and at most 1. Applies to the limits in use, overridden or not. Only stretching
+   * brings a waypoint velocity within the scaled limit, so a program with a velocity at the full limit needs this
+   * factor to be at least 1 / max_duration_extension_factor.
+   */
+  double max_velocity_scaling_factor{ 1 };
+  /**
+   * @brief The factor the acceleration limits are scaled by
+   * @details Must be greater than 0 and at most 1. Applies to the limits in use, overridden or not. Jerk limits are
+   * never scaled. Only stretching brings a waypoint acceleration within the scaled limit, so a program with an
+   * acceleration at the full limit needs this factor to be at least 1 / max_duration_extension_factor^2.
+   */
+  double max_acceleration_scaling_factor{ 1 };
+
+  /**
    * @brief Indicate if overriding limits, otherwise manipulator limits will be used.
    * @details The limits used, these or the manipulator's, must meet the conditions below. A joint without a jerk
    * limit (infinite on both sides) must not have a zero acceleration limit on either side, nor an infinite velocity
