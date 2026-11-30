@@ -13,6 +13,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/move_instruction.h>
 #include <tesseract/command_language/state_waypoint.h>
+#include <tesseract/time_parameterization/instructions_trajectory.h>
 #include <tesseract/time_parameterization/ruckig/cereal_serialization.h>
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing.h>
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing_profiles.h>
@@ -565,6 +566,74 @@ TEST_F(RuckigTrajectorySmoothingUnit, ClampsToAsymmetricVelocityLimits)  // NOLI
   // Clamped into the limits, the segment fits without stretching
   EXPECT_EQ(endTime(program), 0.5);
   EXPECT_EQ(waypoint(program, 1).getVelocity()[0], -1);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidWaypoints)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+  const auto profile = createProfile();
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 2).getPosition().conservativeResize(5);
+    expectRejected(invalid, profile, { "waypoint 2", "5 positions" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    std::vector<tesseract::common::JointId> joint_ids = waypoint(invalid, 1).getJointIds();
+    std::swap(joint_ids[0], joint_ids[1]);
+    waypoint(invalid, 1).setJointIds(joint_ids);
+    expectRejected(invalid, profile, { "waypoint 1", "joint ids" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 3).setVelocity(Eigen::VectorXd());
+    expectRejected(invalid, profile, { "waypoint 3", "0 velocities" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsNonIncreasingTimes)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+  const std::size_t last = program.flatten(moveFilter).size() - 1;
+  const auto profile = createProfile();
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 3).setTime(waypoint(invalid, 2).getTime());
+    expectRejected(invalid, profile, { "strictly increasing" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, last).setTime(NaN);
+    expectRejected(invalid, profile, { "strictly increasing" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, last).setTime(waypoint(invalid, last - 1).getTime() - 0.1);
+    expectRejected(invalid, profile, { "strictly increasing" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MeasuresDurationsFromStartTime)  // NOLINT
+{
+  // This program needs stretching, which depends on the durations
+  CompositeInstruction program = createTimedProgram();
+  CompositeInstruction shifted = program;
+  InstructionsTrajectory shifted_states(shifted);
+  for (Eigen::Index i = 0; i < shifted_states.size(); ++i)
+    shifted_states.setData(
+        i, shifted_states.getVelocity(i), shifted_states.getAcceleration(i), shifted_states.getTimeFromStart(i) + 10);
+
+  const double input_end_time = endTime(program);
+  EXPECT_TRUE(smooth(program, createProfile()));
+  EXPECT_TRUE(smooth(shifted, createProfile()));
+  EXPECT_GT(endTime(program), input_end_time);
+
+  const InstructionsTrajectory states(program);
+  for (Eigen::Index i = 0; i < states.size(); ++i)
+  {
+    EXPECT_NEAR(shifted_states.getTimeFromStart(i), states.getTimeFromStart(i) + 10, 1e-9) << "waypoint " << i;
+    EXPECT_TRUE(shifted_states.getVelocity(i).isApprox(states.getVelocity(i), 1e-9)) << "waypoint " << i;
+  }
 }
 
 int main(int argc, char** argv)
