@@ -1,6 +1,8 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
+#include <cmath>
+#include <limits>
 #include <tesseract/common/logging.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -69,6 +71,73 @@ CompositeInstruction createStraightTrajectory()
   return program;
 }
 
+const double INF = std::numeric_limits<double>::infinity();
+const double NaN = std::numeric_limits<double>::quiet_NaN();
+
+/** @brief Symmetric limits [-value, value] for all six joints */
+Eigen::MatrixX2d symmetricLimits(double value)
+{
+  Eigen::MatrixX2d limits(6, 2);
+  limits.col(0) = Eigen::VectorXd::Constant(6, -value);
+  limits.col(1) = Eigen::VectorXd::Constant(6, value);
+  return limits;
+}
+
+/** @brief The ABB IRB 2400's velocity limits */
+Eigen::MatrixX2d velocityLimits()
+{
+  Eigen::MatrixX2d limits(6, 2);
+  limits.col(1) << 2.088, 2.082, 3.27, 3.6, 3.3, 3.078;
+  limits.col(0) = -limits.col(1);
+  return limits;
+}
+
+bool same(double a, double b) { return a == b || (std::isnan(a) && std::isnan(b)); }
+
+bool same(const Eigen::VectorXd& a, const Eigen::VectorXd& b)
+{
+  return a.size() == b.size() && ((a.array() == b.array()) || (a.array().isNaN() && b.array().isNaN())).all();
+}
+
+/** @brief Expect identical waypoint states, counting NaN equal to NaN */
+void expectSameStates(const CompositeInstruction& actual, const CompositeInstruction& expected)
+{
+  const auto a = actual.flatten(moveFilter);
+  const auto e = expected.flatten(moveFilter);
+  ASSERT_EQ(a.size(), e.size());
+  for (std::size_t i = 0; i < a.size(); ++i)
+  {
+    const auto& aw = a[i].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+    const auto& ew = e[i].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+    EXPECT_TRUE(same(aw.getPosition(), ew.getPosition())) << "waypoint " << i;
+    EXPECT_TRUE(same(aw.getVelocity(), ew.getVelocity())) << "waypoint " << i;
+    EXPECT_TRUE(same(aw.getAcceleration(), ew.getAcceleration())) << "waypoint " << i;
+    EXPECT_TRUE(same(aw.getTime(), ew.getTime())) << "waypoint " << i;
+  }
+}
+
+/** @brief Collect the messages logged while in scope */
+class LogCapture
+{
+public:
+  LogCapture()
+    : handler_id_(tesseract::common::addLogRecordHandler(
+          [this](const tesseract::common::LogRecord& record) { log_ += record.message + "\n"; }))
+  {
+  }
+  ~LogCapture() { tesseract::common::removeLogRecordHandler(handler_id_); }
+  LogCapture(const LogCapture&) = delete;
+  LogCapture& operator=(const LogCapture&) = delete;
+  LogCapture(LogCapture&&) = delete;
+  LogCapture& operator=(LogCapture&&) = delete;
+
+  const std::string& str() const { return log_; }
+
+private:
+  std::string log_;
+  tesseract::common::LogRecordHandlerId handler_id_;
+};
+
 class RuckigTrajectorySmoothingUnit : public ::testing::Test
 {
 protected:
@@ -92,6 +161,60 @@ protected:
     manip_.manipulator = "manipulator";
     manip_.working_frame = "base_link";
     manip_.tcp_frame = "tool0";
+  }
+
+  /** @brief The straight trajectory, timed by ISP */
+  CompositeInstruction createTimedProgram() const
+  {
+    CompositeInstruction program = createStraightTrajectory();
+    program.setManipulatorInfo(manip_);
+
+    auto profile = std::make_shared<IterativeSplineParameterizationCompositeProfile>();
+    profile->add_points = true;
+    profile->override_limits = true;
+    profile->velocity_limits = velocityLimits();
+    profile->acceleration_limits = symmetricLimits(1);
+
+    tesseract::common::ProfileDictionary profiles;
+    profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile);
+    EXPECT_TRUE(IterativeSplineParameterization(name_).compute(program, *env_, profiles));
+    return program;
+  }
+
+  /** @brief A profile overriding the limits with the ones the ISP pass used, and jerk limits of 1000 */
+  static RuckigTrajectorySmoothingCompositeProfile::Ptr createProfile()
+  {
+    auto profile = std::make_shared<RuckigTrajectorySmoothingCompositeProfile>();
+    profile->override_limits = true;
+    profile->velocity_limits = velocityLimits();
+    profile->acceleration_limits = symmetricLimits(1);
+    profile->jerk_limits = symmetricLimits(1000);
+    return profile;
+  }
+
+  bool smooth(CompositeInstruction& program, const RuckigTrajectorySmoothingCompositeProfile::Ptr& profile) const
+  {
+    tesseract::common::ProfileDictionary profiles;
+    profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile);
+    return RuckigTrajectorySmoothing(name_).compute(program, *env_, profiles);
+  }
+
+  /** @brief Expect smoothing to fail, log every one of messages, and leave the program unchanged */
+  void expectRejected(const CompositeInstruction& program,
+                      const RuckigTrajectorySmoothingCompositeProfile::Ptr& profile,
+                      const std::vector<std::string>& messages) const
+  {
+    CompositeInstruction smoothed = program;
+    std::string log;
+    {
+      LogCapture capture;
+      EXPECT_FALSE(smooth(smoothed, profile));
+      log = capture.str();
+    }
+    for (const auto& message : messages)
+      EXPECT_NE(log.find(message), std::string::npos) << "'" << message << "' not in the log: " << log;
+
+    expectSameStates(smoothed, program);
   }
 };
 
@@ -257,6 +380,14 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolv
   // Error
   std::string empty_name;
   EXPECT_ANY_THROW(RuckigTrajectorySmoothing(std::move(empty_name)));  // NOLINT
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, FailureLeavesProgramUnchanged)  // NOLINT
+{
+  // joint_1 moves, so a zero jerk limit makes every segment impossible
+  auto profile = createProfile();
+  profile->jerk_limits.row(0) << 0, 0;
+  expectRejected(createTimedProgram(), profile, { "waypoint 0 to 1", "ErrorZeroLimits" });
 }
 
 int main(int argc, char** argv)
