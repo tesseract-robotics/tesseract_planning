@@ -82,6 +82,36 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::time_parameterization
 {
+namespace
+{
+/** @brief Name a Ruckig result */
+std::string toString(ruckig::Result result)
+{
+  switch (result)
+  {
+    case ruckig::Result::Working:
+      return "Working (the segment does not fit in one time step)";
+    case ruckig::Result::Finished:
+      return "Finished";
+    case ruckig::Result::Error:
+      return "Error";
+    case ruckig::Result::ErrorInvalidInput:
+      return "ErrorInvalidInput";
+    case ruckig::Result::ErrorTrajectoryDuration:
+      return "ErrorTrajectoryDuration";
+    case ruckig::Result::ErrorPositionalLimits:
+      return "ErrorPositionalLimits";
+    case ruckig::Result::ErrorZeroLimits:
+      return "ErrorZeroLimits";
+    case ruckig::Result::ErrorExecutionTimeCalculation:
+      return "ErrorExecutionTimeCalculation";
+    case ruckig::Result::ErrorSynchronizationCalculation:
+      return "ErrorSynchronizationCalculation";
+  }
+  return "unknown";
+}
+}  // namespace
+
 RuckigTrajectorySmoothing::RuckigTrajectorySmoothing(std::string name) : TimeParameterization(std::move(name)) {}
 
 void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_input,
@@ -157,8 +187,9 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
                                         const tesseract::environment::Environment& env,
                                         const tesseract::common::ProfileDictionary& profiles) const
 {
-  // Create data structures for checking for plan profile overrides
-  auto flattened = composite_instruction.flatten(tesseract::command_language::moveFilter);
+  // Smooth a copy, so that the program is unchanged on failure
+  tesseract::command_language::CompositeInstruction smoothed{ composite_instruction };
+  auto flattened = smoothed.flatten(tesseract::command_language::moveFilter);
   if (flattened.size() < 2)
     return true;
 
@@ -254,6 +285,8 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   // Smooth trajectory
   ruckig::Result ruckig_result{};
+  Eigen::Index failed_segment{ 0 };
+  double failed_duration_extension_factor{ 1 };
   double duration_extension_factor{ 1 };
   bool smoothing_complete{ false };
   while ((duration_extension_factor < ci_profile->max_duration_extension_factor) && !smoothing_complete)
@@ -276,6 +309,8 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       // Extend the trajectory duration if Ruckig could not reach the waypoint successfully
       if (ruckig_result != ruckig::Result::Finished)
       {
+        failed_segment = waypoint_idx;
+        failed_duration_extension_factor = duration_extension_factor;
         duration_extension_factor *= ci_profile->duration_extension_fraction;
         Eigen::VectorXd new_duration_from_previous = original_duration_from_previous;
 
@@ -313,9 +348,20 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   if (ruckig_result != ruckig::Result::Finished)
   {
-    TESSERACT_LOG_ERROR("Ruckig trajectory smoothing failed. Ruckig error code: {}", static_cast<int>(ruckig_result));
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} failed with Ruckig result {} ({}) "
+                        "at duration extension factor {}.",
+                        failed_segment,
+                        failed_segment + 1,
+                        toString(ruckig_result),
+                        static_cast<int>(ruckig_result),
+                        failed_duration_extension_factor);
     return false;
   }
+
+  // Write the smoothed states into the program's own instructions
+  InstructionsTrajectory result(composite_instruction.flatten(tesseract::command_language::moveFilter));
+  for (Eigen::Index i = 0; i < trajectory.size(); ++i)
+    result.setData(i, trajectory.getVelocity(i), trajectory.getAcceleration(i), trajectory.getTimeFromStart(i));
 
   return true;
 }
