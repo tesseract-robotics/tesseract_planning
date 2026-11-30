@@ -46,6 +46,10 @@ bool RuckigTrajectorySmoothingCompositeProfile::operator==(const RuckigTrajector
       duration_extension_fraction, rhs.duration_extension_fraction, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_duration_extension_factor, rhs.max_duration_extension_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_velocity_scaling_factor, rhs.max_velocity_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
   equal &= (override_limits == rhs.override_limits);
   equal &= tesseract::common::almostEqualRelativeAndAbs(velocity_limits.col(0), rhs.velocity_limits.col(0), max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(velocity_limits.col(1), rhs.velocity_limits.col(1), max_diff);

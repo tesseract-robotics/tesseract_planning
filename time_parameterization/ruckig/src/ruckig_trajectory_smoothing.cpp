@@ -158,6 +158,23 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     return false;
   }
 
+  // The checks are written as negations, so that NaN fails them
+  if (!(ci_profile->max_velocity_scaling_factor > 0) || !(ci_profile->max_velocity_scaling_factor <= 1))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_velocity_scaling_factor must be greater than 0 and at most 1, "
+                        "got {}.",
+                        ci_profile->max_velocity_scaling_factor);
+    return false;
+  }
+
+  if (!(ci_profile->max_acceleration_scaling_factor > 0) || !(ci_profile->max_acceleration_scaling_factor <= 1))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_acceleration_scaling_factor must be greater than 0 and at most "
+                        "1, got {}.",
+                        ci_profile->max_acceleration_scaling_factor);
+    return false;
+  }
+
   if (ci_profile->override_limits)
   {
     velocity_limits = ci_profile->velocity_limits;
@@ -306,28 +323,16 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   ruckig::Ruckig<ruckig::DynamicDOFs> otg{ dof };
   ruckig::Trajectory<ruckig::DynamicDOFs> ruckig_trajectory{ dof };
 
-  const Eigen::VectorXd min_scaled_velocity =
-      velocity_limits.col(0);  // (max_velocity.array() * max_velocity_scaling_factors.array()).transpose();
-  const Eigen::VectorXd max_scaled_velocity =
-      velocity_limits.col(1);  // (max_velocity.array() * max_velocity_scaling_factors.array()).transpose();
-  ruckig_input.min_velocity =
-      std::vector<double>(min_scaled_velocity.data(), min_scaled_velocity.data() + min_scaled_velocity.rows());
-  ruckig_input.max_velocity =
-      std::vector<double>(max_scaled_velocity.data(), max_scaled_velocity.data() + max_scaled_velocity.rows());
+  // Ruckig plans with the scaled velocity and acceleration limits. Jerk is never scaled.
+  auto toVector = [](const Eigen::VectorXd& v) { return std::vector<double>(v.data(), v.data() + v.size()); };
+  ruckig_input.min_velocity = toVector(ci_profile->max_velocity_scaling_factor * velocity_limits.col(0));
+  ruckig_input.max_velocity = toVector(ci_profile->max_velocity_scaling_factor * velocity_limits.col(1));
+  ruckig_input.min_acceleration = toVector(ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(0));
+  ruckig_input.max_acceleration = toVector(ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(1));
+  ruckig_input.max_jerk = toVector(max_jerk);
 
-  const Eigen::VectorXd min_scaled_acceleration =
-      acceleration_limits.col(0);  // max_acceleration.array() * max_acceleration_scaling_factors.array();
-  const Eigen::VectorXd max_scaled_acceleration =
-      acceleration_limits.col(1);  // max_acceleration.array() * max_acceleration_scaling_factors.array();
-  ruckig_input.min_acceleration = std::vector<double>(min_scaled_acceleration.data(),
-                                                      min_scaled_acceleration.data() + min_scaled_acceleration.rows());
-
-  ruckig_input.max_acceleration = std::vector<double>(max_scaled_acceleration.data(),
-                                                      max_scaled_acceleration.data() + max_scaled_acceleration.rows());
-
-  ruckig_input.max_jerk = std::vector<double>(max_jerk.data(), max_jerk.data() + max_jerk.rows());
-
-  // The original states, one column per waypoint, clamped into the limits against rounding errors
+  // The original states, one column per waypoint, clamped into the unscaled limits against rounding errors. A state
+  // above a scaled limit is left for the stretch to scale down.
   const auto n = static_cast<Eigen::Index>(flattened.size());
   Eigen::MatrixXd velocities(n_dof, n);
   Eigen::MatrixXd accelerations(n_dof, n);
@@ -335,9 +340,11 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   for (Eigen::Index k = 0; k < n; ++k)
   {
     velocities.col(k) =
-        trajectory.getVelocity(k).array().min(max_scaled_velocity.array()).max(min_scaled_velocity.array());
-    accelerations.col(k) =
-        trajectory.getAcceleration(k).array().min(max_scaled_acceleration.array()).max(min_scaled_acceleration.array());
+        trajectory.getVelocity(k).array().min(velocity_limits.col(1).array()).max(velocity_limits.col(0).array());
+    accelerations.col(k) = trajectory.getAcceleration(k)
+                               .array()
+                               .min(acceleration_limits.col(1).array())
+                               .max(acceleration_limits.col(0).array());
     original_times(k) = trajectory.getTimeFromStart(k);
   }
 
@@ -383,12 +390,16 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
           accelerations.col(i + 1) / (end_factor * end_factor);
 
       // The segment fits if Ruckig can reach the next waypoint in the segment's own duration. Given that duration
-      // as its minimum, Ruckig returns it exactly when it can, and a longer one when it cannot.
+      // as its minimum, Ruckig returns it exactly when it can, and a longer one when it cannot. Ruckig checks only
+      // the target state against the limits and brakes through them from a current state beyond them, so the
+      // current state is checked here, which also covers the first waypoint.
       // A segment longer than Ruckig's limit passes when its time-optimal trajectory fits, which leaves blocked
       // intervals beyond that limit unchecked
       ruckig_input.minimum_duration =
           segment_duration <= MAX_RUCKIG_DURATION ? std::optional<double>(segment_duration) : std::nullopt;
-      const ruckig::Result ruckig_result = otg.calculate(ruckig_input, ruckig_trajectory);
+      const ruckig::Result ruckig_result = otg.validate_input<false>(ruckig_input, true, true) ?
+                                               otg.calculate(ruckig_input, ruckig_trajectory) :
+                                               ruckig::Result::ErrorInvalidInput;
       if (ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration)
       {
         last = { segment_duration, start_factor, end_factor };

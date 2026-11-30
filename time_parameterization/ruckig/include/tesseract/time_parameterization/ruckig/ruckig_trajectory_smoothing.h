@@ -49,8 +49,10 @@ public:
    * segment's duration. A stretched waypoint's state is scaled as a time scaling scales it, velocity by 1 / f and
    * acceleration by 1 / f^2, with the larger factor f of its two segments. Waypoint velocities and accelerations are
    * first clamped into the limits in use, which changes a state beyond them without reporting it, so the program must
-   * be timed against the same limits. Ruckig's trajectories are not written into the program. When it returns false,
-   * the cause is logged and the program is unchanged.
+   * be timed against the same limits. Ruckig plans each segment to these limits, scaled by the profile's factors, so a
+   * program timed below them, by lower factors or tighter limits in the stage that timed it, can reach them between its
+   * waypoints: time it with the same limits and factors. Ruckig's trajectories are not written into the program. When
+   * it returns false, the cause is logged and the program is unchanged.
    * @return True if successful, otherwise false
    */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,

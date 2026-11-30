@@ -151,16 +151,19 @@ private:
 
 std::vector<double> toVector(const Eigen::VectorXd& v) { return { v.data(), v.data() + v.size() }; }
 
-/** @brief Expect Ruckig to reach every waypoint's state from the previous one in exactly the time between them */
+/**
+ * @brief Expect Ruckig to reach every waypoint's state from the previous one in exactly the time between them, within
+ * the profile's scaled limits
+ */
 void expectEverySegmentFits(CompositeInstruction program, const RuckigTrajectorySmoothingCompositeProfile& profile)
 {
   ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
   ruckig::InputParameter<ruckig::DynamicDOFs> input(6);
   ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
-  input.min_velocity = toVector(profile.velocity_limits.col(0));
-  input.max_velocity = toVector(profile.velocity_limits.col(1));
-  input.min_acceleration = toVector(profile.acceleration_limits.col(0));
-  input.max_acceleration = toVector(profile.acceleration_limits.col(1));
+  input.min_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(0));
+  input.max_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(1));
+  input.min_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(0));
+  input.max_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(1));
   input.max_jerk = toVector((-profile.jerk_limits.col(0)).cwiseMin(profile.jerk_limits.col(1)));
 
   const InstructionsTrajectory states(program);
@@ -174,6 +177,7 @@ void expectEverySegmentFits(CompositeInstruction program, const RuckigTrajectory
     input.target_acceleration = toVector(states.getAcceleration(i + 1));
     const double duration = states.getTimeFromStart(i + 1) - states.getTimeFromStart(i);
     input.minimum_duration = duration;
+    EXPECT_TRUE(otg.validate_input<false>(input, true, true)) << "segment " << i;
     EXPECT_EQ(otg.calculate(input, trajectory), ruckig::Result::Working) << "segment " << i;
     EXPECT_LE(trajectory.get_duration(), duration) << "segment " << i;
   }
@@ -421,6 +425,9 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolv
   profile->jerk_limits = Eigen::MatrixX2d(6, 2);
   profile->jerk_limits.col(0) << -1000, -1000, -1000, -1000, -1000, -1000;
   profile->jerk_limits.col(1) << 1000, 1000, 1000, 1000, 1000, 1000;
+
+  profile->max_velocity_scaling_factor = 0.9;
+  profile->max_acceleration_scaling_factor = 0.8;
 
   // Serialization
   tesseract::common::testSerializationDerivedClass<tesseract::common::Profile,
@@ -819,6 +826,60 @@ TEST_F(RuckigTrajectorySmoothingUnit, RejectsNonFiniteStates)  // NOLINT
     waypoint(invalid, 0).setTime(-INF);
     expectRejected(invalid, profile, { "times must be finite" });
   }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidScalingFactors)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+  for (double factor : { 0.0, -0.5, 1.1, NaN })
+  {
+    auto profile = createProfile();
+    profile->max_velocity_scaling_factor = factor;
+    expectRejected(program, profile, { "max_velocity_scaling_factor" });
+
+    profile = createProfile();
+    profile->max_acceleration_scaling_factor = factor;
+    expectRejected(program, profile, { "max_acceleration_scaling_factor" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ScalesVelocityAndAccelerationLimits)  // NOLINT
+{
+  // The 0.5 rad move needs about 1.41 s at an acceleration limit of 1 and has 2 s
+  const CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, 2 });
+  {
+    CompositeInstruction smoothed = program;
+    EXPECT_TRUE(smooth(smoothed, createProfile()));
+    expectSameStates(smoothed, program);
+  }
+  {
+    // At a quarter of the acceleration it needs about 2.83 s
+    CompositeInstruction smoothed = program;
+    auto profile = createProfile();
+    profile->max_acceleration_scaling_factor = 0.25;
+    EXPECT_TRUE(smooth(smoothed, profile));
+    EXPECT_GT(endTime(smoothed), 2 * std::sqrt(2));
+  }
+  {
+    // At a tenth of the velocity, 0.2088 rad/s, it needs more than 2.39 s
+    CompositeInstruction smoothed = program;
+    auto profile = createProfile();
+    profile->max_velocity_scaling_factor = 0.1;
+    EXPECT_TRUE(smooth(smoothed, profile));
+    EXPECT_GT(endTime(smoothed), 0.5 / 0.2088);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ScalesFirstWaypointIntoScaledLimits)  // NOLINT
+{
+  // joint_1 starts at 1 rad/s, above a quarter of its 2.088 rad/s limit. The first waypoint is no segment's target.
+  CompositeInstruction program = createRestProgram({ 0, 1 }, { 0, 4 });
+  waypoint(program, 0).getVelocity()[0] = 1;
+  auto profile = createProfile();
+  profile->max_velocity_scaling_factor = 0.25;
+  EXPECT_TRUE(smooth(program, profile));
+  EXPECT_LE(waypoint(program, 0).getVelocity()[0], 0.25 * 2.088);
+  expectEverySegmentFits(program, *profile);
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentsWithZeroJerkJoint)  // NOLINT
