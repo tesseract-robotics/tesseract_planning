@@ -52,13 +52,29 @@ struct RuckigTrajectorySmoothingCompositeProfile : public tesseract::common::Pro
    */
   double max_duration_extension_factor{ 10 };
 
-  /** @brief Indicate if overriding limits, otherwise manipulator limits will be used. */
+  /**
+   * @brief Indicate if overriding limits, otherwise manipulator limits will be used.
+   * @details The limits used, these or the manipulator's, must meet the conditions below. A joint without a jerk
+   * limit (infinite on both sides) must not have a zero acceleration limit on either side, nor an infinite velocity
+   * limit and an infinite acceleration limit, each on either side.
+   */
   bool override_limits{ false };
-  /** @brief The min/max velocities for each joint */
+  /**
+   * @brief The min/max velocities for each joint
+   * @details Requires min < 0 < max. Either may be infinite.
+   */
   Eigen::MatrixX2d velocity_limits;
-  /** @brief The min/max acceleration for each joint */
+  /**
+   * @brief The min/max acceleration for each joint
+   * @details Requires min <= 0 <= max. Either may be infinite. A zero limit holds the joint at a constant velocity.
+   */
   Eigen::MatrixX2d acceleration_limits;
-  /** @brief The min/max jerk for each joint */
+  /**
+   * @brief The min/max jerk for each joint
+   * @details Requires min <= 0 <= max. A negative max (unset) is rejected. Ruckig applies the tighter side,
+   * min(-min, max), in both directions. Zero holds the joint's acceleration constant, and +inf on both sides
+   * removes the jerk limit.
+   */
   Eigen::MatrixX2d jerk_limits;
 
   bool operator==(const RuckigTrajectorySmoothingCompositeProfile& rhs) const;

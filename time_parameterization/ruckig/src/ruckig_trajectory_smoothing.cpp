@@ -118,7 +118,9 @@ void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_inpu
                         InstructionsTrajectory& trajectory,
                         Eigen::Index current_index,
                         Eigen::Index next_index,
+                        const Eigen::Ref<const Eigen::VectorXd>& min_velocity,
                         const Eigen::Ref<const Eigen::VectorXd>& max_velocity,
+                        const Eigen::Ref<const Eigen::VectorXd>& min_acceleration,
                         const Eigen::Ref<const Eigen::VectorXd>& max_acceleration)
 {
   // Set current state
@@ -127,17 +129,16 @@ void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_inpu
   Eigen::VectorXd& current_accleration = trajectory.getAcceleration(current_index);
 
   // clamp due to small numerical errors
-  current_velocity = current_velocity.array().min(max_velocity.array()).max((-1.0 * max_velocity).array());
-  current_accleration =
-      current_accleration.array().min(max_acceleration.array()).max((-1.0 * max_acceleration).array());
+  current_velocity = current_velocity.array().min(max_velocity.array()).max(min_velocity.array());
+  current_accleration = current_accleration.array().min(max_acceleration.array()).max(min_acceleration.array());
 
   const Eigen::VectorXd& next_position = trajectory.getPosition(next_index);
   Eigen::VectorXd& next_velocity = trajectory.getVelocity(next_index);
   Eigen::VectorXd& next_accleration = trajectory.getAcceleration(next_index);
 
   // clamp due to small numerical errors
-  next_velocity = next_velocity.array().min(max_velocity.array()).max((-1.0 * max_velocity).array());
-  next_accleration = next_accleration.array().min(max_acceleration.array()).max((-1.0 * max_acceleration).array());
+  next_velocity = next_velocity.array().min(max_velocity.array()).max(min_velocity.array());
+  next_accleration = next_accleration.array().min(max_acceleration.array()).max(min_acceleration.array());
 
   // Update input
   ruckig_input.current_position =
@@ -232,7 +233,82 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   if (velocity_limits.rows() != jg->numJoints() || acceleration_limits.rows() != jg->numJoints() ||
       jerk_limits.rows() != jg->numJoints())
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: the velocity, acceleration and jerk limits have {}, {} and {} rows "
+                        "for a group of {} joints.",
+                        velocity_limits.rows(),
+                        acceleration_limits.rows(),
+                        jerk_limits.rows(),
+                        jg->numJoints());
     return false;
+  }
+
+  // Ruckig's jerk limit is symmetric: take the tighter side
+  const Eigen::VectorXd max_jerk = (-jerk_limits.col(0)).cwiseMin(jerk_limits.col(1));
+
+  // The checks are written as negations, so that NaN fails them
+  const std::vector<tesseract::common::JointId>& joint_ids = jg->getJointIds();
+  for (Eigen::Index j = 0; j < jg->numJoints(); ++j)
+  {
+    const std::string& joint = joint_ids[static_cast<std::size_t>(j)].name();
+    if (!(velocity_limits(j, 0) < 0) || !(velocity_limits(j, 1) > 0))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' velocity limits [{}, {}] must satisfy lower < 0 < "
+                          "upper.",
+                          joint,
+                          velocity_limits(j, 0),
+                          velocity_limits(j, 1));
+      return false;
+    }
+
+    if (!(acceleration_limits(j, 0) <= 0) || !(acceleration_limits(j, 1) >= 0))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' acceleration limits [{}, {}] must satisfy lower <= 0 "
+                          "<= upper.",
+                          joint,
+                          acceleration_limits(j, 0),
+                          acceleration_limits(j, 1));
+      return false;
+    }
+
+    if (jerk_limits(j, 1) < 0)
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' upper jerk limit {} is negative, which means unset. "
+                          "Set a jerk limit, or +inf for none.",
+                          joint,
+                          jerk_limits(j, 1));
+      return false;
+    }
+
+    if (!(jerk_limits(j, 0) <= 0) || !(jerk_limits(j, 1) >= 0))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' jerk limits [{}, {}] must satisfy lower <= 0 <= "
+                          "upper.",
+                          joint,
+                          jerk_limits(j, 0),
+                          jerk_limits(j, 1));
+      return false;
+    }
+
+    // Without a jerk limit, Ruckig cannot plan these joints and fails the whole segment
+    if (std::isinf(max_jerk(j)))
+    {
+      if (acceleration_limits(j, 0) == 0 || acceleration_limits(j, 1) == 0)
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' has a zero acceleration limit and no jerk limit.",
+                            joint);
+        return false;
+      }
+
+      if (!acceleration_limits.row(j).allFinite() && !velocity_limits.row(j).allFinite())
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' has an infinite velocity limit, an infinite "
+                            "acceleration limit and no jerk limit.",
+                            joint);
+        return false;
+      }
+    }
+  }
 
   // Create input parameters
   const auto dof = static_cast<std::size_t>(jg->numJoints());
@@ -259,12 +335,7 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   ruckig_input.max_acceleration = std::vector<double>(max_scaled_acceleration.data(),
                                                       max_scaled_acceleration.data() + max_scaled_acceleration.rows());
 
-  if (!(jerk_limits.col(1).array() < 0).all())
-  {
-    const Eigen::VectorXd max_scaled_jerk = jerk_limits.col(1);  // max_jerk.array() * max_jerk_scaling_factors.array();
-    ruckig_input.max_jerk =
-        std::vector<double>(max_scaled_jerk.data(), max_scaled_jerk.data() + max_scaled_jerk.rows());
-  }
+  ruckig_input.max_jerk = std::vector<double>(max_jerk.data(), max_jerk.data() + max_jerk.rows());
 
   // Get origina data
   std::vector<Eigen::VectorXd> original_velocities;
@@ -311,8 +382,14 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     for (Eigen::Index waypoint_idx = 0; waypoint_idx < static_cast<Eigen::Index>(num_waypoints) - 1; ++waypoint_idx)
     {
       // Get Next Input
-      getNextRuckigInput(
-          ruckig_input, trajectory, waypoint_idx, waypoint_idx + 1, max_scaled_velocity, max_scaled_acceleration);
+      getNextRuckigInput(ruckig_input,
+                         trajectory,
+                         waypoint_idx,
+                         waypoint_idx + 1,
+                         min_scaled_velocity,
+                         max_scaled_velocity,
+                         min_scaled_acceleration,
+                         max_scaled_acceleration);
 
       // Run Ruckig
       ruckig_result = ruckig_ptr->update(ruckig_input, ruckig_output);
