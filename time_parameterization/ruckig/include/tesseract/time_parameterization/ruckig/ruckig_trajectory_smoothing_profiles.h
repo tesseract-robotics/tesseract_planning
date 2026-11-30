@@ -41,9 +41,15 @@ struct RuckigTrajectorySmoothingCompositeProfile : public tesseract::common::Pro
   RuckigTrajectorySmoothingCompositeProfile();
   RuckigTrajectorySmoothingCompositeProfile(double duration_extension_fraction, double max_duration_extension_factor);
 
-  /** @brief The duration extension fraction */
+  /**
+   * @brief The factor each failed pass multiplies the trajectory's durations by
+   * @details Must be finite and greater than 1.
+   */
   double duration_extension_fraction{ 1.1 };
-  /** @brief The max duration extension factor */
+  /**
+   * @brief The total duration factor at which smoothing gives up
+   * @details Must be finite and greater than 1.
+   */
   double max_duration_extension_factor{ 10 };
 
   /** @brief Indicate if overriding limits, otherwise manipulator limits will be used. */
