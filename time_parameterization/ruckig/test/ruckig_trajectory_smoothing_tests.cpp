@@ -92,6 +92,16 @@ Eigen::MatrixX2d velocityLimits()
   return limits;
 }
 
+StateWaypointPoly& waypoint(CompositeInstruction& program, std::size_t i)
+{
+  return program.flatten(moveFilter)[i].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+}
+
+double endTime(const CompositeInstruction& program)
+{
+  return program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime();
+}
+
 bool same(double a, double b) { return a == b || (std::isnan(a) && std::isnan(b)); }
 
 bool same(const Eigen::VectorXd& a, const Eigen::VectorXd& b)
@@ -406,6 +416,155 @@ TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidDurationExtension)  // NOLIN
     profile->max_duration_extension_factor = factor;
     expectRejected(program, profile, { "max_duration_extension_factor" });
   }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidLimits)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+  {
+    auto profile = createProfile();
+    profile->jerk_limits.row(2) << -1000, -1;
+    expectRejected(program, profile, { "joint_3", "unset" });
+  }
+  {
+    auto profile = createProfile();
+    profile->jerk_limits.col(1).setConstant(-1);
+    expectRejected(program, profile, { "joint_1", "unset" });
+  }
+  {
+    auto profile = createProfile();
+    profile->jerk_limits(1, 0) = NaN;
+    expectRejected(program, profile, { "joint_2", "jerk limits" });
+  }
+  {
+    auto profile = createProfile();
+    profile->velocity_limits(1, 1) = NaN;
+    expectRejected(program, profile, { "joint_2", "velocity limits" });
+  }
+  {
+    auto profile = createProfile();
+    profile->velocity_limits.row(3) << 0, 0;
+    expectRejected(program, profile, { "joint_4", "velocity limits" });
+  }
+  {
+    auto profile = createProfile();
+    profile->velocity_limits.row(4) << 0.5, 3.3;
+    expectRejected(program, profile, { "joint_5", "velocity limits" });
+  }
+  {
+    auto profile = createProfile();
+    profile->acceleration_limits.row(4) << -1, -0.5;
+    expectRejected(program, profile, { "joint_5", "acceleration limits" });
+  }
+  {
+    auto profile = createProfile();
+    profile->acceleration_limits.row(5) << 0, 0;
+    profile->jerk_limits.row(5) << -INF, INF;
+    expectRejected(program, profile, { "joint_6", "zero acceleration limit" });
+  }
+  {
+    auto profile = createProfile();
+    profile->velocity_limits.row(5) << -INF, INF;
+    profile->acceleration_limits.row(5) << -INF, INF;
+    profile->jerk_limits.row(5) << -INF, INF;
+    expectRejected(program, profile, { "joint_6", "infinite velocity limit, an infinite acceleration limit" });
+  }
+  {
+    // One infinite side each is enough
+    auto profile = createProfile();
+    profile->velocity_limits.row(5) << -3.078, INF;
+    profile->acceleration_limits.row(5) << -INF, 1;
+    profile->jerk_limits.row(5) << -INF, INF;
+    expectRejected(program, profile, { "joint_6", "infinite velocity limit, an infinite acceleration limit" });
+  }
+  {
+    auto profile = createProfile();
+    profile->jerk_limits = symmetricLimits(1000).topRows(5);
+    expectRejected(program, profile, { "5 rows" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, AcceptsZeroAndInfiniteLimits)  // NOLINT
+{
+  // Only joint_1 moves
+  const CompositeInstruction program = createTimedProgram();
+  auto expectSmoothed = [this, &program](const RuckigTrajectorySmoothingCompositeProfile::Ptr& profile) {
+    CompositeInstruction smoothed = program;
+    EXPECT_TRUE(smooth(smoothed, profile));
+  };
+  {
+    auto profile = createProfile();
+    profile->jerk_limits = symmetricLimits(INF);
+    expectSmoothed(profile);
+  }
+  {
+    auto profile = createProfile();
+    profile->jerk_limits.row(0) << -INF, INF;
+    expectSmoothed(profile);
+  }
+  {
+    auto profile = createProfile();
+    profile->acceleration_limits.row(5) << 0, 0;
+    expectSmoothed(profile);
+  }
+  {
+    auto profile = createProfile();
+    profile->jerk_limits.row(5) << 0, 0;
+    expectSmoothed(profile);
+  }
+  {
+    auto profile = createProfile();
+    profile->velocity_limits.row(0) << -INF, INF;
+    expectSmoothed(profile);
+  }
+  {
+    auto profile = createProfile();
+    profile->acceleration_limits.row(0) << -INF, INF;
+    profile->jerk_limits.row(0) << -INF, INF;
+    expectSmoothed(profile);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, AppliesTighterJerkSide)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+
+  CompositeInstruction symmetric = program;
+  EXPECT_TRUE(smooth(symmetric, createProfile()));
+
+  // Ruckig takes one jerk limit per joint; a tighter lower limit must slow joint_1 down
+  CompositeInstruction asymmetric = program;
+  auto profile = createProfile();
+  profile->jerk_limits.row(0) << -5, 1000;
+  EXPECT_TRUE(smooth(asymmetric, profile));
+  EXPECT_GT(endTime(asymmetric), endTime(symmetric));
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ClampsToAsymmetricVelocityLimits)  // NOLINT
+{
+  // joint_1 moves backwards at constant velocity, a rounding error past its lower velocity limit of -1
+  const std::vector<tesseract::common::JointId> joint_ids = { "joint_1", "joint_2", "joint_3",
+                                                              "joint_4", "joint_5", "joint_6" };
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip_);
+  for (int i = 0; i < 2; ++i)
+  {
+    StateWaypoint swp{ joint_ids, Eigen::VectorXd::Zero(6) };
+    swp.getPosition()[0] = -0.45 * i;
+    swp.setVelocity(Eigen::VectorXd::Zero(6));
+    swp.getVelocity()[0] = -1 - 1e-9;
+    swp.setAcceleration(Eigen::VectorXd::Zero(6));
+    swp.setTime(0.5 * i);
+    program.push_back(MoveInstruction(swp, MoveInstructionType::FREESPACE));
+  }
+
+  auto profile = createProfile();
+  profile->velocity_limits.row(0) << -1, 2.088;
+  EXPECT_TRUE(smooth(program, profile));
+
+  // Clamped into the limits, the segment fits without stretching
+  EXPECT_EQ(endTime(program), 0.5);
+  EXPECT_EQ(waypoint(program, 1).getVelocity()[0], -1);
 }
 
 int main(int argc, char** argv)
