@@ -141,7 +141,7 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   if (!ci_profile)
     throw std::runtime_error("RuckigTrajectorySmoothing: Invalid composite profile");
 
-  // A fraction of 1 or less never reaches the maximum factor, and a maximum of 1 or less runs no pass
+  // A fraction of 1 or less never reaches the maximum factor. A maximum of 1 checks the program without stretching it.
   if (!std::isfinite(ci_profile->duration_extension_fraction) || !(ci_profile->duration_extension_fraction > 1))
   {
     TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: duration_extension_fraction must be finite and greater than 1, "
@@ -150,10 +150,10 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     return false;
   }
 
-  if (!std::isfinite(ci_profile->max_duration_extension_factor) || !(ci_profile->max_duration_extension_factor > 1))
+  if (!std::isfinite(ci_profile->max_duration_extension_factor) || !(ci_profile->max_duration_extension_factor >= 1))
   {
-    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_duration_extension_factor must be finite and greater than 1, "
-                        "got {}.",
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_duration_extension_factor must be finite and at least 1, got "
+                        "{}.",
                         ci_profile->max_duration_extension_factor);
     return false;
   }
@@ -265,6 +265,15 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       return false;
     }
 
+    // Ruckig rejects NaN states as invalid input, which other states give too and stretching can fix
+    if (!swp.getPosition().allFinite() || !swp.getVelocity().allFinite() || !swp.getAcceleration().allFinite())
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint {} has a position, velocity or acceleration that is not "
+                          "finite.",
+                          i);
+      return false;
+    }
+
     // Waypoints without joint ids are taken to be in the group's order
     if (!swp.getJointIds().empty() && swp.getJointIds() != joint_ids)
     {
@@ -279,6 +288,14 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   if (!trajectory.isTimeStrictlyIncreasing())
   {
     TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint times must be strictly increasing.");
+    return false;
+  }
+
+  // Increasing times leave only the first and the last to be infinite
+  if (!std::isfinite(trajectory.getTimeFromStart(0)) ||
+      !std::isfinite(trajectory.getTimeFromStart(trajectory.size() - 1)))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint times must be finite.");
     return false;
   }
 
@@ -343,11 +360,6 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   };
   std::vector<Checked> passed(static_cast<std::size_t>(n - 1));
 
-  ruckig::Result ruckig_result{};
-  Eigen::Index failed_segment{ 0 };
-  double failed_segment_duration{ 0 };
-  double failed_ruckig_duration{ 0 };
-  double failed_duration_extension_factor{ 1 };
   std::vector<Eigen::Index> failed;
   while (true)
   {
@@ -376,19 +388,52 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       // intervals beyond that limit unchecked
       ruckig_input.minimum_duration =
           segment_duration <= MAX_RUCKIG_DURATION ? std::optional<double>(segment_duration) : std::nullopt;
-      ruckig_result = otg.calculate(ruckig_input, ruckig_trajectory);
+      const ruckig::Result ruckig_result = otg.calculate(ruckig_input, ruckig_trajectory);
       if (ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration)
       {
         last = { segment_duration, start_factor, end_factor };
         continue;
       }
 
-      if (failed.empty())
+      // A longer duration only takes Ruckig further past its numerical limit
+      if (ruckig_result == ruckig::Result::ErrorTrajectoryDuration)
       {
-        failed_segment = i;
-        failed_segment_duration = segment_duration;
-        failed_ruckig_duration = ruckig_trajectory.get_duration();
-        failed_duration_extension_factor = factors(i);
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} (waypoint factors {} and {}) "
+                            "failed with Ruckig result {} ({}) at duration extension factor {}, which stretching "
+                            "cannot fix.",
+                            i,
+                            i + 1,
+                            start_factor,
+                            end_factor,
+                            toString(ruckig_result),
+                            static_cast<int>(ruckig_result),
+                            factors(i));
+        return false;
+      }
+
+      if (factors(i) >= ci_profile->max_duration_extension_factor)
+      {
+        if (ruckig_result == ruckig::Result::Working)
+          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} (waypoint factors {} and "
+                              "{}) needs {} s but has {} s at the maximum duration extension factor {}.",
+                              i,
+                              i + 1,
+                              start_factor,
+                              end_factor,
+                              ruckig_trajectory.get_duration(),
+                              segment_duration,
+                              factors(i));
+        else
+          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} (waypoint factors {} and "
+                              "{}) failed with Ruckig result {} ({}) at the maximum duration extension factor {}.",
+                              i,
+                              i + 1,
+                              start_factor,
+                              end_factor,
+                              toString(ruckig_result),
+                              static_cast<int>(ruckig_result),
+                              factors(i));
+        return false;
       }
       failed.push_back(i);
     }
@@ -396,31 +441,10 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     if (failed.empty())
       break;
 
-    // Stretch every failed segment
+    // Stretch every failed segment, up to the maximum factor, which is tried too
     for (const Eigen::Index i : failed)
-    {
-      factors(i) *= ci_profile->duration_extension_fraction;
-      if (factors(i) >= ci_profile->max_duration_extension_factor)
-      {
-        if (ruckig_result == ruckig::Result::Working)
-          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} needs {} s but has {} s at "
-                              "duration extension factor {}.",
-                              failed_segment,
-                              failed_segment + 1,
-                              failed_ruckig_duration,
-                              failed_segment_duration,
-                              failed_duration_extension_factor);
-        else
-          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} failed with Ruckig result {} "
-                              "({}) at duration extension factor {}.",
-                              failed_segment,
-                              failed_segment + 1,
-                              toString(ruckig_result),
-                              static_cast<int>(ruckig_result),
-                              failed_duration_extension_factor);
-        return false;
-      }
-    }
+      factors(i) =
+          std::min(factors(i) * ci_profile->duration_extension_fraction, ci_profile->max_duration_extension_factor);
 
     // A segment stretched by f moves every later waypoint by (f - 1) times the segment's duration. Unstretched times
     // are kept exactly.

@@ -149,6 +149,36 @@ private:
   tesseract::common::LogRecordHandlerId handler_id_;
 };
 
+std::vector<double> toVector(const Eigen::VectorXd& v) { return { v.data(), v.data() + v.size() }; }
+
+/** @brief Expect Ruckig to reach every waypoint's state from the previous one in exactly the time between them */
+void expectEverySegmentFits(CompositeInstruction program, const RuckigTrajectorySmoothingCompositeProfile& profile)
+{
+  ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
+  ruckig::InputParameter<ruckig::DynamicDOFs> input(6);
+  ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
+  input.min_velocity = toVector(profile.velocity_limits.col(0));
+  input.max_velocity = toVector(profile.velocity_limits.col(1));
+  input.min_acceleration = toVector(profile.acceleration_limits.col(0));
+  input.max_acceleration = toVector(profile.acceleration_limits.col(1));
+  input.max_jerk = toVector((-profile.jerk_limits.col(0)).cwiseMin(profile.jerk_limits.col(1)));
+
+  const InstructionsTrajectory states(program);
+  for (Eigen::Index i = 0; i + 1 < states.size(); ++i)
+  {
+    input.current_position = toVector(states.getPosition(i));
+    input.current_velocity = toVector(states.getVelocity(i));
+    input.current_acceleration = toVector(states.getAcceleration(i));
+    input.target_position = toVector(states.getPosition(i + 1));
+    input.target_velocity = toVector(states.getVelocity(i + 1));
+    input.target_acceleration = toVector(states.getAcceleration(i + 1));
+    const double duration = states.getTimeFromStart(i + 1) - states.getTimeFromStart(i);
+    input.minimum_duration = duration;
+    EXPECT_EQ(otg.calculate(input, trajectory), ruckig::Result::Working) << "segment " << i;
+    EXPECT_LE(trajectory.get_duration(), duration) << "segment " << i;
+  }
+}
+
 class RuckigTrajectorySmoothingUnit : public ::testing::Test
 {
 protected:
@@ -350,7 +380,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingSolve)  // NOLINT
 
   RuckigTrajectorySmoothing traj_smoothing(name_);
   EXPECT_TRUE(traj_smoothing.compute(program, *env_, profiles));
-  ASSERT_LT(program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime(), 8.0);
+  expectEverySegmentFits(program, *profile);
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolve)  // NOLINT
@@ -405,7 +435,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolv
   RuckigTrajectorySmoothing traj_smoothing(name_);
   EXPECT_EQ(traj_smoothing.getName(), name_);
   EXPECT_TRUE(traj_smoothing.compute(program, *env_, profiles));
-  ASSERT_LT(program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime(), 0.001);
+  expectEverySegmentFits(program, *profile);
 
   // Error
   std::string empty_name;
@@ -414,10 +444,11 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolv
 
 TEST_F(RuckigTrajectorySmoothingUnit, FailureLeavesProgramUnchanged)  // NOLINT
 {
-  // joint_1 moves, so a zero jerk limit makes every segment impossible
+  // joint_1 starts at rest and moves, so a zero jerk limit makes the first segment impossible at any duration
   auto profile = createProfile();
   profile->jerk_limits.row(0) << 0, 0;
-  expectRejected(createTimedProgram(), profile, { "waypoint 0 to 1", "ErrorZeroLimits" });
+  expectRejected(
+      createTimedProgram(), profile, { "waypoint 0 to 1", "ErrorZeroLimits", "maximum duration extension factor 10." });
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidDurationExtension)  // NOLINT
@@ -430,7 +461,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidDurationExtension)  // NOLIN
     expectRejected(program, profile, { "duration_extension_fraction" });
   }
 
-  for (double factor : { 1.0, INF })
+  for (double factor : { 0.9, INF, NaN })
   {
     auto profile = createProfile();
     profile->max_duration_extension_factor = factor;
@@ -706,6 +737,111 @@ TEST_F(RuckigTrajectorySmoothingUnit, ScalesStatesWithTheirSegments)  // NOLINT
   EXPECT_NEAR(waypoint(program, 0).getAcceleration()[0], 0.5 / (f0 * f0), 1e-9);
   EXPECT_NEAR(waypoint(program, 1).getVelocity()[0], 1 / std::max(f0, f1), 1e-9);
   EXPECT_NEAR(waypoint(program, 2).getVelocity()[0], 1 / f1, 1e-9);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MatchesAnalyticDuration)  // NOLINT
+{
+  // joint_1 moves s = 0.5 rad from rest to rest with jerk limit j = 1. Neither the acceleration limit (peak j tau)
+  // nor the velocity limit (peak j tau^2) is reached, so the time-optimal motion is four jerk phases of tau, with
+  // s = 2 j tau^3.
+  const double tau = std::cbrt(0.5 / 2);
+  ASSERT_LT(tau, 1);
+  const double optimal_duration = 4 * tau;
+
+  CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, 1 });
+  auto profile = createProfile();
+  profile->jerk_limits = symmetricLimits(1);
+  EXPECT_TRUE(smooth(program, profile));
+  EXPECT_GE(endTime(program), optimal_duration);
+  EXPECT_LE(endTime(program), profile->duration_extension_fraction * optimal_duration);
+  expectEverySegmentFits(program, *profile);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, TriesTheMaximumFactor)  // NOLINT
+{
+  // joint_1's 0.5 rad move gets 1 / 9.9 of its time-optimal duration. Factors of 1.1 reach 1.1^24 = 9.85, below the
+  // maximum of 10, so only the maximum itself fits.
+  const auto profile = createProfile();
+  ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
+  ruckig::InputParameter<ruckig::DynamicDOFs> input(6);
+  ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
+  input.max_velocity = toVector(profile->velocity_limits.col(1));
+  input.max_acceleration = toVector(profile->acceleration_limits.col(1));
+  input.max_jerk = toVector(profile->jerk_limits.col(1));
+  input.target_position[0] = 0.5;
+  ASSERT_EQ(otg.calculate(input, trajectory), ruckig::Result::Working);
+  const double duration = trajectory.get_duration() / 9.9;
+
+  CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, duration });
+  EXPECT_TRUE(smooth(program, profile));
+  EXPECT_NEAR(endTime(program), 10 * duration, 1e-12);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ChecksOnlyAtFactorOne)  // NOLINT
+{
+  auto profile = createProfile();
+  profile->max_duration_extension_factor = 1;
+
+  const CompositeInstruction fits = createRestProgram({ 0, 0.5 }, { 0, 2 });
+  CompositeInstruction smoothed = fits;
+  EXPECT_TRUE(smooth(smoothed, profile));
+  expectSameStates(smoothed, fits);
+
+  expectRejected(createRestProgram({ 0, 0.5 }, { 0, 1 }), profile, { "maximum duration extension factor 1." });
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsNonFiniteStates)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+  const auto profile = createProfile();
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 2).getVelocity()[1] = NaN;
+    expectRejected(invalid, profile, { "waypoint 2", "not finite" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 1).getAcceleration()[0] = INF;
+    expectRejected(invalid, profile, { "waypoint 1", "not finite" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 3).getPosition()[0] = NaN;
+    expectRejected(invalid, profile, { "waypoint 3", "not finite" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, program.flatten(moveFilter).size() - 1).setTime(INF);
+    expectRejected(invalid, profile, { "times must be finite" });
+  }
+  {
+    CompositeInstruction invalid = program;
+    waypoint(invalid, 0).setTime(-INF);
+    expectRejected(invalid, profile, { "times must be finite" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentsWithZeroJerkJoint)  // NOLINT
+{
+  // joint_1 has no jerk, so it keeps its constant 0.125 rad/s and fits a segment only in exactly the time its move
+  // takes at that velocity. Ruckig reports a conflict with that zero limit until both segments share joint_2's factor.
+  // Ruckig takes that time exact to the last bit, so the values are chosen to scale exactly by a fraction of 2.
+  CompositeInstruction program = createRestProgram({ 0, 0.125, 0.1875 }, { 0, 1, 1.5 });
+  for (std::size_t i = 0; i < 3; ++i)
+    waypoint(program, i).getVelocity()[0] = 0.125;
+
+  // joint_2's 0.5 rad move needs about 1.41 s and has 0.5 s: 4 is the first factor that fits
+  waypoint(program, 2).getPosition()[1] = 0.5;
+  auto profile = createProfile();
+  profile->jerk_limits.row(0) << 0, 0;
+  profile->duration_extension_fraction = 2;
+  EXPECT_TRUE(smooth(program, profile));
+
+  EXPECT_EQ(waypoint(program, 1).getTime(), 4);
+  EXPECT_EQ(endTime(program), 6);
+  for (std::size_t i = 0; i < 3; ++i)
+    EXPECT_EQ(waypoint(program, i).getVelocity()[0], 0.125 / 4);
+  expectEverySegmentFits(program, *profile);
 }
 
 int main(int argc, char** argv)
