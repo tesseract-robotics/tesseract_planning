@@ -192,6 +192,25 @@ protected:
     return program;
   }
 
+  /** @brief A program moving joint_1 through positions at times, at rest at every waypoint */
+  CompositeInstruction createRestProgram(const std::vector<double>& positions, const std::vector<double>& times) const
+  {
+    const std::vector<tesseract::common::JointId> joint_ids = { "joint_1", "joint_2", "joint_3",
+                                                                "joint_4", "joint_5", "joint_6" };
+    CompositeInstruction program;
+    program.setManipulatorInfo(manip_);
+    for (std::size_t i = 0; i < positions.size(); ++i)
+    {
+      StateWaypoint swp{ joint_ids, Eigen::VectorXd::Zero(6) };
+      swp.getPosition()[0] = positions[i];
+      swp.setVelocity(Eigen::VectorXd::Zero(6));
+      swp.setAcceleration(Eigen::VectorXd::Zero(6));
+      swp.setTime(times[i]);
+      program.push_back(MoveInstruction(swp, MoveInstructionType::FREESPACE));
+    }
+    return program;
+  }
+
   /** @brief A profile overriding the limits with the ones the ISP pass used, and jerk limits of 1000 */
   static RuckigTrajectorySmoothingCompositeProfile::Ptr createProfile()
   {
@@ -615,7 +634,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, RejectsNonIncreasingTimes)  // NOLINT
 
 TEST_F(RuckigTrajectorySmoothingUnit, MeasuresDurationsFromStartTime)  // NOLINT
 {
-  // This program needs stretching, which depends on the durations
+  // With a jerk limit of 5 this program needs stretching, which depends on the durations
   CompositeInstruction program = createTimedProgram();
   CompositeInstruction shifted = program;
   InstructionsTrajectory shifted_states(shifted);
@@ -623,9 +642,11 @@ TEST_F(RuckigTrajectorySmoothingUnit, MeasuresDurationsFromStartTime)  // NOLINT
     shifted_states.setData(
         i, shifted_states.getVelocity(i), shifted_states.getAcceleration(i), shifted_states.getTimeFromStart(i) + 10);
 
+  auto profile = createProfile();
+  profile->jerk_limits = symmetricLimits(5);
   const double input_end_time = endTime(program);
-  EXPECT_TRUE(smooth(program, createProfile()));
-  EXPECT_TRUE(smooth(shifted, createProfile()));
+  EXPECT_TRUE(smooth(program, profile));
+  EXPECT_TRUE(smooth(shifted, profile));
   EXPECT_GT(endTime(program), input_end_time);
 
   const InstructionsTrajectory states(program);
@@ -634,6 +655,33 @@ TEST_F(RuckigTrajectorySmoothingUnit, MeasuresDurationsFromStartTime)  // NOLINT
     EXPECT_NEAR(shifted_states.getTimeFromStart(i), states.getTimeFromStart(i) + 10, 1e-9) << "waypoint " << i;
     EXPECT_TRUE(shifted_states.getVelocity(i).isApprox(states.getVelocity(i), 1e-9)) << "waypoint " << i;
   }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, KeepsSegmentThatFitsItsOwnDuration)  // NOLINT
+{
+  // The 1 rad move needs about 2 s and has 3 s
+  const CompositeInstruction program = createRestProgram({ 0, 1e-4, 1.0001 }, { 0, 0.1, 3.1 });
+  CompositeInstruction smoothed = program;
+  EXPECT_TRUE(smooth(smoothed, createProfile()));
+  expectSameStates(smoothed, program);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ChecksSegmentLongerThanRuckigLimit)  // NOLINT
+{
+  // Ruckig fails a trajectory longer than 7600 s, its numerical limit. A longer segment passes when its time-optimal
+  // trajectory fits.
+  const CompositeInstruction program = createRestProgram({ 0, 0.5, 0.5 }, { 0, 2, 8002 });
+  CompositeInstruction smoothed = program;
+  EXPECT_TRUE(smooth(smoothed, createProfile()));
+  expectSameStates(smoothed, program);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentTooShortForItsOwnDuration)  // NOLINT
+{
+  // The 0.5 rad move needs about 1.41 s and has 1 s
+  CompositeInstruction program = createRestProgram({ 0, 0.5, 0.5 }, { 0, 1, 11 });
+  EXPECT_TRUE(smooth(program, createProfile()));
+  EXPECT_GT(waypoint(program, 1).getTime(), std::sqrt(2));
 }
 
 int main(int argc, char** argv)
