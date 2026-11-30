@@ -681,7 +681,31 @@ TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentTooShortForItsOwnDuration)
   // The 0.5 rad move needs about 1.41 s and has 1 s
   CompositeInstruction program = createRestProgram({ 0, 0.5, 0.5 }, { 0, 1, 11 });
   EXPECT_TRUE(smooth(program, createProfile()));
-  EXPECT_GT(waypoint(program, 1).getTime(), std::sqrt(2));
+
+  // Only that segment is stretched, by the first factor that fits: 1.1^4 = 1.4641 > 1.41 > 1.1^3
+  EXPECT_NEAR(waypoint(program, 1).getTime(), 1.4641, 1e-12);
+  EXPECT_NEAR(waypoint(program, 2).getTime() - waypoint(program, 1).getTime(), 10, 1e-12);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ScalesStatesWithTheirSegments)  // NOLINT
+{
+  // joint_1 cannot cover 0.5 rad in 0.4 s starting and ending at 1 rad/s, so the first segment is stretched
+  CompositeInstruction program = createRestProgram({ 0, 0.5, 1.5 }, { 0, 0.4, 1.4 });
+  for (std::size_t i = 0; i < 3; ++i)
+    waypoint(program, i).getVelocity()[0] = 1;
+  waypoint(program, 0).getAcceleration()[0] = 0.5;
+  EXPECT_TRUE(smooth(program, createProfile()));
+
+  // A time scaling by f divides velocity by f and acceleration by f^2. A waypoint takes the larger factor of its
+  // segments.
+  const double f0 = waypoint(program, 1).getTime() / 0.4;
+  const double f1 = (waypoint(program, 2).getTime() - waypoint(program, 1).getTime()) / 1.0;
+  EXPECT_GT(f0, 1);
+  EXPECT_EQ(waypoint(program, 0).getTime(), 0);
+  EXPECT_NEAR(waypoint(program, 0).getVelocity()[0], 1 / f0, 1e-9);
+  EXPECT_NEAR(waypoint(program, 0).getAcceleration()[0], 0.5 / (f0 * f0), 1e-9);
+  EXPECT_NEAR(waypoint(program, 1).getVelocity()[0], 1 / std::max(f0, f1), 1e-9);
+  EXPECT_NEAR(waypoint(program, 2).getVelocity()[0], 1 / f1, 1e-9);
 }
 
 int main(int argc, char** argv)
