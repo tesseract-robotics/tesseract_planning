@@ -43,6 +43,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing.h>
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing_profiles.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
+#include <tesseract/command_language/composite_instruction.h>
+#include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/common/kinematic_limits.h>
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/profile_dictionary.h>
@@ -310,6 +313,44 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     }
   }
 
+  // Ruckig indexes every waypoint state by the group's joints
+  for (std::size_t i = 0; i < flattened.size(); ++i)
+  {
+    const auto& swp = flattened[i]
+                          .get()
+                          .as<tesseract::command_language::MoveInstructionPoly>()
+                          .getWaypoint()
+                          .as<tesseract::command_language::StateWaypointPoly>();
+    if (swp.getPosition().size() != jg->numJoints() || swp.getVelocity().size() != jg->numJoints() ||
+        swp.getAcceleration().size() != jg->numJoints())
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint {} has {} positions, {} velocities and {} "
+                          "accelerations for a group of {} joints.",
+                          i,
+                          swp.getPosition().size(),
+                          swp.getVelocity().size(),
+                          swp.getAcceleration().size(),
+                          jg->numJoints());
+      return false;
+    }
+
+    // Waypoints without joint ids are taken to be in the group's order
+    if (!swp.getJointIds().empty() && swp.getJointIds() != joint_ids)
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint {} joint ids differ from group '{}' in name or order.",
+                          i,
+                          manip_info.manipulator);
+      return false;
+    }
+  }
+
+  InstructionsTrajectory trajectory(flattened);
+  if (!trajectory.isTimeStrictlyIncreasing())
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint times must be strictly increasing.");
+    return false;
+  }
+
   // Create input parameters
   const auto dof = static_cast<std::size_t>(jg->numJoints());
   const auto num_waypoints = flattened.size();
@@ -346,11 +387,12 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   original_accelerations.reserve(num_waypoints);
   original_duration_from_previous.resize(static_cast<Eigen::Index>(num_waypoints));
 
-  InstructionsTrajectory trajectory(flattened);
   original_velocities.push_back(trajectory.getVelocity(0));
   original_accelerations.push_back(trajectory.getAcceleration(0));
-  original_duration_from_previous[0] = trajectory.getTimeFromStart(0);
-  double previous_time = original_duration_from_previous[0];
+  // Durations are measured from the first waypoint's time, which stays fixed
+  const double start_time = trajectory.getTimeFromStart(0);
+  original_duration_from_previous[0] = 0;
+  double previous_time = start_time;
   for (Eigen::Index i = 1; i < static_cast<Eigen::Index>(num_waypoints); ++i)
   {
     original_velocities.push_back(trajectory.getVelocity(i));
@@ -408,7 +450,7 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
         duration_extension_factor *= ci_profile->duration_extension_fraction;
         Eigen::VectorXd new_duration_from_previous = original_duration_from_previous;
 
-        double time_from_start = original_duration_from_previous(0);
+        double time_from_start = start_time;
         for (Eigen::Index time_stretch_idx = 1; time_stretch_idx < static_cast<Eigen::Index>(num_waypoints);
              ++time_stretch_idx)
         {
