@@ -390,6 +390,24 @@ TEST_F(RuckigTrajectorySmoothingUnit, FailureLeavesProgramUnchanged)  // NOLINT
   expectRejected(createTimedProgram(), profile, { "waypoint 0 to 1", "ErrorZeroLimits" });
 }
 
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidDurationExtension)  // NOLINT
+{
+  const CompositeInstruction program = createTimedProgram();
+  for (double fraction : { 1.0, 0.9, NaN })
+  {
+    auto profile = createProfile();
+    profile->duration_extension_fraction = fraction;
+    expectRejected(program, profile, { "duration_extension_fraction" });
+  }
+
+  for (double factor : { 1.0, INF })
+  {
+    auto profile = createProfile();
+    profile->max_duration_extension_factor = factor;
+    expectRejected(program, profile, { "max_duration_extension_factor" });
+  }
+}
+
 int main(int argc, char** argv)
 {
   testing::InitGoogleTest(&argc, argv);

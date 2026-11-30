@@ -206,6 +206,23 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   if (!ci_profile)
     throw std::runtime_error("RuckigTrajectorySmoothing: Invalid composite profile");
 
+  // A fraction of 1 or less never reaches the maximum factor, and a maximum of 1 or less runs no pass
+  if (!std::isfinite(ci_profile->duration_extension_fraction) || !(ci_profile->duration_extension_fraction > 1))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: duration_extension_fraction must be finite and greater than 1, "
+                        "got {}.",
+                        ci_profile->duration_extension_fraction);
+    return false;
+  }
+
+  if (!std::isfinite(ci_profile->max_duration_extension_factor) || !(ci_profile->max_duration_extension_factor > 1))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_duration_extension_factor must be finite and greater than 1, "
+                        "got {}.",
+                        ci_profile->max_duration_extension_factor);
+    return false;
+  }
+
   if (ci_profile->override_limits)
   {
     velocity_limits = ci_profile->velocity_limits;
