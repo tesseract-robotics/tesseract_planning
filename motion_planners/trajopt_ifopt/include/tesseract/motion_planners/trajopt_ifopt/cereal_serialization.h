@@ -73,6 +73,7 @@ void serialize(Archive& ar, SQPParameters& obj)
   ar(cereal::make_nvp("trust_shrink_ratio", obj.trust_shrink_ratio));
   ar(cereal::make_nvp("trust_expand_ratio", obj.trust_expand_ratio));
   ar(cereal::make_nvp("trust_shrink_to_step", obj.trust_shrink_to_step));
+  ar(cereal::make_nvp("trust_box_cap_at_variable_range", obj.trust_box_cap_at_variable_range));
   ar(cereal::make_nvp("cnt_tolerance", obj.cnt_tolerance));
   ar(cereal::make_nvp("max_merit_coeff_increases", obj.max_merit_coeff_increases));
   ar(cereal::make_nvp("max_qp_solver_failures", obj.max_qp_solver_failures));

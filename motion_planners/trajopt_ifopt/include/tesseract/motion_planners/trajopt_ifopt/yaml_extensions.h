@@ -245,6 +245,7 @@ struct convert<trajopt_sqp::SQPParameters>
     node["trust_shrink_ratio"] = rhs.trust_shrink_ratio;
     node["trust_expand_ratio"] = rhs.trust_expand_ratio;
     node["trust_shrink_to_step"] = rhs.trust_shrink_to_step;
+    node["trust_box_cap_at_variable_range"] = rhs.trust_box_cap_at_variable_range;
     node["cnt_tolerance"] = rhs.cnt_tolerance;
     node["max_merit_coeff_increases"] = rhs.max_merit_coeff_increases;
     node["max_qp_solver_failures"] = rhs.max_qp_solver_failures;
@@ -278,6 +279,8 @@ struct convert<trajopt_sqp::SQPParameters>
       rhs.trust_expand_ratio = n.as<double>();
     if (const YAML::Node& n = node["trust_shrink_to_step"])
       rhs.trust_shrink_to_step = n.as<bool>();
+    if (const YAML::Node& n = node["trust_box_cap_at_variable_range"])
+      rhs.trust_box_cap_at_variable_range = n.as<bool>();
     if (const YAML::Node& n = node["cnt_tolerance"])
       rhs.cnt_tolerance = n.as<double>();
     if (const YAML::Node& n = node["max_merit_coeff_increases"])
