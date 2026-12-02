@@ -48,10 +48,9 @@ using namespace tesseract::time_parameterization;
 using namespace tesseract::command_language;
 
 // Initialize one-joint, straight-line trajectory
-CompositeInstruction createStraightTrajectory()
+CompositeInstruction createStraightTrajectory(double max = 2.0)
 {
   const int num = 10;
-  const double max = 2.0;
 
   std::vector<tesseract::common::JointId> joint_ids = {
     "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"
@@ -181,6 +180,95 @@ TEST_F(ConstantTCPSpeedParameterizationUnit, ConstantTCPSpeedParameterizationTes
     EXPECT_TRUE(time_parameterization.compute(program, *env_, profiles));
     EXPECT_TRUE(checkForVelocityAndAcceleration(program));
     ASSERT_LT(program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime(), 4.001);
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, ShortPathTriangularProfile)  // NOLINT
+{
+  // A 0.05 rad sweep of joint_1 moves the TCP a few centimeters, far less than the v^2 / a = 2.0 needed to reach max
+  // velocity, so the profile is triangular
+  CompositeInstruction program = createStraightTrajectory(0.05);
+  program.setManipulatorInfo(manip_);
+
+  auto profile = std::make_shared<ConstantTCPSpeedParameterizationCompositeProfile>();
+  profile->max_translational_velocity = 1.0;
+  profile->max_rotational_velocity = 0.5;
+  profile->max_translational_acceleration = 0.5;
+  profile->max_rotational_acceleration = 0.5;
+  profile->max_velocity_scaling_factor = 1.0;
+  profile->max_acceleration_scaling_factor = 1.0;
+
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile);
+
+  ConstantTCPSpeedParameterization time_parameterization(name_);
+  ASSERT_TRUE(time_parameterization.compute(program, *env_, profiles));
+  ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+
+  std::vector<double> times;
+  for (const auto& instr : program)
+    times.push_back(instr.as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime());
+
+  const auto& first_wp = program.front().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+  const auto& last_wp = program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+
+  // Rest to rest
+  EXPECT_NEAR(first_wp.getVelocity().norm(), 0.0, 1e-9);
+  EXPECT_NEAR(last_wp.getVelocity().norm(), 0.0, 1e-9);
+  EXPECT_GT(times.back(), 0.0);
+
+  // The waypoints are evenly spaced along the path and the profile is symmetric, so t(s) + t(s_total - s) must equal
+  // the duration. This only holds if the waypoint times follow the triangular profile that KDL samples velocities from.
+  const std::size_t n = times.size() - 1;
+  for (std::size_t k = 0; k <= n; ++k)
+  {
+    EXPECT_NEAR(times[k] + times[n - k], times.back(), 1e-6) << "k = " << k;
+    if (k > 0)
+    {
+      EXPECT_GT(times[k], times[k - 1]) << "k = " << k;
+    }
+  }
+
+  // The interior waypoints must be moving: the TCP does not stop until the end of the profile
+  for (std::size_t k = 1; k < n; ++k)
+  {
+    const auto& wp = program.at(k).as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+    EXPECT_GT(std::abs(wp.getVelocity()[0]), 1e-6) << "k = " << k;
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, ZeroLengthPath)  // NOLINT
+{
+  std::vector<tesseract::common::JointId> joint_ids = {
+    "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"
+  };
+
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, std::make_shared<ConstantTCPSpeedParameterizationCompositeProfile>());
+  ConstantTCPSpeedParameterization time_parameterization(name_);
+
+  // A single waypoint, and several waypoints at the same pose
+  for (const int num : { 1, 3 })
+  {
+    SCOPED_TRACE(num);
+
+    CompositeInstruction program;
+    for (int i = 0; i < num; ++i)
+    {
+      StateWaypoint swp{ joint_ids, Eigen::VectorXd::Zero(6) };
+      program.push_back(MoveInstruction(swp, MoveInstructionType::FREESPACE));
+    }
+    program.setManipulatorInfo(manip_);
+
+    EXPECT_TRUE(time_parameterization.compute(program, *env_, profiles));
+    ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+    for (const auto& instr : program)
+    {
+      const auto& swp = instr.as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+      EXPECT_TRUE(swp.getVelocity().isZero());
+      EXPECT_TRUE(swp.getAcceleration().isZero());
+      EXPECT_DOUBLE_EQ(swp.getTime(), 0.0);
+    }
   }
 }
 
