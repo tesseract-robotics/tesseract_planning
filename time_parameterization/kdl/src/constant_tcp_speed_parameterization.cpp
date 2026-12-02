@@ -46,6 +46,10 @@
 // Eigen SDK
 #include <Eigen/Geometry>
 
+// Standard
+#include <algorithm>
+#include <limits>
+
 Eigen::VectorXd fromKDL(const KDL::Twist& k)
 {
   Eigen::VectorXd out(6);
@@ -109,6 +113,33 @@ Eigen::VectorXd computeJointAcceleration(KDL::ChainJntToJacDotSolver& solver,
   // }
 
   return q_dot_dot;
+}
+
+/**
+ * @brief Returns the time at which path distance s is reached.
+ * Works for trapezoidal and triangular profiles.
+ */
+double timeAtDistance(double s, double s_total, double max_vel, double max_acc)
+{
+  const double v_peak = std::min(max_vel, std::sqrt(max_acc * s_total));
+  const double t_acc = v_peak / max_acc;
+  const double s_acc = 0.5 * max_acc * t_acc * t_acc;
+  const double s_flat = std::max(0.0, s_total - 2.0 * s_acc);
+  const double t_flat = s_flat / v_peak;
+  const double t_tot = 2.0 * t_acc + t_flat;
+
+  s = std::clamp(s, 0.0, s_total);
+
+  // Acceleration segment
+  if (s <= s_acc)
+    return std::sqrt(2.0 * s / max_acc);
+
+  // Flat, constant max velocity segment
+  if (s <= s_acc + s_flat)
+    return t_acc + (s - s_acc) / v_peak;
+
+  // Deceleration segment
+  return t_tot - std::sqrt(std::max(0.0, 2.0 * (s_total - s) / max_acc));
 }
 
 ConstantTCPSpeedParameterization::ConstantTCPSpeedParameterization(std::string name)
@@ -215,6 +246,8 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
 
     // Total "distance" in s-domain (linear + eqradius*rotational)
     double s_total = path.PathLength();
+    if (s_total < std::numeric_limits<double>::epsilon())
+      throw std::runtime_error("ConstantTCPSpeedParameterization: path has zero length");
 
     // Create a single trapezoidal profile over the full path
     KDL::VelocityProfile_Trap profile(max_translational_vel, max_translational_acc);
@@ -229,36 +262,38 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     for (std::size_t i = 0; i < nseg; ++i)
       s_end[i] = path.GetLengthToEndOfSegment(static_cast<int>(i));
 
-    // Precompute trapezoid timing params for inversion
-    // Note: s_end and s_total already include eqradius scaling for rotations,
-    // so timeAt(s) inherently accounts for eqradius.
-    const double t_acc = max_translational_vel / max_translational_acc;
-    const double s_acc = 0.5 * max_translational_acc * t_acc * t_acc;
-    const double s_flat = std::max(0.0, s_total - 2.0 * s_acc);
-    const double t_flat = (s_flat > 0.0 ? s_flat / max_translational_vel : 0.0);
-    const double t_tot = 2.0 * t_acc + t_flat;
-
-    auto timeAt = [&](double s) {
-      if (s <= s_acc)
-        return std::sqrt(2.0 * s / max_translational_acc);
-
-      if (s <= s_acc + s_flat)
-        return t_acc + (s - s_acc) / max_translational_vel;
-
-      return t_tot - std::sqrt(2.0 * (s_total - s) / max_translational_acc);
-    };
+    // The closed-form timing must agree with KDL's own profile, otherwise the timestamps describe a different profile
+    // than traj.Vel(t) / traj.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so
+    // timeAtDistance() inherently accounts for eqradius.
+    assert(std::abs(timeAtDistance(s_total, s_total, max_translational_vel, max_translational_acc) -
+                    profile.Duration()) < 1e-6);
 
     // Update the trajectory
     assert(s_end.size() == trajectory.size() - 1);
     for (Eigen::Index i = 0; i < trajectory.size(); ++i)
     {
       // Compute the joint velocity and acceleration
+      const bool is_first = (i == 0);
+      const bool is_last = (i == trajectory.size() - 1);
       const Eigen::VectorXd& joints = trajectory.getPosition(i);
-      const double t = (i == 0) ? 0 : timeAt(s_end[static_cast<std::size_t>(i - 1)]);
+
+      // The last waypoint is pinned to the profile duration to avoid any rounding gap with KDL's internal duration
+      const double t =
+          is_first ?
+              0.0 :
+              (is_last ?
+                   profile.Duration() :
+                   timeAtDistance(
+                       s_end[static_cast<std::size_t>(i - 1)], s_total, max_translational_vel, max_translational_acc));
       const KDL::Twist vel = traj.Vel(t);
       const KDL::Twist acc = traj.Acc(t);
       const Eigen::MatrixXd jac = jg->calcJacobian(joints, manip_info.tcp_frame, tcp_offset.translation());
-      const Eigen::VectorXd joint_vel = computeJointVelocity(jac, vel, joints);
+      Eigen::VectorXd joint_vel = computeJointVelocity(jac, vel, joints);
+
+      // The trajectory is rest-to-rest by construction. Guard against numerical residue at the end points.
+      if (is_first || is_last)
+        joint_vel.setZero();
+
       const Eigen::VectorXd joint_acc = computeJointAcceleration(solver, jac, acc, joints, joint_vel);
 
       // Update the trajectory container
