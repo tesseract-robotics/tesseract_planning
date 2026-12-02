@@ -1,7 +1,11 @@
 add_executable(time_parameterization_constant_tcp_speed_parameterization_tests
                constant_tcp_speed_parameterization_tests.cpp)
-target_link_libraries(time_parameterization_constant_tcp_speed_parameterization_tests PRIVATE GTest::GTest GTest::Main
-                                                                                              time_parameterization_kdl)
+target_link_libraries(
+  time_parameterization_constant_tcp_speed_parameterization_tests
+  PRIVATE GTest::GTest
+          GTest::Main
+          time_parameterization_kdl
+          tesseract::kinematics_kdl)
 target_compile_options(time_parameterization_constant_tcp_speed_parameterization_tests
                        PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE})
 target_compile_options(time_parameterization_constant_tcp_speed_parameterization_tests
