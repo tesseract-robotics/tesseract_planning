@@ -218,7 +218,8 @@ bool OnlinePlanningExample::setupProblem(const std::vector<Eigen::VectorXd>& ini
   double margin = 0.1;
   trajopt_common::TrajOptCollisionConfig collision_config(margin, margin_coeff);
   collision_config.collision_check_config.contact_request.type = tesseract::collision::ContactTestType::ALL;
-  collision_config.collision_check_config.type = CollisionEvaluatorType::DISCRETE;
+  collision_config.collision_check_config.type =
+      use_continuous_ ? CollisionEvaluatorType::LVS_DISCRETE : CollisionEvaluatorType::DISCRETE;
   collision_config.collision_margin_buffer = 0.10;
 
   if (use_continuous_)
