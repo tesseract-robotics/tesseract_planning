@@ -246,8 +246,18 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
 
     // Total "distance" in s-domain (linear + eqradius*rotational)
     double s_total = path.PathLength();
+
+    // A stationary trajectory (a single waypoint, or all waypoints at the same TCP pose) is valid: there is nothing to
+    // time, so parameterize it with zero dynamics like the other time parameterizations do.
     if (s_total < std::numeric_limits<double>::epsilon())
-      throw std::runtime_error("ConstantTCPSpeedParameterization: path has zero length");
+    {
+      TESSERACT_LOG_DEBUG("ConstantTCPSpeedParameterization: path has zero length, parameterizing with 0.0 dynamics.");
+      const Eigen::VectorXd zeros = Eigen::VectorXd::Zero(trajectory.dof());
+      for (Eigen::Index i = 0; i < trajectory.size(); ++i)
+        trajectory.setData(i, zeros, zeros, 0.0);
+
+      return true;
+    }
 
     // Create a single trapezoidal profile over the full path
     KDL::VelocityProfile_Trap profile(max_translational_vel, max_translational_acc);
