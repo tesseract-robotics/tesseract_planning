@@ -30,6 +30,16 @@ target_cxx_version(examples_glass_upright_example_unit PRIVATE VERSION ${TESSERA
 add_gtest_discover_tests(examples_glass_upright_example_unit)
 add_dependencies(examples_glass_upright_example_unit examples)
 
+add_executable(examples_online_planning_example_unit online_planning_example_unit.cpp)
+target_link_libraries(examples_online_planning_example_unit PRIVATE GTest::GTest GTest::Main examples)
+target_compile_options(examples_online_planning_example_unit PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE}
+                                                                     ${TESSERACT_COMPILE_OPTIONS_PUBLIC})
+target_compile_definitions(examples_online_planning_example_unit PRIVATE ${TESSERACT_COMPILE_DEFINITIONS_PUBLIC})
+target_clang_tidy(examples_online_planning_example_unit ENABLE ${TESSERACT_ENABLE_CLANG_TIDY})
+target_cxx_version(examples_online_planning_example_unit PRIVATE VERSION ${TESSERACT_CXX_VERSION})
+add_gtest_discover_tests(examples_online_planning_example_unit)
+add_dependencies(examples_online_planning_example_unit examples)
+
 add_executable(examples_pick_and_place_example_unit pick_and_place_example_unit.cpp)
 target_link_libraries(examples_pick_and_place_example_unit PRIVATE GTest::GTest GTest::Main examples)
 target_compile_options(examples_pick_and_place_example_unit PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE}
