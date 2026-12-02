@@ -45,6 +45,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/move_instruction.h>
 #include <tesseract/command_language/utils.h>
 
+#include <tesseract/motion_planners/descartes/descartes_collision_cache.h>
 #include <tesseract/motion_planners/descartes/descartes_motion_planner.h>
 #include <tesseract/motion_planners/descartes/descartes_utils.h>
 #include <tesseract/motion_planners/descartes/cereal_serialization.h>
@@ -249,7 +250,8 @@ public:
   std::unique_ptr<descartes_light::WaypointSampler<double>>
   createWaypointSampler(const MoveInstructionPoly& /*move_instruction*/,
                         const tesseract::common::ManipulatorInfo& /*composite_manip_info*/,
-                        const std::shared_ptr<const Environment>& /*env*/) const override
+                        const std::shared_ptr<const Environment>& /*env*/,
+                        DescartesCollisionCacheD& /*collision_cache*/) const override
   {
     return std::make_unique<NoStateSampler>();
   }
@@ -473,6 +475,211 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerCollisionEdgeEvaluator)  
         EXPECT_TRUE(getJointPosition(mv_official.getWaypoint()).isApprox(getJointPosition(mv.getWaypoint()), 1e-5));
       }
     }
+  }
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesCollisionCacheSharesEqualRequests)  // NOLINT
+{
+  DescartesCollisionCacheD cache(env_);
+  // Two instances of one group, as two instructions each create their own
+  auto manip_a = env_->getKinematicGroup(manip.manipulator, manip.manipulator_ik_solver);
+  auto manip_b = env_->getKinematicGroup(manip.manipulator, manip.manipulator_ik_solver);
+  const ContactManagerConfig contact_manager_config{ 0.025 };
+  const CollisionCheckConfig collision_check_config;
+
+  auto collision = cache.getCollision(manip_a, contact_manager_config, collision_check_config, false);
+  ASSERT_NE(collision, nullptr);
+  EXPECT_EQ(cache.getCollision(manip_b, contact_manager_config, collision_check_config, false), collision);
+  EXPECT_EQ(cache.collisionCount(), 1);
+
+  // Any difference in what the collision object checks gives a new one
+  EXPECT_NE(cache.getCollision(manip_a, ContactManagerConfig{ 0.05 }, collision_check_config, false), collision);
+  CollisionCheckConfig lvs_config;
+  lvs_config.type = CollisionEvaluatorType::LVS_DISCRETE;
+  EXPECT_NE(cache.getCollision(manip_a, contact_manager_config, lvs_config, false), collision);
+  EXPECT_NE(cache.getCollision(manip_a, contact_manager_config, collision_check_config, true), collision);
+  EXPECT_EQ(cache.collisionCount(), 4);
+
+  auto edge_evaluator = cache.getEdgeEvaluator(manip_a, contact_manager_config, collision_check_config, false, false);
+  ASSERT_NE(edge_evaluator, nullptr);
+  EXPECT_EQ(cache.getEdgeEvaluator(manip_b, contact_manager_config, collision_check_config, false, false),
+            edge_evaluator);
+  EXPECT_EQ(cache.edgeEvaluatorCount(), 1);
+
+  EXPECT_NE(cache.getEdgeEvaluator(manip_a, contact_manager_config, collision_check_config, true, false),
+            edge_evaluator);
+  EXPECT_NE(cache.getEdgeEvaluator(manip_a, contact_manager_config, lvs_config, false, false), edge_evaluator);
+  EXPECT_EQ(cache.edgeEvaluatorCount(), 3);
+
+  // Collision objects and edge evaluators are counted apart
+  EXPECT_EQ(cache.collisionCount(), 4);
+}
+
+/** @brief Records how many collision objects and edge evaluators the solve's cache holds after each call */
+struct CollisionCacheRecord
+{
+  std::vector<std::size_t> collision_counts;
+  std::vector<std::size_t> edge_evaluator_counts;
+};
+
+/** @brief The default move profile, recording the solve's collision cache after each call */
+class RecordingMoveProfile : public DescartesDefaultMoveProfileD
+{
+public:
+  explicit RecordingMoveProfile(std::shared_ptr<CollisionCacheRecord> record) : record_(std::move(record)) {}
+
+  std::unique_ptr<descartes_light::WaypointSampler<double>>
+  createWaypointSampler(const MoveInstructionPoly& move_instruction,
+                        const tesseract::common::ManipulatorInfo& composite_manip_info,
+                        const std::shared_ptr<const Environment>& env,
+                        DescartesCollisionCacheD& collision_cache) const override
+  {
+    auto sampler = DescartesDefaultMoveProfileD::createWaypointSampler(
+        move_instruction, composite_manip_info, env, collision_cache);
+    record_->collision_counts.push_back(collision_cache.collisionCount());
+    return sampler;
+  }
+
+  std::unique_ptr<descartes_light::EdgeEvaluator<double>>
+  createEdgeEvaluator(const MoveInstructionPoly& move_instruction,
+                      const tesseract::common::ManipulatorInfo& composite_manip_info,
+                      const std::shared_ptr<const Environment>& env,
+                      DescartesCollisionCacheD& collision_cache) const override
+  {
+    auto evaluator =
+        DescartesDefaultMoveProfileD::createEdgeEvaluator(move_instruction, composite_manip_info, env, collision_cache);
+    record_->edge_evaluator_counts.push_back(collision_cache.edgeEvaluatorCount());
+    return evaluator;
+  }
+
+private:
+  std::shared_ptr<CollisionCacheRecord> record_;
+};
+
+/** @brief The default move profile, building its collision objects per waypoint and edge as before the cache */
+class PerWaypointCollisionMoveProfile : public DescartesDefaultMoveProfileD
+{
+public:
+  std::unique_ptr<descartes_light::WaypointSampler<double>>
+  createWaypointSampler(const MoveInstructionPoly& move_instruction,
+                        const tesseract::common::ManipulatorInfo& composite_manip_info,
+                        const std::shared_ptr<const Environment>& env,
+                        DescartesCollisionCacheD& /*collision_cache*/) const override
+  {
+    DescartesCollisionCacheD own_cache(env);
+    return DescartesDefaultMoveProfileD::createWaypointSampler(move_instruction, composite_manip_info, env, own_cache);
+  }
+
+  std::unique_ptr<descartes_light::EdgeEvaluator<double>>
+  createEdgeEvaluator(const MoveInstructionPoly& move_instruction,
+                      const tesseract::common::ManipulatorInfo& composite_manip_info,
+                      const std::shared_ptr<const Environment>& env,
+                      DescartesCollisionCacheD& /*collision_cache*/) const override
+  {
+    DescartesCollisionCacheD own_cache(env);
+    return DescartesDefaultMoveProfileD::createEdgeEvaluator(move_instruction, composite_manip_info, env, own_cache);
+  }
+};
+
+/** @brief A raster pass along y with tool z free, interpolated to many Cartesian waypoints */
+static CompositeInstruction createRasterProgram(const tesseract::common::ManipulatorInfo& manip,
+                                                const std::shared_ptr<const Environment>& env)
+{
+  CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() * Eigen::Translation3d(0.8, -.20, 0.8) *
+                         Eigen::Quaterniond(0, 0, -1.0, 0) };
+  CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() * Eigen::Translation3d(0.8, .20, 0.8) *
+                         Eigen::Quaterniond(0, 0, -1.0, 0) };
+
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip);
+  program.push_back(MoveInstruction(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip));
+  program.push_back(MoveInstruction(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip));
+
+  return generateInterpolatedProgram(program, env, 3.14, 1.0, 3.14, 10);
+}
+
+/** @brief Vertex and edge collision on, tool z sampled in quarter turns */
+static void configureCollisionProfile(DescartesDefaultMoveProfileD& profile)
+{
+  profile.target_pose_fixed = false;
+  profile.enable_collision = true;
+  profile.enable_edge_collision = true;
+}
+
+/** @brief Every joint position of a planner result, in order */
+static std::vector<Eigen::VectorXd> getJointPositions(const CompositeInstruction& results)
+{
+  std::vector<Eigen::VectorXd> positions;
+  for (const auto& instruction : results.flatten(&moveFilter))
+    positions.push_back(getJointPosition(instruction.get().as<MoveInstructionPoly>().getWaypoint()));
+  return positions;
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharesCollisionAcrossWaypoints)  // NOLINT
+{
+  auto record = std::make_shared<CollisionCacheRecord>();
+  auto move_profile = std::make_shared<RecordingMoveProfile>(record);
+  configureCollisionProfile(*move_profile);
+
+  auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+
+  PlannerRequest request;
+  request.instructions = createRasterProgram(manip, env_);
+  request.env = env_;
+  request.profiles = profiles;
+
+  DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
+  const PlannerResponse response = planner.solve(request);
+  ASSERT_TRUE(response.successful) << response.message;
+
+  // Every waypoint and edge of the solve shares one collision object and one edge evaluator
+  const std::size_t num_waypoints = getJointPositions(response.results).size();
+  ASSERT_EQ(record->collision_counts.size(), num_waypoints);
+  ASSERT_EQ(record->edge_evaluator_counts.size(), num_waypoints - 1);
+  for (const std::size_t count : record->collision_counts)
+    EXPECT_EQ(count, 1);
+  for (const std::size_t count : record->edge_evaluator_counts)
+    EXPECT_EQ(count, 1);
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPerWaypoint)  // NOLINT
+{
+  // Sharing the collision objects must not change the plan, also with several threads sampling at once
+  auto solver_profile = std::make_shared<DescartesLadderGraphSolverProfileD>();
+  solver_profile->num_threads = 4;
+
+  auto shared_profile = std::make_shared<DescartesDefaultMoveProfileD>();
+  configureCollisionProfile(*shared_profile);
+  auto per_waypoint_profile = std::make_shared<PerWaypointCollisionMoveProfile>();
+  configureCollisionProfile(*per_waypoint_profile);
+
+  auto shared_profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  shared_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", shared_profile);
+  shared_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
+  auto per_waypoint_profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  per_waypoint_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", per_waypoint_profile);
+  per_waypoint_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
+
+  PlannerRequest request;
+  request.instructions = createRasterProgram(manip, env_);
+  request.env = env_;
+
+  DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
+  request.profiles = per_waypoint_profiles;
+  const PlannerResponse per_waypoint_response = planner.solve(request);
+  ASSERT_TRUE(per_waypoint_response.successful) << per_waypoint_response.message;
+  const std::vector<Eigen::VectorXd> expected = getJointPositions(per_waypoint_response.results);
+
+  request.profiles = shared_profiles;
+  for (int i = 0; i < 10; ++i)
+  {
+    const PlannerResponse shared_response = planner.solve(request);
+    ASSERT_TRUE(shared_response.successful) << shared_response.message;
+    const std::vector<Eigen::VectorXd> actual = getJointPositions(shared_response.results);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t j = 0; j < expected.size(); ++j)
+      EXPECT_TRUE(actual[j].isApprox(expected[j], 1e-5)) << "waypoint " << j;
   }
 }
 
