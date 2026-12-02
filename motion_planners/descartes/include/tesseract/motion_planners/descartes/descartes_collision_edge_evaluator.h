@@ -75,13 +75,16 @@ protected:
   bool debug_;
 
   /**
-   * @brief Each thread's own clone of the configured discrete contact manager, null if the environment has none
+   * @brief Each thread's own clone of the configured discrete contact manager, null if the type is continuous
    * @details Descartes may evaluate edges from several threads at once, and a contact manager is not thread safe.
    */
   std::unique_ptr<tesseract::collision::PerThreadDiscreteContactManager> discrete_contact_managers_;
 
-  /** @brief Each thread's own clone of the configured continuous contact manager, null if the environment has none */
+  /** @brief Each thread's own clone of the configured continuous contact manager, null if the type is discrete */
   std::unique_ptr<tesseract::collision::PerThreadContinuousContactManager> continuous_contact_managers_;
+
+  /** @brief True if the evaluator type is CONTINUOUS or LVS_CONTINUOUS, which check with the continuous manager */
+  bool usesContinuousCheck() const;
 
   /**
    * @brief Perform a continuous collision check between two states

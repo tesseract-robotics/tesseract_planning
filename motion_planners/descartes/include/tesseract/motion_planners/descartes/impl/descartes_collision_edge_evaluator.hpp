@@ -56,41 +56,43 @@ DescartesCollisionEdgeEvaluator<FloatType>::DescartesCollisionEdgeEvaluator(
   collision_check_config_.contact_request.type = (allow_collision_) ? tesseract::collision::ContactTestType::CLOSEST :
                                                                       tesseract::collision::ContactTestType::FIRST;
 
-  std::unique_ptr<tesseract::collision::DiscreteContactManager> discrete_contact_manager =
-      collision_env.getDiscreteContactManager();
-  if (discrete_contact_manager != nullptr)
+  // evaluate() checks with one manager type only, so only that one is built
+  if (!usesContinuousCheck())
   {
+    std::unique_ptr<tesseract::collision::DiscreteContactManager> discrete_contact_manager =
+        collision_env.getDiscreteContactManager();
+    if (discrete_contact_manager == nullptr)
+      throw std::runtime_error("Evaluator type is DISCRETE or LVS_DISCRETE, but discrete contact manager is not "
+                               "available");
+
     discrete_contact_manager->setActiveCollisionObjects(active_link_ids_);
     discrete_contact_manager->applyContactManagerConfig(contact_manager_config);
     contact_margin_data_ = discrete_contact_manager->getCollisionMarginData();
     // Each evaluating thread gets its own clone of the configured manager
     discrete_contact_managers_ =
         std::make_unique<tesseract::collision::PerThreadDiscreteContactManager>(std::move(discrete_contact_manager));
-  }
-  else if (collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::DISCRETE ||
-           collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE)
-  {
-    throw std::runtime_error("Evaluator type is DISCRETE or LVS_DISCRETE, but discrete contact manager is not "
-                             "available");
+    return;
   }
 
   std::unique_ptr<tesseract::collision::ContinuousContactManager> continuous_contact_manager =
       collision_env.getContinuousContactManager();
-  if (continuous_contact_manager != nullptr)
-  {
-    continuous_contact_manager->setActiveCollisionObjects(active_link_ids_);
-    continuous_contact_manager->applyContactManagerConfig(contact_manager_config);
-    contact_margin_data_ = continuous_contact_manager->getCollisionMarginData();
-    // Each evaluating thread gets its own clone of the configured manager
-    continuous_contact_managers_ = std::make_unique<tesseract::collision::PerThreadContinuousContactManager>(
-        std::move(continuous_contact_manager));
-  }
-  else if (collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::CONTINUOUS ||
-           collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS)
-  {
+  if (continuous_contact_manager == nullptr)
     throw std::runtime_error("Evaluator type is CONTINUOUS or LVS_CONTINUOUS, but continuous contact manager is not "
                              "available");
-  }
+
+  continuous_contact_manager->setActiveCollisionObjects(active_link_ids_);
+  continuous_contact_manager->applyContactManagerConfig(contact_manager_config);
+  contact_margin_data_ = continuous_contact_manager->getCollisionMarginData();
+  // Each evaluating thread gets its own clone of the configured manager
+  continuous_contact_managers_ =
+      std::make_unique<tesseract::collision::PerThreadContinuousContactManager>(std::move(continuous_contact_manager));
+}
+
+template <typename FloatType>
+bool DescartesCollisionEdgeEvaluator<FloatType>::usesContinuousCheck() const
+{
+  return collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::CONTINUOUS ||
+         collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS;
 }
 
 template <typename FloatType>
@@ -111,8 +113,7 @@ DescartesCollisionEdgeEvaluator<FloatType>::evaluate(const descartes_light::Stat
 
   std::vector<tesseract::collision::ContactResultMap> contact_results;
   bool in_contact{ true };
-  if (collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::CONTINUOUS ||
-      collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS)
+  if (usesContinuousCheck())
   {
     in_contact = continuousCollisionCheck(contact_results, segment);
   }
