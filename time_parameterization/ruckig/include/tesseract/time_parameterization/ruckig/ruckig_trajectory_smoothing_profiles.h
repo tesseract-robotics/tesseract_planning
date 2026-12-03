@@ -71,8 +71,12 @@ struct RuckigTrajectorySmoothingCompositeProfile : public tesseract::common::Pro
    * @brief Write samples of each segment's Ruckig trajectory, at equal parts at most this long, between the waypoints
    * @details A controller interpolating between the samples follows the jerk limit the more closely, the shorter this
    * is against the joints' ramp time, acceleration limit / jerk limit. At or above that ramp time the samples add
-   * little. Must be finite and not negative. Default: 0, which writes none and leaves the waypoints' states as
-   * checked.
+   * little. Each segment is split into the fewest equal parts at most this long, so a segment no longer than this gets
+   * none, and the spacing varies between half of this and this from segment to segment. Must be finite and not
+   * negative. Default: 0, which writes none and leaves the waypoints' states as
+   * checked. When set, the joints' position limits (never overridden by this profile) also apply, except for
+   * continuous joints: a waypoint beyond them fails, and a segment whose Ruckig trajectory leaves them is stretched
+   * like any other failure.
    */
   double upsample_dt{ 0.0 };
 

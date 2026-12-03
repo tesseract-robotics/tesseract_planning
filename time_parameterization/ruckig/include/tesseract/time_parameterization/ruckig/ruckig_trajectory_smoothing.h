@@ -50,9 +50,15 @@ public:
    * acceleration by 1 / f^2, with the larger factor f of its two segments. Waypoint velocities and accelerations are
    * first clamped into the limits in use, which changes a state beyond them without reporting it, so the program must
    * be timed against the same limits. With upsample_dt set, samples of each segment's Ruckig trajectory are inserted
-   * between the waypoints. They are not checked again, and most would not pass this check on their own interval, so
-   * running this stage on its own output stretches them. When it returns false, the cause is logged and the program is
-   * unchanged.
+   * between the waypoints. Each is a copy of the move it precedes, placed directly before it (after any non-move
+   * instruction, in that move's composite), with a new UUID, no effort, and as parent UUID that move's parent UUID, or
+   * that move's UUID when it has none. They are not checked again, and many would not pass this check on their own
+   * interval, so running this stage on its own output stretches or rejects them. Writing also keeps the program within
+   * the position limits of the joints that are not continuous: a waypoint beyond them fails, and a segment whose
+   * trajectory leaves them is stretched like any other failure, so that the written program's Ruckig trajectory stays
+   * within them, up to Ruckig's position precision. With upsample_dt set, a segment longer than Ruckig's limit of
+   * 7600 s fails, though the same program passes without it, and so does an upsample_dt too fine for the sample times
+   * to increase. When it returns false, the cause is logged and the program is unchanged.
    * @return True if successful, otherwise false
    */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,

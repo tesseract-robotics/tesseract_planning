@@ -12,6 +12,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/common/unit_test_utils.h>
 #include <tesseract/environment/environment.h>
+#include <tesseract/environment/commands/replace_joint_command.h>
+#include <tesseract/scene_graph/joint.h>
 #include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/move_instruction.h>
 #include <tesseract/command_language/state_waypoint.h>
@@ -1180,6 +1182,86 @@ TEST_F(RuckigTrajectorySmoothingUnit, WritesStretchedSegments)  // NOLINT
   expectSamplesOnRuckigTrajectory(program, unsampled, *profile);
   for (std::size_t k = 1; k < parts; ++k)
     EXPECT_GT(waypoint(program, k).getTime(), waypoint(program, k - 1).getTime());
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, StretchesWrittenSegmentLeavingPositionLimits)  // NOLINT
+{
+  // joint_1 (limits +-3.1416) starts at 3.0 moving at +1 rad/s and ends at rest at 3.1. Braking from 1 rad/s at
+  // 1 rad/s^2 takes at least 0.5 rad, so Ruckig's trajectory passes the upper limit. The segment is 10 s long.
+  CompositeInstruction program = createRestProgram({ 3.0, 3.1 }, { 0, 10 });
+  waypoint(program, 0).setVelocity((Eigen::VectorXd(6) << 1, 0, 0, 0, 0, 0).finished());
+  auto profile = createProfile();
+
+  CompositeInstruction unsampled = program;
+  ASSERT_TRUE(smooth(unsampled, profile));
+  auto unsampled_trajectory = ruckigBetween(InstructionsTrajectory(unsampled), 0, 1, *profile);
+  ASSERT_GT(unsampled_trajectory.get_position_extrema()[0].max, 3.1416);
+
+  profile->upsample_dt = 0.1;
+  CompositeInstruction written = program;
+  ASSERT_TRUE(smooth(written, profile));
+  EXPECT_GT(endTime(written), endTime(unsampled));
+  for (const auto& move : written.flatten(moveFilter))
+    EXPECT_LE(move.get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getPosition()[0],
+              3.1416 + 1e-8);
+
+  // Ruckig's own trajectory between the kept waypoints stays within the limits
+  auto written_trajectory = ruckigBetween(
+      InstructionsTrajectory(written), 0, static_cast<Eigen::Index>(written.flatten(moveFilter).size()) - 1, *profile);
+  EXPECT_LE(written_trajectory.get_position_extrema()[0].max, 3.1416 + 1e-8);
+
+  profile->max_duration_extension_factor = 1;
+  expectRejected(program, profile, { "joint_1", "position limit" });
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsWaypointBeyondPositionLimit)  // NOLINT
+{
+  const CompositeInstruction program = createRestProgram({ 3.0, 3.2 }, { 0, 10 });
+  auto profile = createProfile();
+  profile->upsample_dt = 0.1;
+  expectRejected(program, profile, { "waypoint 1", "joint_1", "position limit" });
+
+  // Without samples the positions are not checked
+  profile->upsample_dt = 0;
+  CompositeInstruction smoothed = program;
+  EXPECT_TRUE(smooth(smoothed, profile));
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, AcceptsWaypointAtPositionLimit)  // NOLINT
+{
+  // The target is beyond the limit by less than Ruckig's position precision
+  CompositeInstruction program = createRestProgram({ 3.0, 3.1416 + 5e-9 }, { 0, 10 });
+  auto profile = createProfile();
+  profile->upsample_dt = 0.1;
+  ASSERT_TRUE(smooth(program, profile));
+  EXPECT_EQ(endTime(program), 10);
+  const auto moves = program.flatten(moveFilter);
+  ASSERT_GT(moves.size(), 2);
+  for (std::size_t k = 1; k + 1 < moves.size(); ++k)
+    EXPECT_LE(waypoint(program, k).getPosition()[0], 3.1416);
+  auto trajectory =
+      ruckigBetween(InstructionsTrajectory(program), 0, static_cast<Eigen::Index>(moves.size()) - 1, *profile);
+  EXPECT_LE(trajectory.get_position_extrema()[0].max, 3.1416 + 1e-8);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, IgnoresPositionLimitsOfContinuousJoints)  // NOLINT
+{
+  // joint_6 becomes continuous with finite limits [-1, 1], which the move to 2 rad is beyond
+  auto env = env_->clone();
+  auto joint = env->getJoint("joint_6")->clone();
+  joint.type = tesseract::scene_graph::JointType::CONTINUOUS;
+  joint.limits = std::make_shared<tesseract::scene_graph::JointLimits>(*joint.limits);
+  joint.limits->lower = -1;
+  joint.limits->upper = 1;
+  ASSERT_TRUE(env->applyCommand(std::make_shared<tesseract::environment::ReplaceJointCommand>(joint)));
+  env_ = std::move(env);
+
+  CompositeInstruction program = createRestProgram({ 0, 0 }, { 0, 10 });
+  waypoint(program, 1).getPosition()[5] = 2;
+  auto profile = createProfile();
+  profile->upsample_dt = 0.1;
+  ASSERT_TRUE(smooth(program, profile));
+  EXPECT_EQ(endTime(program), 10);
 }
 
 int main(int argc, char** argv)
