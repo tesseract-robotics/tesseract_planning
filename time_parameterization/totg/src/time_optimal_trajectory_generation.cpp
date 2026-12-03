@@ -38,9 +38,15 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <iterator>
+#include <optional>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <functional>
+#include <unordered_set>
 #include <cmath>
 #include <vector>
 #include <tesseract/common/logging.h>
@@ -50,6 +56,10 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/time_parameterization/totg/time_optimal_trajectory_generation.h>
 #include <tesseract/time_parameterization/totg/time_optimal_trajectory_generation_profiles.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
+#include <tesseract/command_language/composite_instruction.h>
+#include <tesseract/command_language/poly/instruction_poly.h>
+#include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/common/kinematic_limits.h>
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/profile_dictionary.h>
@@ -59,8 +69,224 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 constexpr double EPS = 0.000001;
 
+// Waypoint directions whose dot product is at most this turn back, as MoveIt2 tests them
+constexpr double REVERSAL_COS = -1.0 + 1e-5;
+
+/** @brief Whether the path through before, corner and after turns back at corner, as compute and Path both test it */
+static bool turnsBack(const Eigen::VectorXd& before, const Eigen::VectorXd& corner, const Eigen::VectorXd& after)
+{
+  return (corner - before).normalized().dot((after - corner).normalized()) <= REVERSAL_COS;
+}
+
+// Corner blends of a smaller radius approach the integration's resolution; the path velocity there is about
+// sqrt(amax * radius) anyway, so stopping costs little
+constexpr double MIN_BLEND_RADIUS = 1e-4;
+
 namespace tesseract::time_parameterization
 {
+namespace
+{
+/** @brief The circular arc that blends a corner: it leaves the corner distance back along start_direction */
+struct CornerBlend
+{
+  Eigen::VectorXd start_direction;
+  Eigen::VectorXd end_direction;
+  double angle{ 0 };
+  double distance{ 0 };
+  double radius{ 0 };
+};
+
+/**
+ * @brief The blend from the line through start and intersection onto the line through intersection and end, deviating
+ * at most max_deviation from intersection; nothing where either side is shorter than 1e-6 or the path goes straight on
+ */
+std::optional<CornerBlend> cornerBlend(const Eigen::VectorXd& start,
+                                       const Eigen::VectorXd& intersection,
+                                       const Eigen::VectorXd& end,
+                                       double max_deviation)
+{
+  if ((intersection - start).norm() < 0.000001 || (end - intersection).norm() < 0.000001)
+    return std::nullopt;
+
+  CornerBlend blend;
+  blend.start_direction = (intersection - start).normalized();
+  blend.end_direction = (end - intersection).normalized();
+  if ((blend.start_direction - blend.end_direction).norm() < 0.000001)
+    return std::nullopt;
+
+  // The directions differ, so the angle is not zero; clamping keeps acos from a NaN where rounding takes the dot
+  // product below -1 (https://github.com/ros-planning/moveit/pull/1861)
+  blend.angle = acos(std::max(-1.0, blend.start_direction.dot(blend.end_direction)));
+
+  // The paper multiplies start_distance and end_distance by 0.5 but the original implementation does not
+  const double start_distance = (start - intersection).norm();
+  const double end_distance = (end - intersection).norm();
+  const double deviation_distance = max_deviation * sin(0.5 * blend.angle) / (1.0 - cos(0.5 * blend.angle));
+  blend.distance = std::min({ start_distance, end_distance, deviation_distance });
+  blend.radius = blend.distance / tan(0.5 * blend.angle);
+  return blend;
+}
+
+/**
+ * @brief Whether the corner at waypoint corner turns back, or blends at a radius the integration cannot resolve, as
+ * Path would blend it within max_deviation
+ */
+bool stopsAtCorner(const Eigen::VectorXd& before,
+                   const Eigen::VectorXd& corner,
+                   const Eigen::VectorXd& after,
+                   double max_deviation)
+{
+  if (turnsBack(before, corner, after))
+    return true;
+
+  const std::optional<CornerBlend> blend =
+      cornerBlend(0.5 * (before + corner), corner, 0.5 * (corner + after), max_deviation);
+  return blend && blend->radius < MIN_BLEND_RADIUS;
+}
+
+/**
+ * @brief The largest velocity along direction at which every joint keeps within max_velocity, and the first joint
+ * that sets it; -1 where no joint moves along direction
+ */
+std::pair<double, Eigen::Index> velocityLimitAlong(const Eigen::VectorXd& direction,
+                                                   const Eigen::VectorXd& max_velocity)
+{
+  std::pair<double, Eigen::Index> limit{ std::numeric_limits<double>::max(), -1 };
+  for (Eigen::Index i = 0; i < max_velocity.size(); ++i)
+  {
+    const double joint_limit = max_velocity[i] / std::abs(direction[i]);
+    if (joint_limit < limit.first)
+      limit = { joint_limit, i };
+  }
+  return limit;
+}
+
+/**
+ * @brief Write states[j] to waypoint kept[j], moving it where the state has a position; of a state with more joints
+ * than the waypoints, only their joints
+ */
+void writePointStates(InstructionsTrajectory& trajectory,
+                      const std::vector<std::size_t>& kept,
+                      const std::vector<totg::Trajectory::PointState>& states)
+{
+  const Eigen::Index dof = trajectory.dof();
+  for (std::size_t j = 0; j < kept.size(); ++j)
+  {
+    const totg::Trajectory::PointState& state = states[j];
+    const auto i = static_cast<Eigen::Index>(kept[j]);
+    trajectory.setData(i, state.velocity.head(dof), state.acceleration.head(dof), state.time);
+    if (state.position)
+      trajectory.getPosition(i) = state.position->head(dof);
+  }
+}
+
+/**
+ * @brief The path velocity a boundary waypoint's velocity gives the path's first (at_start) or last segment: 0 for an
+ * empty or zero velocity, nothing (logged) for one that is malformed, exceeds the velocity limits, is not zero where
+ * the path has a single point, or does not point forward along that segment. Capped where turning the velocity onto the
+ * segment takes a joint over its limit
+ */
+std::optional<double> boundaryPathVelocity(const Eigen::VectorXd& velocity,
+                                           const std::vector<Eigen::VectorXd>& points,
+                                           const Eigen::VectorXd& max_velocity,
+                                           bool at_start)
+{
+  const char* boundary = at_start ? "start" : "end";
+  if (velocity.size() == 0)
+    return 0.0;
+  if (velocity.size() != max_velocity.size() || !velocity.allFinite())
+  {
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the {} velocity must be finite, with one value per joint.",
+                        boundary);
+    return std::nullopt;
+  }
+  if (((velocity.cwiseAbs() - max_velocity).array() > 1e-12 * max_velocity.array()).any())
+  {
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the {} velocity exceeds the velocity limits.", boundary);
+    return std::nullopt;
+  }
+  if (velocity.norm() <= 1e-9)
+    return 0.0;
+  if (points.size() == 1)
+  {
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the program does not move, so it cannot {} in motion.",
+                        boundary);
+    return std::nullopt;
+  }
+
+  const Eigen::VectorXd direction =
+      at_start ? (points[1] - points[0]).normalized() : (points.back() - points[points.size() - 2]).normalized();
+  const double along = velocity.dot(direction);
+  const double sideways = (velocity - along * direction).norm();
+  if (!(along > 0.0) || sideways > 1e-9 + (1e-3 * along))
+  {
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the {} velocity must point forward along the path.",
+                        boundary);
+    return std::nullopt;
+  }
+  // Turned onto the path, the velocity can exceed a joint's limit by about the angle it is turned by
+  return std::min(along, velocityLimitAlong(direction, max_velocity).first);
+}
+
+/** @brief Whether any non-move instruction lies between the moves moves[first] and moves[second] */
+bool hasInstructionsBetween(
+    const tesseract::command_language::CompositeInstruction& composite,
+    const std::vector<std::reference_wrapper<tesseract::command_language::InstructionPoly>>& moves,
+    std::size_t first,
+    std::size_t second)
+{
+  const auto instructions = composite.flatten();
+  std::size_t move = 0;
+  std::size_t first_index{ 0 };
+  for (std::size_t i = 0; i < instructions.size() && move <= second; ++i)
+  {
+    if (&instructions[i].get() != &moves[move].get())
+      continue;
+    if (move == first)
+      first_index = i;
+    if (move == second)
+      return (i - first_index) != (second - first);
+    ++move;
+  }
+  return false;
+}
+
+/** @brief Remove the dropped instructions from the composite, at any depth */
+void pruneComposite(tesseract::command_language::CompositeInstruction& composite,
+                    const std::unordered_set<const tesseract::command_language::InstructionPoly*>& dropped)
+{
+  // Each element is tested at its own address before the vector holding it is replaced
+  std::vector<tesseract::command_language::InstructionPoly> remaining;
+  remaining.reserve(composite.size());
+  for (auto& instruction : composite)
+  {
+    if (instruction.isCompositeInstruction())
+      pruneComposite(instruction.as<tesseract::command_language::CompositeInstruction>(), dropped);
+    if (dropped.count(&instruction) == 0)
+      remaining.push_back(std::move(instruction));
+  }
+  composite.setInstructions(std::move(remaining));
+}
+
+/** @brief Remove from the composite, at any depth, every move in moves that is not listed in kept */
+void removeDroppedWaypoints(
+    tesseract::command_language::CompositeInstruction& composite,
+    const std::vector<std::reference_wrapper<tesseract::command_language::InstructionPoly>>& moves,
+    const std::vector<std::size_t>& kept)
+{
+  if (kept.size() == moves.size())
+    return;
+
+  std::unordered_set<const tesseract::command_language::InstructionPoly*> dropped;
+  for (const auto& move : moves)
+    dropped.insert(&move.get());
+  for (std::size_t index : kept)
+    dropped.erase(&moves[index].get());
+
+  pruneComposite(composite, dropped);
+}
+}  // namespace
+
 TimeOptimalTrajectoryGeneration::TimeOptimalTrajectoryGeneration(std::string name)
   : TimeParameterization(std::move(name))
 {
@@ -96,92 +322,243 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
   // Set scaling factors
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_velocity_scaling_factor > 0.0) && (ci_profile->max_velocity_scaling_factor <= 1.0)))
-    throw std::runtime_error("IterativeSplineParameterization, velocity scale factor must be greater than zero!");
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, velocity scale factor must be in (0, 1]!");
 
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_acceleration_scaling_factor > 0.0) && (ci_profile->max_acceleration_scaling_factor <= 1.0)))
-    throw std::runtime_error("IterativeSplineParameterization, velocity scale factor must be greater than zero!");
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, acceleration scale factor must be in (0, 1]!");
 
-  // Validate limits
-  if (velocity_limits.rows() != acceleration_limits.rows())
+  // Without a positive tolerance the core leaves corners unblended, which no finite acceleration can follow
+  if (!(ci_profile->path_tolerance > 0.0))
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, path tolerance must be greater than zero!");
+
+  // With NaN or infinity every waypoint would repeat the start; below 1e-5 dedup keeps segments too short for the
+  // corner blends
+  if (!std::isfinite(ci_profile->min_angle_change) || ci_profile->min_angle_change < 1e-5)
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, min angle change must be finite and at least 1e-5!");
+
+  // The core takes one symmetric limit per joint, so each joint gets the tighter of its two sides, scaled
+  const Eigen::Index num_joints = jg->numJoints();
+  const auto tighter_side = [num_joints](const Eigen::MatrixX2d& limits, const std::string& kind, double scale) {
+    const std::string error = "TimeOptimalTrajectoryGeneration, " + kind + " limits must ";
+    if (limits.rows() != num_joints)
+      throw std::runtime_error(error + "have one row per joint!");
+
+    // Written as a negation so a NaN limit fails too
+    if (!((limits.col(0).array() <= 0.0).all() && (limits.col(1).array() >= 0.0).all()))
+      throw std::runtime_error(error + "have lower <= 0 <= upper!");
+
+    // The core compares curves derived from the limits, which an infinite limit leaves to rounding and NaN
+    if (!limits.allFinite())
+      throw std::runtime_error(error + "be finite!");
+
+    return Eigen::VectorXd((-limits.col(0)).cwiseMin(limits.col(1)) * scale);
+  };
+  const Eigen::VectorXd max_velocity =
+      tighter_side(velocity_limits, "velocity", ci_profile->max_velocity_scaling_factor);
+  const Eigen::VectorXd max_acceleration =
+      tighter_side(acceleration_limits, "acceleration", ci_profile->max_acceleration_scaling_factor);
+
+  // The limits and the loops below index every waypoint by the group's joints
+  const std::vector<tesseract::common::JointId>& group_joint_ids = jg->getJointIds();
+  const Eigen::VectorXd& first_position = flattened.front()
+                                              .get()
+                                              .as<tesseract::command_language::MoveInstructionPoly>()
+                                              .getWaypoint()
+                                              .as<tesseract::command_language::StateWaypointPoly>()
+                                              .getPosition();
+  Eigen::Array<bool, Eigen::Dynamic, 1> moving = Eigen::Array<bool, Eigen::Dynamic, 1>::Constant(num_joints, false);
+  for (std::size_t i = 0; i < flattened.size(); ++i)
   {
-    TESSERACT_LOG_ERROR("Invalid velocity or acceleration specified. They should be the same length");
+    const auto& swp = flattened[i]
+                          .get()
+                          .as<tesseract::command_language::MoveInstructionPoly>()
+                          .getWaypoint()
+                          .as<tesseract::command_language::StateWaypointPoly>();
+    if (swp.getPosition().size() != num_joints)
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} has {} positions for a group of {} joints.",
+                          i,
+                          swp.getPosition().size(),
+                          num_joints);
+      return false;
+    }
+
+    if (!swp.getPosition().allFinite())
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} has a position that is not finite.", i);
+      return false;
+    }
+
+    // Waypoints without joint ids are taken to be in the group's order
+    if (!swp.getJointIds().empty() && swp.getJointIds() != group_joint_ids)
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} joint ids differ from group '{}' in name or "
+                          "order.",
+                          i,
+                          manip_info.manipulator);
+      return false;
+    }
+
+    // Exact, since any motion at all reaches the core's tangent
+    moving = moving || (swp.getPosition().array() != first_position.array());
+  }
+
+  // A zero limit locks its joint, which is harmless on a joint the program never moves. On one that it moves at all the
+  // core divides by the joint's tangent component and stalls or never terminates, so the program cannot be timed
+  for (Eigen::Index j = 0; j < num_joints; ++j)
+  {
+    if (!moving[j] || (max_velocity[j] > 0.0 && max_acceleration[j] > 0.0))
+      continue;
+
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the program moves joint '{}', whose tighter {} limit is "
+                        "zero.",
+                        group_joint_ids[static_cast<std::size_t>(j)].name(),
+                        !(max_velocity[j] > 0.0) ? "velocity" : "acceleration");
+    return false;
   }
 
   InstructionsTrajectory trajectory(flattened);
-  const Eigen::Index num_joints = jg->numJoints();
-  auto num_points = static_cast<std::size_t>(trajectory.size());
+  const auto num_points = static_cast<std::size_t>(trajectory.size());
+  const std::size_t last = num_points - 1;
 
   // This lib does not actually work properly when angles wrap around, so we need to unwind the path first
   //  trajectory.unwind(); /// @todo
 
-  // Have to convert into Eigen data structs and remove repeated points
-  //  (https://github.com/tobiaskunz/trajectories/issues/3)
-  std::list<Eigen::VectorXd> points;
-  std::vector<std::size_t> mapping;
-  for (Eigen::Index p = 0; p < static_cast<Eigen::Index>(num_points); ++p)
+  // A waypoint within min_angle_change of the last kept point in every joint repeats it
+  // (https://github.com/tobiaskunz/trajectories/issues/3), so the path gets one point per run of such waypoints, and
+  // the output keeps one waypoint per path point
+  const double min_angle_change = ci_profile->min_angle_change;
+  const auto repeats = [min_angle_change](const Eigen::VectorXd& a, const Eigen::VectorXd& b) {
+    return !((a - b).array().abs() > min_angle_change).any();
+  };
+  std::vector<Eigen::VectorXd> points;
+  std::vector<std::size_t> kept;
+  for (std::size_t p = 0; p < num_points; ++p)
   {
-    const Eigen::VectorXd& position = trajectory.getPosition(p);
-    bool diverse_point = (p == 0);
-
-    if (p > 0)
+    const Eigen::VectorXd& position = trajectory.getPosition(static_cast<Eigen::Index>(p));
+    if (p == 0 || !repeats(position, points.back()))
     {
-      const Eigen::VectorXd& prev_point = points.back();
-      for (Eigen::Index j = 0; j < num_joints; j++)
-      {
-        if (std::abs(position[j] - prev_point[j]) > ci_profile->min_angle_change)
-          diverse_point = true;
-      }
-    }
-
-    if (diverse_point)
       points.push_back(position);
-
-    // Need to store the index mapping for assignData
-    mapping.push_back(points.size() - 1);
+      kept.push_back(p);
+    }
   }
 
-  // Return trajectory with only the first waypoint if there are not multiple diverse points
+  // The goal is the last waypoint, so a final run keeps its last waypoint instead of its first
+  if (kept.back() != last)
+  {
+    const Eigen::VectorXd& goal = trajectory.getPosition(static_cast<Eigen::Index>(last));
+    if (points.size() > 1)
+    {
+      // The goal replaces the last kept point, and so does any point before that it then repeats, down to the point
+      // after the start
+      std::size_t first_replaced = points.size() - 1;
+      while (first_replaced > 1 && repeats(points[first_replaced - 1], goal))
+        --first_replaced;
+
+      // Dropping earlier waypoints for the goal must not move other instructions, such as I/O, ahead of the motion
+      if (!hasInstructionsBetween(composite_instruction, flattened, kept[first_replaced], last))
+      {
+        points.resize(first_replaced);
+        kept.resize(first_replaced);
+        points.push_back(goal);
+        kept.push_back(last);
+      }
+    }
+    else if ((goal.array() != points.front().array()).any())
+    {
+      // Every waypoint is within min_angle_change of the start, but the motion still ends somewhere else
+      points.push_back(goal);
+      kept.push_back(last);
+    }
+  }
+
+  // The profile can ask to start at the first waypoint's velocity, or end at the last one's, each along the path's
+  // direction there; the trajectory then starts or ends at its part along that direction. The goal carries the end
+  // velocity even where it was merged into the waypoint before it
+  const std::optional<double> start_path_velocity =
+      ci_profile->use_start_velocity ?
+          boundaryPathVelocity(
+              trajectory.getVelocity(static_cast<Eigen::Index>(kept.front())), points, max_velocity, true) :
+          0.0;
+  if (!start_path_velocity)
+    return false;
+  const std::optional<double> end_path_velocity =
+      ci_profile->use_end_velocity ?
+          boundaryPathVelocity(trajectory.getVelocity(static_cast<Eigen::Index>(last)), points, max_velocity, false) :
+          0.0;
+  if (!end_path_velocity)
+    return false;
+
+  // Nothing moves; the start stays, as callers that prepend a start waypoint remove the first again
   if (points.size() == 1)
   {
     TESSERACT_LOG_DEBUG("Trajectory is parameterized with 0.0 dynamics since it only contains a single distinct "
                         "waypoint.");
-
-    // Set velocity, acceleration and time to zero for all points in the trajectory.
-    for (long i = 0; i < trajectory.size(); ++i)
-      trajectory.setData(i, Eigen::VectorXd::Zero(num_joints), Eigen::VectorXd::Zero(num_joints), 0);
-
+    trajectory.setData(static_cast<Eigen::Index>(kept.front()),
+                       Eigen::VectorXd::Zero(num_joints),
+                       Eigen::VectorXd::Zero(num_joints),
+                       0);
+    removeDroppedWaypoints(composite_instruction, flattened, kept);
     return true;
   }
 
-  // Append a dummy joint as a workaround to https://github.com/ros-industrial-consortium/tesseract_planning/issues/27
-  std::list<Eigen::VectorXd> new_points;
-  double dummy = 1.0;
-  for (auto& point : points)
+  // A corner that turns back, or is too sharp to blend at a size the integration resolves, is passed at rest: the path
+  // is cut there, and each piece is at rest at its cuts
+  std::vector<std::size_t> cuts{ 0 };
+  for (std::size_t i = 1; i + 1 < points.size(); ++i)
   {
-    Eigen::VectorXd new_point(point.size() + 1);
-    new_point << point, dummy;
-    new_points.push_back(new_point);
-    dummy += 1.0;
+    if (stopsAtCorner(points[i - 1], points[i], points[i + 1], ci_profile->path_tolerance))
+      cuts.push_back(i);
+  }
+  cuts.push_back(points.size() - 1);
+
+  std::vector<std::unique_ptr<totg::Trajectory>> pieces;
+  for (std::size_t k = 0; k + 1 < cuts.size(); ++k)
+  {
+    const auto piece_begin = points.begin() + static_cast<std::ptrdiff_t>(cuts[k]);
+    const auto piece_end = points.begin() + static_cast<std::ptrdiff_t>(cuts[k + 1]) + 1;
+    const totg::Path path(std::list<Eigen::VectorXd>(piece_begin, piece_end), ci_profile->path_tolerance);
+    pieces.push_back(std::make_unique<totg::Trajectory>(path,
+                                                        max_velocity,
+                                                        max_acceleration,
+                                                        0.001,
+                                                        k == 0 ? *start_path_velocity : 0.0,
+                                                        k + 2 == cuts.size() ? *end_path_velocity : 0.0));
+    if (!pieces.back()->isValid())
+    {
+      TESSERACT_LOG_ERROR("Unable to parameterize trajectory.");
+      return false;
+    }
   }
 
-  Eigen::VectorXd max_velocity_dummy_appended(velocity_limits.rows() + 1);
-  max_velocity_dummy_appended << (velocity_limits.col(1) * ci_profile->max_velocity_scaling_factor),
-      std::numeric_limits<double>::max();
-  Eigen::VectorXd max_acceleration_dummy_appended(acceleration_limits.rows() + 1);
-  max_acceleration_dummy_appended << (acceleration_limits.col(1) * ci_profile->max_acceleration_scaling_factor),
-      std::numeric_limits<double>::max();
-
-  // Now actually call the algorithm
-  totg::Path path(new_points, ci_profile->path_tolerance);
-  totg::Trajectory parameterized(path, max_velocity_dummy_appended, max_acceleration_dummy_appended, 0.001);
-  if (!parameterized.isValid())
+  // Every piece is timed before any waypoint is written, so a failure leaves them as they were. Each piece starts where
+  // the one before stops; the waypoint they share takes the later piece's state, at rest with its starting acceleration
+  std::vector<totg::Trajectory::PointState> states;
+  states.reserve(kept.size());
+  double time_offset{ 0 };
+  for (std::size_t k = 0; k < pieces.size(); ++k)
   {
-    TESSERACT_LOG_ERROR("Unable to parameterize trajectory.");
-    return false;
+    std::optional<std::vector<totg::Trajectory::PointState>> piece_states = pieces[k]->getPointStates(time_offset);
+    if (!piece_states)
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the motion from waypoint {} to {} cannot be timed",
+                          kept[cuts[k]],
+                          kept[cuts[k + 1]]);
+      return false;
+    }
+    if (!states.empty())
+      states.pop_back();
+    states.insert(
+        states.end(), std::make_move_iterator(piece_states->begin()), std::make_move_iterator(piece_states->end()));
+    time_offset += pieces[k]->getDuration();
   }
+  assert(states.size() == kept.size());
 
-  return parameterized.assignData(trajectory, mapping);
+  writePointStates(trajectory, kept, states);
+
+  removeDroppedWaypoints(composite_instruction, flattened, kept);
+  return true;
 }
 
 namespace totg
@@ -222,7 +599,8 @@ public:
                       const Eigen::VectorXd& end,
                       double max_deviation)
   {
-    if ((intersection - start).norm() < 0.000001 || (end - intersection).norm() < 0.000001)
+    const std::optional<CornerBlend> blend = cornerBlend(start, intersection, end, max_deviation);
+    if (!blend)
     {
       length_ = 0.0;
       radius = 1.0;
@@ -232,44 +610,13 @@ public:
       return;
     }
 
-    const Eigen::VectorXd start_direction = (intersection - start).normalized();
-    const Eigen::VectorXd end_direction = (end - intersection).normalized();
+    radius = blend->radius;
+    length_ = blend->angle * radius;
 
-    if ((start_direction - end_direction).norm() < 0.000001)
-    {
-      length_ = 0.0;
-      radius = 1.0;
-      center = intersection;
-      x = Eigen::VectorXd::Zero(start.size());
-      y = Eigen::VectorXd::Zero(start.size());
-      return;
-    }
-
-    // directions must be different at this point so angle is always non-zero
-    // Calls to acos can result in nan values if not careful due to numerical floating point errors.
-    // If there is a possibility of calling acos on values that are approximately -1.
-    // Then it will result in nan, which leads to a segfault
-    // This was solved by addeding std::max(-1.0, start_direction.dot(end_direction))
-    // See https://github.com/ros-planning/moveit/pull/1861 for more details
-    const double angle = acos(std::max(-1.0, start_direction.dot(end_direction)));
-    const double start_distance = (start - intersection).norm();
-    const double end_distance = (end - intersection).norm();
-
-    // enforce max deviation
-    // The paper multiplies start_distance and end_distance by 0.5 but the original implementation
-    // does not.
-    double l1 = start_distance;
-    double l2 = end_distance;
-    double l3 = max_deviation * sin(0.5 * angle) / (1.0 - cos(0.5 * angle));
-    double distance = std::min(l1, l2);
-    distance = std::min(distance, l3);
-
-    radius = distance / tan(0.5 * angle);
-    length_ = angle * radius;
-
-    center = intersection + (end_direction - start_direction).normalized() * radius / cos(0.5 * angle);
-    x = (intersection - distance * start_direction - center).normalized();
-    y = start_direction;
+    center =
+        intersection + (blend->end_direction - blend->start_direction).normalized() * radius / cos(0.5 * blend->angle);
+    x = (intersection - blend->distance * blend->start_direction - center).normalized();
+    y = blend->start_direction;
   }
 
   Eigen::VectorXd getConfig(double s) const override
@@ -323,7 +670,7 @@ private:
 Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
 {
   if (path.size() < 2)
-    return;
+    throw std::invalid_argument("A TOTG path needs at least two waypoints, got " + std::to_string(path.size()));
   auto path_iterator1 = path.begin();
   auto path_iterator2 = path_iterator1;
   ++path_iterator2;
@@ -331,11 +678,15 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
   Eigen::VectorXd start_config = *path_iterator1;
   mapping_.reserve(path.size());
   mapping_.push_back(0);
+  blended_.push_back(false);
   double l{ 0 };
   while (path_iterator2 != path.end())
   {
     path_iterator3 = path_iterator2;
     ++path_iterator3;
+    if (path_iterator3 != path.end() && turnsBack(*path_iterator1, *path_iterator2, *path_iterator3))
+      has_reversal_ = true;
+
     if (max_deviation > 0.0 && path_iterator3 != path.end())
     {
       auto blend_segment = std::make_unique<CircularPathSegment>(0.5 * (*path_iterator1 + *path_iterator2),
@@ -351,6 +702,7 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
       start_config = blend_segment->getConfig(blend_segment->getLength());
 
       mapping_.push_back(l + (blend_segment->getLength() / 2.0));
+      blended_.push_back(blend_segment->getLength() > 0.0);
       l += blend_segment->getLength();
       path_segments_.push_back(std::move(blend_segment));
     }
@@ -359,6 +711,7 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
       path_segments_.push_back(std::make_unique<LinearPathSegment>(start_config, *path_iterator2));
       l += path_segments_.back()->getLength();
       mapping_.push_back(l);
+      blended_.push_back(false);
       start_config = *path_iterator2;
     }
     path_iterator1 = path_iterator2;
@@ -382,21 +735,35 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
     switching_points_.emplace_back(length_, true);
   }
   switching_points_.pop_back();
+  cursor_ = path_segments_.begin();
 }
 
-Path::Path(const Path& path) : length_(path.length_), mapping_(path.mapping_), switching_points_(path.switching_points_)
+Path::Path(const Path& path)
+  : length_(path.length_)
+  , mapping_(path.mapping_)
+  , blended_(path.blended_)
+  , switching_points_(path.switching_points_)
+  , has_reversal_(path.has_reversal_)
 {
   for (const std::unique_ptr<PathSegment>& path_segment : path.path_segments_)
     path_segments_.emplace_back(path_segment->clone());
+  cursor_ = path_segments_.begin();
 }
 
 double Path::getLength() const { return length_; }
 
 const std::vector<double>& Path::getMapping() const { return mapping_; }
 
+bool Path::isBlended(std::size_t i) const { return blended_.at(i); }
+
 PathSegment* Path::getPathSegment(double& s) const
 {
-  auto it = path_segments_.begin();
+  // Find the last segment that starts at or before s, resuming from the last one found. The start positions are running
+  // sums of lengths, so s >= position holds on a prefix of the segments for any s, NaN included, and this finds the
+  // segment a scan from the first one finds
+  auto it = cursor_;
+  while (it != path_segments_.begin() && !(s >= (*it)->position_))
+    --it;
   auto next = it;
   ++next;
   while (next != path_segments_.end() && s >= (*next)->position_)
@@ -404,6 +771,7 @@ PathSegment* Path::getPathSegment(double& s) const
     it = next;
     ++next;
   }
+  cursor_ = it;
   s -= (*it)->position_;
   return (*it).get();
 }
@@ -442,21 +810,89 @@ double Path::getNextSwitchingPoint(double s, bool& discontinuity) const
   return it->first;
 }
 
-std::list<std::pair<double, bool>> Path::getSwitchingPoints() const { return switching_points_; }
+const std::list<std::pair<double, bool>>& Path::getSwitchingPoints() const& { return switching_points_; }
+
+std::list<std::pair<double, bool>> Path::getSwitchingPoints() const&& { return switching_points_; }
+
+bool Path::hasReversal() const { return has_reversal_; }
 
 Trajectory::Trajectory(const Path& path,
                        const Eigen::VectorXd& max_velocity,
                        const Eigen::VectorXd& max_acceleration,  // NOLINT
-                       double time_step)
+                       double time_step,
+                       double start_path_velocity,
+                       double end_path_velocity)
   : path_(path)
   , max_velocity_(max_velocity)
   , max_acceleration_(max_acceleration)
   , joint_num_(max_velocity.size())
   , time_step_(time_step)
-  , cached_time_(std::numeric_limits<double>::max())
 {
   trajectory_.emplace_back(0.0, 0.0);
-  double after_acceleration = getMinMaxPathAcceleration(0.0, 0.0, true);
+
+  // A non-positive step never advances the integration
+  if (!(time_step_ > 0.0))
+  {
+    valid_ = false;
+    TESSERACT_LOG_ERROR("Trajectory time step must be greater than zero, got {}", time_step_);
+    return;
+  }
+
+  // The path velocity must reach zero where the path turns back, which the integration does not model
+  if (path_.hasReversal())
+  {
+    valid_ = false;
+    TESSERACT_LOG_ERROR("Trajectory path turns back on itself; split it there and time the pieces from rest to rest");
+    return;
+  }
+
+  // A boundary velocity must be finite, not negative, and within the limit at its end of the path; within rounding of
+  // the limit it is the limit
+  const auto boundary_velocity =
+      [this](double path_vel, double path_pos, const char* boundary) -> std::optional<double> {
+    if (!(path_vel >= 0.0) || !std::isfinite(path_vel))
+    {
+      TESSERACT_LOG_ERROR("Trajectory {} path velocity must be finite and not negative, got {}", boundary, path_vel);
+      return std::nullopt;
+    }
+    if (path_vel == 0.0)
+      return path_vel;
+    const double limit = std::min(getVelocityMaxPathVelocity(path_pos), getAccelerationMaxPathVelocity(path_pos));
+    if (path_vel > limit * (1.0 + 1e-12))
+    {
+      const Eigen::VectorXd tangent = path_.getTangent(path_pos);
+      const auto [velocity_limit, joint] = velocityLimitAlong(tangent, max_velocity_);
+      if (joint >= 0 && velocity_limit <= limit)
+        TESSERACT_LOG_ERROR("Trajectory {} path velocity {} exceeds the limit {} at the {} of the path, where joint {} "
+                            "would move at {} against its velocity limit {}",
+                            boundary,
+                            path_vel,
+                            limit,
+                            boundary,
+                            joint,
+                            path_vel * std::abs(tangent[joint]),
+                            max_velocity_[joint]);
+      else
+        TESSERACT_LOG_ERROR(
+            "Trajectory {} path velocity {} exceeds the acceleration limit {} there", boundary, path_vel, limit);
+      return std::nullopt;
+    }
+    return std::min(path_vel, limit);
+  };
+
+  // The first step, built at rest, takes the start velocity once that is valid
+  const std::optional<double> start = boundary_velocity(start_path_velocity, 0.0, "start");
+  const std::optional<double> end =
+      start ? boundary_velocity(end_path_velocity, path_.getLength(), "end") : std::nullopt;
+  if (!start || !end)
+  {
+    valid_ = false;
+    return;
+  }
+  trajectory_.front().path_vel_ = *start;
+  end_path_velocity = *end;
+
+  double after_acceleration = getMinMaxPathAcceleration(0.0, trajectory_.front().path_vel_, true);
   while (valid_ && !integrateForward(trajectory_, after_acceleration) && valid_)
   {
     double before_acceleration{ NAN };
@@ -468,10 +904,34 @@ Trajectory::Trajectory(const Path& path,
     integrateBackward(trajectory_, switching_point.path_pos_, switching_point.path_vel_, before_acceleration);
   }
 
+  // From an end velocity the forward pass reaches, the backward pass stays below the forward one until they meet. From
+  // one above, past a blend it can rise over the limit curve, where its deceleration turns into acceleration, and meet
+  // the forward pass on motion no joint can follow. A forward pass that stops short of the end admits no end velocity
+  if (valid_ && end_path_velocity > 0.0)
+  {
+    const TrajectoryStep& reached = trajectory_.back();
+    if (reached.path_pos_ != path_.getLength())
+    {
+      valid_ = false;
+      TESSERACT_LOG_ERROR("Trajectory end path velocity {} is out of reach: the forward pass stops at {} of {}",
+                          end_path_velocity,
+                          reached.path_pos_,
+                          path_.getLength());
+    }
+    else if (end_path_velocity > reached.path_vel_ * (1.0 + 1e-12))
+    {
+      valid_ = false;
+      TESSERACT_LOG_ERROR("Trajectory end path velocity {} is out of reach: the path leaves room for {} at its end",
+                          end_path_velocity,
+                          reached.path_vel_);
+    }
+    end_path_velocity = std::min(end_path_velocity, reached.path_vel_);
+  }
+
   if (valid_)
   {
-    double before_acceleration = getMinMaxPathAcceleration(path_.getLength(), 0.0, false);
-    integrateBackward(trajectory_, path_.getLength(), 0.0, before_acceleration);
+    double before_acceleration = getMinMaxPathAcceleration(path_.getLength(), end_path_velocity, false);
+    integrateBackward(trajectory_, path_.getLength(), end_path_velocity, before_acceleration);
   }
 
   if (valid_)
@@ -481,12 +941,61 @@ Trajectory::Trajectory(const Path& path,
     auto it = previous;
     it->time_ = 0.0;
     ++it;
+    // Each step's path acceleration is constant. It is read off the change in velocity over the step's own duration,
+    // which stays accurate on short steps where the change in position cancels. A step too short for that takes it
+    // from the nearest step that is not, before it or else after it, within the segment it lies in; a step that starts
+    // on a segment end lies in the segment after it. With no such step in its segment, its path acceleration is zero
+    const double min_step_duration = 1e-6 * time_step_;
+    std::vector<double> segment_ends;
+    for (const auto& switching_point : path_.getSwitchingPoints())
+    {
+      if (switching_point.second)
+        segment_ends.push_back(switching_point.first);
+    }
+    const auto starts_on_segment_end = [&segment_ends](double path_pos) {
+      return std::binary_search(segment_ends.begin(), segment_ends.end(), path_pos);
+    };
+
+    std::vector<std::list<TrajectoryStep>::iterator> short_steps;
     while (it != trajectory_.end())
     {
-      it->time_ =
-          previous->time_ + (it->path_pos_ - previous->path_pos_) / ((it->path_vel_ + previous->path_vel_) / 2.0);
+      const double step_duration =
+          (it->path_pos_ - previous->path_pos_) / ((it->path_vel_ + previous->path_vel_) / 2.0);
+      it->time_ = previous->time_ + step_duration;
+      if (step_duration > min_step_duration)
+        it->path_acc_ = (it->path_vel_ - previous->path_vel_) / step_duration;
+      else
+        short_steps.push_back(it);
       previous = it;
       ++it;
+    }
+
+    std::unordered_set<const TrajectoryStep*> short_set;
+    for (const auto step : short_steps)
+      short_set.insert(&*step);
+    const auto is_short = [&short_set](std::list<TrajectoryStep>::iterator step) {
+      return short_set.count(&*step) > 0;
+    };
+    for (auto step : short_steps)
+    {
+      auto before = step;
+      while (is_short(before) && before != std::next(trajectory_.begin()) &&
+             !starts_on_segment_end(std::prev(before)->path_pos_))
+        --before;
+      auto after = step;
+      while (is_short(after) && std::next(after) != trajectory_.end() && !starts_on_segment_end(after->path_pos_))
+        ++after;
+      if (!is_short(before))
+        step->path_acc_ = before->path_acc_;
+      else if (!is_short(after))
+        step->path_acc_ = after->path_acc_;
+    }
+
+    // A stretch of zero path velocity, such as a zero velocity limit on a moving joint gives, is timed as infinite
+    if (!std::isfinite(trajectory_.back().time_))
+    {
+      valid_ = false;
+      TESSERACT_LOG_ERROR("Trajectory duration is not finite, a moving joint likely has a zero velocity limit");
     }
   }
 }
@@ -606,8 +1115,11 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
   const double step_size = 0.001;
   const double accuracy = 0.000001;
 
-  bool start = false;
-  path_pos -= step_size;
+  // Start the scan one step past path_pos, so the switching point it brackets lies past path_pos and a search that
+  // resumes from it advances. Where the two slopes agree to rounding, as under very high velocity limits, path_pos
+  // itself could otherwise stop the scan and bracket a switching point behind it
+  bool start = getMinMaxPhaseSlope(path_pos, getVelocityMaxPathVelocity(path_pos), false) >=
+               getVelocityMaxPathVelocityDeriv(path_pos);
   do  // NOLINT(cppcoreguidelines-avoid-do-while)
   {
     path_pos += step_size;
@@ -654,7 +1166,7 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
   double path_pos = trajectory.back().path_pos_;
   double path_vel = trajectory.back().path_vel_;
 
-  std::list<std::pair<double, bool>> switching_points = path_.getSwitchingPoints();
+  const std::list<std::pair<double, bool>>& switching_points = path_.getSwitchingPoints();
   auto next_discontinuity = switching_points.begin();
 
   while (true)
@@ -671,21 +1183,24 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
     path_vel += time_step_ * acceleration;
     path_pos += time_step_ * 0.5 * (old_path_vel + path_vel);
 
+    // Every step that crosses a discontinuity ends on it, so none goes on with the acceleration of the segment before,
+    // and none ends just past it, which would add an almost identical step in the next run
+    // (https://github.com/ros-planning/moveit/issues/1665)
     if (next_discontinuity != switching_points.end() && path_pos > next_discontinuity->first)
     {
-      // Avoid having a TrajectoryStep with path_pos near a switching point which will cause an almost identical
-      // TrajectoryStep get added in the next run (https://github.com/ros-planning/moveit/issues/1665)
-      if (path_pos - next_discontinuity->first < EPS)
-      {
-        continue;
-      }
       path_vel = old_path_vel +
                  (next_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
       path_pos = next_discontinuity->first;
     }
 
-    if (path_pos > path_.getLength())
+    // The step that reaches the end ends on it, within the limits there, so the backward pass from the end joins a step
+    // that keeps them, also where the path ends moving
+    if (path_pos >= path_.getLength())
     {
+      path_vel =
+          old_path_vel + (path_.getLength() - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
+      path_pos = path_.getLength();
+      path_vel = std::min({ path_vel, getVelocityMaxPathVelocity(path_pos), getAccelerationMaxPathVelocity(path_pos) });
       trajectory.emplace_back(path_pos, path_vel);
       return true;
     }
@@ -706,6 +1221,15 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
 
     trajectory.emplace_back(path_pos, path_vel);
     acceleration = getMinMaxPathAcceleration(path_pos, path_vel, true);
+
+    // At rest with no acceleration the position never changes and nothing else ends the loop
+    if (path_vel == 0 && acceleration == 0)
+    {
+      valid_ = false;
+      TESSERACT_LOG_ERROR("Error while integrating forward: zero path velocity and acceleration, a moving joint "
+                          "likely has a zero acceleration limit");
+      return true;
+    }
 
     if (path_vel > getAccelerationMaxPathVelocity(path_pos) || path_vel > getVelocityMaxPathVelocity(path_pos))
     {
@@ -744,7 +1268,9 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
 
       if (getAccelerationMaxPathVelocity(after) < getVelocityMaxPathVelocity(after))
       {
-        if (after > next_discontinuity->first)
+        // Steps that cross a discontinuity end on it, so reaching it counts as passing it. Past the last discontinuity
+        // only the end of the path follows, which after cannot pass
+        if (next_discontinuity != switching_points.end() && after >= next_discontinuity->first)
         {
           return false;
         }
@@ -757,8 +1283,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
       }
       else
       {
-        if (getMinMaxPhaseSlope(trajectory.back().path_pos_, trajectory_.back().path_vel_, false) >
-            getVelocityMaxPathVelocityDeriv(trajectory_.back().path_pos_))
+        if (getMinMaxPhaseSlope(trajectory.back().path_pos_, trajectory.back().path_vel_, false) >
+            getVelocityMaxPathVelocityDeriv(trajectory.back().path_pos_))
         {
           return false;
         }
@@ -781,15 +1307,54 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
   assert(start1->path_pos_ < path_pos ||
          tesseract::common::almostEqualRelativeAndAbs(start1->path_pos_, path_pos, EPS));
 
+  // The segment ends, from the last one before path_pos down
+  const std::list<std::pair<double, bool>>& switching_points = path_.getSwitchingPoints();
+  auto prev_discontinuity = switching_points.rbegin();
+
   while (start1 != start_trajectory.begin() || path_pos >= 0.0)
   {
-    if (start1->path_pos_ < path_pos || tesseract::common::almostEqualRelativeAndAbs(start1->path_pos_, path_pos, EPS))
+    // Take a backward step while the forward step starts below the backward one's lower end, else go to the forward
+    // step before. Strict, so that no overlapping pair of steps is skipped. The first step is taken regardless, as the
+    // pass may start up to EPS below the forward step's start and the meeting test needs a backward step, and so is
+    // every step once the forward steps run out
+    if (trajectory.empty() || start1->path_pos_ < path_pos || start1 == start_trajectory.begin())
     {
       trajectory.emplace_front(path_pos, path_vel);
+      const double old_path_pos = path_pos;
+      const double old_path_vel = path_vel;
       path_vel -= time_step_ * acceleration;
-      path_pos -= time_step_ * 0.5 * (path_vel + trajectory.front().path_vel_);
-      acceleration = getMinMaxPathAcceleration(path_pos, path_vel, false);
-      slope = (trajectory.front().path_vel_ - path_vel) / (trajectory.front().path_pos_ - path_pos);
+      path_pos -= time_step_ * 0.5 * (path_vel + old_path_vel);
+
+      // A step must not cross a segment end, where the curvature, and with it the feasible acceleration, jumps: end it
+      // there, as integrateForward does, and take the next step's acceleration from the segment it lies in
+      while (prev_discontinuity != switching_points.rend() &&
+             (prev_discontinuity->first >= old_path_pos || !prev_discontinuity->second))
+        ++prev_discontinuity;
+      // Taken from the whole step: the clipped one lies on the same line, and can be too short to give it accurately
+      slope = (old_path_vel - path_vel) / (old_path_pos - path_pos);
+
+      // A step that lands on the segment end takes the next acceleration below it too
+      if (prev_discontinuity != switching_points.rend() && path_pos <= prev_discontinuity->first)
+      {
+        path_vel = old_path_vel +
+                   (prev_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
+        path_pos = prev_discontinuity->first;
+        acceleration = getMinMaxPathAcceleration(
+            std::nextafter(path_pos, -std::numeric_limits<double>::infinity()), path_vel, false);
+      }
+      else
+      {
+        acceleration = getMinMaxPathAcceleration(path_pos, path_vel, false);
+      }
+
+      // At rest with no deceleration the position never changes and nothing else ends the loop
+      if (path_vel == 0 && acceleration == 0)
+      {
+        valid_ = false;
+        TESSERACT_LOG_ERROR("Error while integrating backward: zero path velocity and acceleration");
+        end_trajectory_ = trajectory;
+        return;
+      }
 
       if (path_vel < 0.0)
       {
@@ -809,37 +1374,94 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
     // trajectory segments
     const double start_slope = (start2->path_vel_ - start1->path_vel_) / (start2->path_pos_ - start1->path_pos_);
 
-    // It is possible to have both slope and start_slope to be equal
-    // This occurs if two consecutive TrajectorySteps have the same acceleration.
-    // Resulting in intersection_path_pos being nan because it divides by zero
-    bool check_eq_slope = tesseract::common::almostEqualRelativeAndAbs(slope, start_slope, EPS);
-    double intersection_path_pos{ 0 };
-    if (check_eq_slope)
-      intersection_path_pos = start1->path_pos_ + (start2->path_pos_ - start1->path_pos_) / 2.0;
-    else
+    // Parallel lines meet only where they coincide, to within EPS, and are joined at the forward step's midpoint: the
+    // part of the forward step before the join takes up their difference, and at half a step or more it does so with a
+    // negligible acceleration. An overlap that misses the midpoint leaves the join to a later pair of steps. Parallel
+    // lines further apart are left with a NaN intersection, which no position test below accepts; only the comparison
+    // at the overlap's ends can still join them
+    double intersection_path_pos = std::numeric_limits<double>::quiet_NaN();
+    bool coincident{ false };
+    if (!tesseract::common::almostEqualRelativeAndAbs(slope, start_slope, EPS))
+    {
       intersection_path_pos =
           (start1->path_vel_ - path_vel + slope * path_pos - start_slope * start1->path_pos_) / (slope - start_slope);
-
-    double pos_max = std::max(start1->path_pos_, path_pos);
-    double pos_min = std::min(start2->path_pos_, trajectory.front().path_pos_);
-    bool check1 = (pos_max < intersection_path_pos) ||
-                  tesseract::common::almostEqualRelativeAndAbs(pos_max, intersection_path_pos, EPS);
-    bool check2 = (intersection_path_pos < pos_min) ||
-                  tesseract::common::almostEqualRelativeAndAbs(pos_min, intersection_path_pos, EPS);
-
-    if (check1 && check2)
+    }
+    else if (tesseract::common::almostEqualRelativeAndAbs(
+                 start1->path_vel_ + (start_slope * (path_pos - start1->path_pos_)), path_vel, EPS))
     {
+      coincident = true;
+      intersection_path_pos = start1->path_pos_ + (start2->path_pos_ - start1->path_pos_) / 2.0;
+    }
+
+    // The meeting point must lie on both steps
+    const double pos_max = std::max(start1->path_pos_, path_pos);
+    const double pos_min = std::min(start2->path_pos_, trajectory.front().path_pos_);
+    bool meets = pos_max <= intersection_path_pos && intersection_path_pos <= pos_min;
+
+    // The forward pass ends up to EPS short of where it meets the limit curve, as its bisection stops there, so past
+    // its last step the backward step may meet the forward one's line within EPS
+    if (!coincident && std::next(start2) == start_trajectory.end() && start2->path_pos_ < intersection_path_pos &&
+        intersection_path_pos <= start2->path_pos_ + EPS && path_pos <= intersection_path_pos)
+      meets = true;
+
+    // Lines that cross on the overlap of the steps can round their meeting point just outside it. Then read each step
+    // at the overlap's ends, exactly at its own ends, so that two pairs of steps sharing an end agree on which side of
+    // the forward step the backward one passes, and join where the difference vanishes
+    if (!meets && !coincident && pos_max <= pos_min)
+    {
+      const auto on = [](double pos0, double vel0, double pos1, double vel1, double pos) {
+        if (pos == pos0)
+          return vel0;
+        if (pos == pos1)
+          return vel1;
+        return vel0 + ((vel1 - vel0) * (pos - pos0) / (pos1 - pos0));
+      };
+      const auto difference = [&](double pos) {
+        return on(path_pos, path_vel, trajectory.front().path_pos_, trajectory.front().path_vel_, pos) -
+               on(start1->path_pos_, start1->path_vel_, start2->path_pos_, start2->path_vel_, pos);
+      };
+      const double low = difference(pos_max);
+      const double high = difference(pos_min);
+      if ((low >= 0.0 && high <= 0.0) || (low <= 0.0 && high >= 0.0))
+      {
+        meets = true;
+        intersection_path_pos = (low == high) ?
+                                    pos_min :
+                                    std::clamp(pos_max + ((pos_min - pos_max) * low / (low - high)), pos_max, pos_min);
+      }
+    }
+
+    if (meets)
+    {
+      // Coincident lines can still lie up to EPS apart, so join them on the backward line, which the next step follows
       const double intersection_path_vel =
-          start1->path_vel_ + (start_slope * (intersection_path_pos - start1->path_pos_));
+          coincident ? path_vel + (slope * (intersection_path_pos - path_pos)) :
+                       start1->path_vel_ + (start_slope * (intersection_path_pos - start1->path_pos_));
+
+      // Join the two at the meeting point, dropping forward steps the backward pass already starts below, so that
+      // positions, and the times computed from them, never go back. A meeting point past the backward pass's start,
+      // which the forward pass's end allows, or within a negligible fraction of the gap from either neighbour, joins at
+      // that neighbour instead, so no step lasts only a rounding error
       start_trajectory.erase(start2, start_trajectory.end());
-      start_trajectory.emplace_back(intersection_path_pos, intersection_path_vel);
+      while (start_trajectory.size() > 1 && !(start_trajectory.back().path_pos_ < trajectory.front().path_pos_))
+        start_trajectory.pop_back();
+      const double gap = trajectory.front().path_pos_ - start_trajectory.back().path_pos_;
+      constexpr double negligible = 1e-12;
+      if (intersection_path_pos - start_trajectory.back().path_pos_ > negligible * gap &&
+          trajectory.front().path_pos_ - intersection_path_pos > negligible * gap)
+        start_trajectory.emplace_back(intersection_path_pos, intersection_path_vel);
       start_trajectory.splice(start_trajectory.end(), trajectory);
       return;
     }
   }
 
   valid_ = false;
-  TESSERACT_LOG_ERROR("Error while integrating backward: Did not hit start trajectory");
+  // Arriving at the path's start below the start velocity, the pass shows that no braking from it meets the limit the
+  // pass starts at
+  const char* cause = "";
+  if (path_vel < start_trajectory.front().path_vel_)
+    cause = "; the path leaves no room to slow down from the start velocity";
+  TESSERACT_LOG_ERROR("Error while integrating backward: Did not hit start trajectory{}", cause);
   end_trajectory_ = trajectory;
 }
 
@@ -901,13 +1523,7 @@ double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 
 double Trajectory::getVelocityMaxPathVelocity(double path_pos) const
 {
-  const Eigen::VectorXd tangent = path_.getTangent(path_pos);
-  double max_path_velocity = std::numeric_limits<double>::max();
-  for (unsigned int i = 0; i < joint_num_; ++i)
-  {
-    max_path_velocity = std::min(max_path_velocity, max_velocity_[i] / std::abs(tangent[i]));
-  }
-  return max_path_velocity;
+  return velocityLimitAlong(path_.getTangent(path_pos), max_velocity_).first;
 }
 
 double Trajectory::getAccelerationMaxPathVelocityDeriv(double path_pos)
@@ -938,47 +1554,83 @@ bool Trajectory::isValid() const { return valid_; }
 
 double Trajectory::getDuration() const { return trajectory_.back().time_; }
 
-bool Trajectory::assignData(InstructionsTrajectory& trajectory, const std::vector<std::size_t>& mapping) const
+bool Trajectory::assignData(InstructionsTrajectory& trajectory, const std::vector<std::size_t>& kept) const
 {
   const auto& dist_mapping = path_.getMapping();
-  assert(trajectory.size() == static_cast<Eigen::Index>(mapping.size()));
-
-  // Set Start
-  PathData path_data = getPathData(0);
-  Eigen::VectorXd uv = getVelocity(path_data).head(trajectory.dof());
-  Eigen::VectorXd ua = getAcceleration(path_data).head(trajectory.dof());
-  double time{ 0 };
-  trajectory.setData(0, uv, ua, time);
-
-  // Set intermidiate points
-  double prev_time{ 0 };
-  for (Eigen::Index i = 1; i < trajectory.size(); ++i)
+  if (kept.size() != dist_mapping.size() || kept.size() < 2)
   {
-    std::size_t seg_idx = mapping[static_cast<std::size_t>(i)];
-
-    time = getTime(dist_mapping.at(seg_idx));
-    if (!(time > prev_time))
-      time = prev_time + 1e-8;
-
-    path_data = getPathData(time);
-    uv = getVelocity(path_data).head(trajectory.dof());
-    ua = getAcceleration(path_data).head(trajectory.dof());
-    trajectory.setData(i, uv, ua, time);
-
-    prev_time = time;
+    TESSERACT_LOG_ERROR(
+        "TimeOptimalTrajectoryGeneration, {} kept waypoints for a path of {} points", kept.size(), dist_mapping.size());
+    return false;
+  }
+  for (std::size_t j = 0; j < kept.size(); ++j)
+  {
+    if (kept[j] >= static_cast<std::size_t>(trajectory.size()) || (j > 0 && kept[j] <= kept[j - 1]))
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, kept waypoint indices must increase within the trajectory");
+      return false;
+    }
   }
 
-  // Set end
-  if (!(time > prev_time))
-    time = prev_time + 1e-8;
+  const std::optional<std::vector<PointState>> states = getPointStates();
+  if (!states)
+    return false;
 
-  path_data = getPathData(time);
-  uv = getVelocity(path_data).head(trajectory.dof());
-  ua = getAcceleration(path_data).head(trajectory.dof());
-  trajectory.setData((trajectory.size() - 1), uv, ua, time);
+  const Eigen::Index dof = trajectory.dof();
+  if (states->front().velocity.size() < dof)
+  {
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, a path of {} joints for waypoints of {}",
+                        states->front().velocity.size(),
+                        dof);
+    return false;
+  }
 
-  assert(trajectory.isTimeStrictlyIncreasing());
+  writePointStates(trajectory, kept, *states);
   return true;
+}
+
+std::optional<std::vector<Trajectory::PointState>> Trajectory::getPointStates(double time_offset) const
+{
+  const auto& dist_mapping = path_.getMapping();
+  std::vector<PointState> states(dist_mapping.size());
+  std::vector<PathData> path_data(dist_mapping.size());
+  for (std::size_t j = 0; j < states.size(); ++j)
+  {
+    // The first point is at the start and the last at the end, so only the points between are looked up
+    double time = 0.0;
+    if (j + 1 == states.size())
+      time = getDuration();
+    else if (j > 0)
+      time = getTime(dist_mapping[j]);
+    path_data[j] = getPathData(time);
+    states[j].time = time_offset + time;
+
+    // Written as a negation so a NaN time fails too
+    if (j > 0 && !(states[j].time > states[j - 1].time))
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, path point {} is timed at {}, not after the previous one "
+                          "at "
+                          "{}",
+                          j,
+                          states[j].time,
+                          states[j - 1].time);
+      return std::nullopt;
+    }
+  }
+
+  // The path ends at the last step, which holds the end velocity exactly
+  path_data.back().path_vel = trajectory_.back().path_vel_;
+
+  for (std::size_t j = 0; j < states.size(); ++j)
+  {
+    states[j].velocity = getVelocity(path_data[j]);
+    states[j].acceleration = getAcceleration(path_data[j]);
+
+    // The blend's exact middle, not the timing's rounded readout of it
+    if (path_.isBlended(j))
+      states[j].position = path_.getConfig(dist_mapping[j]);
+  }
+  return states;
 }
 
 std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectorySegment(double time) const
@@ -990,16 +1642,19 @@ std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectoryS
     return last;
   }
 
-  if (time < cached_time_)
+  // Restart unless time went forward; written as a negation so a NaN time restarts too, and so does any time after one
+  // Any time from 0 on is past the first step, so starting after it changes nothing there, and a time before 0 or a NaN
+  // gets the first interval rather than none
+  if (!(time >= lookup_.time))
   {
-    cached_trajectory_segment_ = trajectory_.begin();
+    lookup_.time_segment = std::next(trajectory_.begin());
   }
-  while (time >= cached_trajectory_segment_->time_)
+  while (time >= lookup_.time_segment->time_)
   {
-    ++cached_trajectory_segment_;
+    ++lookup_.time_segment;
   }
-  cached_time_ = time;
-  return cached_trajectory_segment_;
+  lookup_.time = time;
+  return lookup_.time_segment;
 }
 
 std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectorySegmentFromDist(double pos) const
@@ -1012,12 +1667,19 @@ std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectoryS
   }
 
   if (pos < 0)
-    return trajectory_.begin();
+    return std::next(trajectory_.begin());
 
-  for (auto it = trajectory_.begin(); it != trajectory_.end(); ++it)
+  // Find the first step past pos, resuming from the last one found unless pos went back. No step before that one is
+  // past the last pos, so a scan from the first step reaches it too, however the steps are ordered
+  auto it = (pos >= lookup_.path_pos) ? lookup_.path_pos_segment : trajectory_.begin();
+  for (; it != trajectory_.end(); ++it)
   {
     if (pos < it->path_pos_)
+    {
+      lookup_.path_pos = pos;
+      lookup_.path_pos_segment = it;
       return it;
+    }
   }
 
   throw std::runtime_error("Failed to find trajectory segment, this should not happen");
@@ -1031,13 +1693,16 @@ PathData Trajectory::getPathData(double time) const
   auto previous = it;
   previous--;
 
-  double time_step = it->time_ - previous->time_;
-  const double acceleration =
-      2.0 * (it->path_pos_ - previous->path_pos_ - time_step * previous->path_vel_) / (time_step * time_step);
+  // Outside the trajectory read its first or last point
+  const double elapsed = std::clamp(time - previous->time_, 0.0, it->time_ - previous->time_);
+  data.path_acc = it->path_acc_;
+  data.path_pos = previous->path_pos_ + (elapsed * previous->path_vel_) + (0.5 * elapsed * elapsed * data.path_acc);
+  data.path_vel = previous->path_vel_ + (elapsed * data.path_acc);
 
-  time_step = time - previous->time_;
-  data.path_pos = (previous->path_pos_ + time_step * previous->path_vel_ + 0.5 * time_step * time_step * acceleration);
-  data.path_vel = previous->path_vel_ + time_step * acceleration;
+  // Keep the position on the step, below its end, so the path is read in the segment the step lies in
+  if (it->path_pos_ > previous->path_pos_)
+    data.path_pos = std::clamp(
+        data.path_pos, previous->path_pos_, std::nextafter(it->path_pos_, -std::numeric_limits<double>::infinity()));
   data.time = time;
   data.prev_path_pos = previous->path_pos_;
   data.prev_path_vel = previous->path_vel_;
@@ -1054,18 +1719,22 @@ double Trajectory::getTime(double pos) const
 
   assert(pos >= previous->path_pos_ && pos <= it->path_pos_);
 
-  double time_step = it->time_ - previous->time_;
-  const double acceleration =
-      2.0 * (it->path_pos_ - previous->path_pos_ - time_step * previous->path_vel_) / (time_step * time_step);
+  const double time_step = it->time_ - previous->time_;
+  const double acceleration = it->path_acc_;
 
-  const double a = 0.5 * acceleration;
-  const double b = previous->path_vel_;
-  const double c = previous->path_pos_ - pos;
+  // Solve 0.5 * acceleration * dt^2 + velocity * dt = distance for the root that is not negative, in the form that does
+  // not cancel: it holds for zero acceleration, where the textbook form divides zero by zero, and for zero velocity
+  const double distance = pos - previous->path_pos_;
+  const double velocity = previous->path_vel_;
+  const double discriminant = std::max(0.0, (velocity * velocity) + (2.0 * acceleration * distance));
+  const double denominator = velocity + std::sqrt(discriminant);
 
-  const double d = std::pow(b, 2.0) - (4 * a * c);
-  const double e = ((d > 0) ? std::sqrt(d) : 0);
-  const double dt = (-b + e) / (2.0 * a);
-  assert(!(dt < 0));
+  // Only at rest, within rounding of the step's start
+  if (!(denominator > 0.0))
+    return previous->time_;
+
+  // Rounding can put the root just outside the step; std::max and std::min keep a NaN
+  const double dt = std::min(std::max(2.0 * distance / denominator, 0.0), time_step);
   return (previous->time_ + dt);
 }
 
@@ -1078,12 +1747,9 @@ Eigen::VectorXd Trajectory::getVelocity(const PathData& data) const
 
 Eigen::VectorXd Trajectory::getAcceleration(const PathData& data) const
 {
-  Eigen::VectorXd path_acc =
-      (path_.getTangent(data.path_pos) * data.path_vel - path_.getTangent(data.prev_path_pos) * data.prev_path_vel);
-  double time_step = data.time - data.prev_time;
-  if (time_step > 0.0)
-    path_acc /= time_step;
-  return path_acc;
+  // The joint acceleration along the path, d2q/dt2 = q'(s) s'' + q''(s) s'^2, which the integration bounds
+  return (path_.getTangent(data.path_pos) * data.path_acc) +
+         (path_.getCurvature(data.path_pos) * data.path_vel * data.path_vel);
 }
 }  // namespace totg
 }  // namespace tesseract::time_parameterization
