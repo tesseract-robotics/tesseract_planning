@@ -6,6 +6,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <tesseract/common/logging.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <boost/uuid/random_generator.hpp>
+
 #include <tesseract/common/resource_locator.h>
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/common/unit_test_utils.h>
@@ -13,6 +15,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/move_instruction.h>
 #include <tesseract/command_language/state_waypoint.h>
+#include <tesseract/command_language/wait_instruction.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
 #include <tesseract/time_parameterization/ruckig/cereal_serialization.h>
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing.h>
@@ -152,35 +155,97 @@ private:
 std::vector<double> toVector(const Eigen::VectorXd& v) { return { v.data(), v.data() + v.size() }; }
 
 /**
+ * @brief Ruckig's input from waypoint i to waypoint j of the states, in the time between them, within the profile's
+ * scaled limits
+ */
+ruckig::InputParameter<ruckig::DynamicDOFs> ruckigInput(const InstructionsTrajectory& states,
+                                                        Eigen::Index i,
+                                                        Eigen::Index j,
+                                                        const RuckigTrajectorySmoothingCompositeProfile& profile)
+{
+  ruckig::InputParameter<ruckig::DynamicDOFs> input(6);
+  input.min_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(0));
+  input.max_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(1));
+  input.min_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(0));
+  input.max_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(1));
+  input.max_jerk = toVector((-profile.jerk_limits.col(0)).cwiseMin(profile.jerk_limits.col(1)));
+  input.current_position = toVector(states.getPosition(i));
+  input.current_velocity = toVector(states.getVelocity(i));
+  input.current_acceleration = toVector(states.getAcceleration(i));
+  input.target_position = toVector(states.getPosition(j));
+  input.target_velocity = toVector(states.getVelocity(j));
+  input.target_acceleration = toVector(states.getAcceleration(j));
+  input.minimum_duration = states.getTimeFromStart(j) - states.getTimeFromStart(i);
+  return input;
+}
+
+/**
  * @brief Expect Ruckig to reach every waypoint's state from the previous one in exactly the time between them, within
  * the profile's scaled limits
  */
 void expectEverySegmentFits(CompositeInstruction program, const RuckigTrajectorySmoothingCompositeProfile& profile)
 {
   ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
-  ruckig::InputParameter<ruckig::DynamicDOFs> input(6);
   ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
-  input.min_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(0));
-  input.max_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(1));
-  input.min_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(0));
-  input.max_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(1));
-  input.max_jerk = toVector((-profile.jerk_limits.col(0)).cwiseMin(profile.jerk_limits.col(1)));
-
   const InstructionsTrajectory states(program);
   for (Eigen::Index i = 0; i + 1 < states.size(); ++i)
   {
-    input.current_position = toVector(states.getPosition(i));
-    input.current_velocity = toVector(states.getVelocity(i));
-    input.current_acceleration = toVector(states.getAcceleration(i));
-    input.target_position = toVector(states.getPosition(i + 1));
-    input.target_velocity = toVector(states.getVelocity(i + 1));
-    input.target_acceleration = toVector(states.getAcceleration(i + 1));
-    const double duration = states.getTimeFromStart(i + 1) - states.getTimeFromStart(i);
-    input.minimum_duration = duration;
+    const auto input = ruckigInput(states, i, i + 1, profile);
     EXPECT_TRUE(otg.validate_input<false>(input, true, true)) << "segment " << i;
     EXPECT_EQ(otg.calculate(input, trajectory), ruckig::Result::Working) << "segment " << i;
-    EXPECT_LE(trajectory.get_duration(), duration) << "segment " << i;
+    EXPECT_LE(trajectory.get_duration(), *input.minimum_duration) << "segment " << i;
   }
+}
+
+/**
+ * @brief Ruckig's trajectory from waypoint i to waypoint j of the states, in the time between them, within the
+ * profile's scaled limits
+ */
+ruckig::Trajectory<ruckig::DynamicDOFs> ruckigBetween(const InstructionsTrajectory& states,
+                                                      Eigen::Index i,
+                                                      Eigen::Index j,
+                                                      const RuckigTrajectorySmoothingCompositeProfile& profile)
+{
+  ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
+  ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
+  EXPECT_EQ(otg.calculate(ruckigInput(states, i, j, profile), trajectory), ruckig::Result::Working);
+  return trajectory;
+}
+
+/**
+ * @brief Expect the program's first and last waypoints to be the two of the unsampled program, and every waypoint
+ * between them to lie on Ruckig's trajectory between those two at its time. Return that trajectory.
+ */
+ruckig::Trajectory<ruckig::DynamicDOFs>
+expectSamplesOnRuckigTrajectory(CompositeInstruction& program,
+                                CompositeInstruction& unsampled,
+                                const RuckigTrajectorySmoothingCompositeProfile& profile)
+{
+  const InstructionsTrajectory states(program);
+  const auto last = static_cast<std::size_t>(states.size() - 1);
+  for (const auto& [kept, original] : { std::pair<std::size_t, std::size_t>{ 0, 0 }, { last, 1 } })
+  {
+    EXPECT_TRUE(same(waypoint(program, kept).getPosition(), waypoint(unsampled, original).getPosition()));
+    EXPECT_TRUE(same(waypoint(program, kept).getVelocity(), waypoint(unsampled, original).getVelocity()));
+    EXPECT_TRUE(same(waypoint(program, kept).getAcceleration(), waypoint(unsampled, original).getAcceleration()));
+    EXPECT_TRUE(same(waypoint(program, kept).getTime(), waypoint(unsampled, original).getTime()));
+  }
+
+  auto trajectory = ruckigBetween(states, 0, static_cast<Eigen::Index>(last), profile);
+  const double start = waypoint(program, 0).getTime();
+  std::vector<double> position(6), velocity(6), acceleration(6);
+  for (std::size_t k = 1; k < last; ++k)
+  {
+    trajectory.at_time(waypoint(program, k).getTime() - start, position, velocity, acceleration);
+    for (std::size_t j = 0; j < 6; ++j)
+    {
+      const auto joint = static_cast<Eigen::Index>(j);
+      EXPECT_NEAR(waypoint(program, k).getPosition()[joint], position[j], 1e-12) << "waypoint " << k;
+      EXPECT_NEAR(waypoint(program, k).getVelocity()[joint], velocity[j], 1e-12) << "waypoint " << k;
+      EXPECT_NEAR(waypoint(program, k).getAcceleration()[joint], acceleration[j], 1e-12) << "waypoint " << k;
+    }
+  }
+  return trajectory;
 }
 
 class RuckigTrajectorySmoothingUnit : public ::testing::Test
@@ -903,6 +968,219 @@ TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentsWithZeroJerkJoint)  // NO
   for (std::size_t i = 0; i < 3; ++i)
     EXPECT_EQ(waypoint(program, i).getVelocity()[0], 0.125 / 4);
   expectEverySegmentFits(program, *profile);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, WritesRuckigTrajectoryBetweenWaypoints)  // NOLINT
+{
+  // joint_1 moves 0.5 rad from rest to rest in 4 s, which fits, so the segment is not stretched
+  CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, 4 });
+  auto profile = createProfile();
+  profile->jerk_limits = symmetricLimits(1);
+  CompositeInstruction unsampled = program;
+  ASSERT_TRUE(smooth(unsampled, profile));
+  profile->upsample_dt = 0.3;
+  ASSERT_TRUE(smooth(program, profile));
+
+  // 4 s in parts of at most 0.3 s: 14 parts of 4 / 14 s, 13 waypoints inserted
+  const auto moves = program.flatten(moveFilter);
+  ASSERT_EQ(moves.size(), 15);
+
+  // The waypoints kept have the states and times they have without samples, and every waypoint inserted lies on
+  // Ruckig's trajectory between them, at equal parts
+  const auto ruckig_trajectory = expectSamplesOnRuckigTrajectory(program, unsampled, *profile);
+  for (std::size_t k = 1; k < 14; ++k)
+  {
+    EXPECT_DOUBLE_EQ(waypoint(program, k).getTime(), static_cast<double>(k) * (4.0 / 14));
+    EXPECT_GE(waypoint(program, k).getVelocity()[0], 0);  // rest to rest, one direction
+    EXPECT_GT(waypoint(program, k).getPosition()[0], waypoint(program, k - 1).getPosition()[0]);
+  }
+
+  // The kept pair fits its time. The sample intervals are not checked.
+  EXPECT_LE(ruckig_trajectory.get_duration(), 4);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, InsertsCopiesOfTheNextMove)  // NOLINT
+{
+  CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, 4 });
+  auto& next = program.flatten(moveFilter)[1].get().as<MoveInstructionPoly>();
+  next.setDescription("next move");
+  next.setProfile("next_profile");
+  next.getWaypoint().as<StateWaypointPoly>().setEffort(Eigen::VectorXd::Ones(6));
+  const boost::uuids::uuid next_uuid = next.getUUID();
+
+  auto profile = createProfile();
+  profile->upsample_dt = 1;
+  ASSERT_TRUE(smooth(program, profile));
+
+  // 4 s in 4 parts: 3 inserted before the next move
+  const auto moves = program.flatten(moveFilter);
+  ASSERT_EQ(moves.size(), 5);
+  EXPECT_EQ(moves[4].get().as<MoveInstructionPoly>().getUUID(), next_uuid);
+  for (std::size_t k = 1; k < 4; ++k)
+  {
+    const auto& inserted = moves[k].get().as<MoveInstructionPoly>();
+    EXPECT_NE(inserted.getUUID(), next_uuid);
+    EXPECT_EQ(inserted.getParentUUID(), next_uuid);
+    EXPECT_EQ(inserted.getProfile(), "next_profile");
+    EXPECT_EQ(inserted.getDescription(), "next move");
+    EXPECT_EQ(inserted.getWaypoint().as<StateWaypointPoly>().getEffort().size(), 0);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, InsertsCopiesKeepingTheNextMovesParent)  // NOLINT
+{
+  CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, 4 });
+  auto& next = program.flatten(moveFilter)[1].get().as<MoveInstructionPoly>();
+  const boost::uuids::uuid parent = boost::uuids::random_generator()();
+  next.setParentUUID(parent);
+
+  auto profile = createProfile();
+  profile->upsample_dt = 1;
+  ASSERT_TRUE(smooth(program, profile));
+
+  const auto moves = program.flatten(moveFilter);
+  ASSERT_EQ(moves.size(), 5);
+  for (std::size_t k = 1; k < 4; ++k)
+    EXPECT_EQ(moves[k].get().as<MoveInstructionPoly>().getParentUUID(), parent);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, InsertsNothingInTooShortSegmentBesideLongOne)  // NOLINT
+{
+  // The first segment is too short for its samples to be timed apart, but gets none, so it is not rejected
+  CompositeInstruction program = createRestProgram({ 0, 0, 0.5 }, { 1e6, 1e6 + 1e-10, 1e6 + 4 });
+  auto profile = createProfile();
+  profile->upsample_dt = 1;
+  ASSERT_TRUE(smooth(program, profile));
+
+  // 4 s in 4 parts: 3 inserted before the last move
+  const auto moves = program.flatten(moveFilter);
+  ASSERT_EQ(moves.size(), 6);
+  EXPECT_EQ(waypoint(program, 1).getTime(), 1e6 + 1e-10);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, InsertsBeforeTheNextMoveInNestedComposites)  // NOLINT
+{
+  CompositeInstruction flat = createRestProgram({ 0, 0.5, 1 }, { 0, 4, 8 });
+  const auto moves = flat.flatten(moveFilter);
+  CompositeInstruction a;
+  a.push_back(moves[0].get());
+  a.push_back(moves[1].get());
+  a.push_back(WaitInstruction(1.0));
+  CompositeInstruction b;
+  b.push_back(moves[2].get());
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip_);
+  program.push_back(a);
+  program.push_back(b);
+
+  auto profile = createProfile();
+  profile->upsample_dt = 1;
+  ASSERT_TRUE(smooth(program, profile));
+
+  // Each segment is 4 s in 4 parts. A holds move 0, the samples of segment 0, move 1 and the wait. B holds the samples
+  // of segment 1, then move 2.
+  ASSERT_EQ(program.size(), 2);
+  const auto& result_a = program[0].as<CompositeInstruction>();
+  const auto& result_b = program[1].as<CompositeInstruction>();
+  ASSERT_EQ(result_a.size(), 6);
+  ASSERT_EQ(result_b.size(), 4);
+  const std::vector<double> times_a{ 0, 1, 2, 3, 4 };
+  for (std::size_t k = 0; k < times_a.size(); ++k)
+    EXPECT_DOUBLE_EQ(result_a[k].as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime(), times_a[k]);
+  EXPECT_EQ(result_a[5].getType(), std::type_index(typeid(WaitInstruction)));
+  const std::vector<double> times_b{ 5, 6, 7, 8 };
+  for (std::size_t k = 0; k < times_b.size(); ++k)
+    EXPECT_DOUBLE_EQ(result_b[k].as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime(), times_b[k]);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, InsertsNothingWhenSegmentsAreShorterThanDt)  // NOLINT
+{
+  CompositeInstruction unsampled = createRestProgram({ 0, 0.5 }, { 0, 4 });
+  CompositeInstruction program = unsampled;
+  auto profile = createProfile();
+  ASSERT_TRUE(smooth(unsampled, profile));
+  profile->upsample_dt = 10;
+  ASSERT_TRUE(smooth(program, profile));
+  expectSameStates(program, unsampled);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidUpsampleDt)  // NOLINT
+{
+  const CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, 4 });
+  for (double dt : { -1.0, NaN, INF })
+  {
+    auto profile = createProfile();
+    profile->upsample_dt = dt;
+    expectRejected(program, profile, { "upsample_dt must be finite and not negative" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsDtTooFineForIncreasingTimes)  // NOLINT
+{
+  auto profile = createProfile();
+  profile->upsample_dt = 1e-12;
+  expectRejected(createRestProgram({ 0, 0.5 }, { 1e6, 1e6 + 4 }), profile, { "cannot be timed apart" });
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MeasuresTimeRoundingAtTheLargerEndpoint)  // NOLINT
+{
+  // With dt 2e-12 the parts are above 4 ulps near 4 but not near -7000, where the start's rounding is the larger
+  auto profile = createProfile();
+  profile->upsample_dt = 2e-12;
+  expectRejected(createRestProgram({ 0, 0.5 }, { -7000, 4 }), profile, { "cannot be timed apart near -7000" });
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, SerializesAndComparesUpsampleDtExactly)  // NOLINT
+{
+  auto profile = createProfile();
+  profile->upsample_dt = 0.25;
+  tesseract::common::testSerializationDerivedClass<tesseract::common::Profile,
+                                                   RuckigTrajectorySmoothingCompositeProfile>(profile,
+                                                                                              "RuckigTrajectorySmoothin"
+                                                                                              "gCompositeProfileUpsampl"
+                                                                                              "eDt");
+
+  auto tiny = createProfile();
+  tiny->upsample_dt = 1e-12;
+  EXPECT_FALSE(*tiny == *createProfile());
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsWritingSegmentLongerThanRuckigLimit)  // NOLINT
+{
+  const CompositeInstruction program = createRestProgram({ 0, 0.5, 0.5 }, { 0, 2, 8002 });
+  auto profile = createProfile();
+  profile->upsample_dt = 1000;
+  expectRejected(program, profile, { "segment from waypoint 1 to 2", "7600 s" });
+
+  profile->upsample_dt = 0;
+  CompositeInstruction smoothed = program;
+  EXPECT_TRUE(smooth(smoothed, profile));
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, WritesStretchedSegments)  // NOLINT
+{
+  // joint_1's 0.5 rad move gets 1 / 9.9 of its time-optimal duration, so only the maximum factor fits
+  auto profile = createProfile();
+  CompositeInstruction short_program = createRestProgram({ 0, 0.5 }, { 0, 1 });
+  const auto fastest = ruckigBetween(InstructionsTrajectory(short_program), 0, 1, *profile);
+  const double duration = fastest.get_duration() / 9.9;
+
+  CompositeInstruction unsampled = createRestProgram({ 0, 0.5 }, { 0, duration });
+  CompositeInstruction program = unsampled;
+  ASSERT_TRUE(smooth(unsampled, profile));
+  profile->upsample_dt = 0.1;
+  ASSERT_TRUE(smooth(program, profile));
+
+  // 10 * duration in parts of at most 0.1 s, the first and last waypoints are the ones kept
+  const std::size_t parts = static_cast<std::size_t>(std::ceil(10 * duration / 0.1));
+  ASSERT_GT(parts, 2);
+  const auto moves = program.flatten(moveFilter);
+  ASSERT_EQ(moves.size(), parts + 1);
+
+  // Every time increases, and every waypoint inserted is on Ruckig's trajectory between the ones kept
+  expectSamplesOnRuckigTrajectory(program, unsampled, *profile);
+  for (std::size_t k = 1; k < parts; ++k)
+    EXPECT_GT(waypoint(program, k).getTime(), waypoint(program, k - 1).getTime());
 }
 
 int main(int argc, char** argv)

@@ -43,6 +43,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing_profiles.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
 #include <tesseract/command_language/composite_instruction.h>
+#include <tesseract/command_language/poly/instruction_poly.h>
 #include <tesseract/command_language/poly/move_instruction_poly.h>
 #include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/common/kinematic_limits.h>
@@ -63,6 +64,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -71,6 +73,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #ifdef __GNUC__
 #pragma GCC visibility push(hidden)
@@ -114,6 +117,28 @@ std::string toString(ruckig::Result result)
       return "ErrorSynchronizationCalculation";
   }
   return "unknown";
+}
+
+/** @brief Instructions to insert before an instruction, by the address of that instruction */
+using Insertions = std::unordered_map<const tesseract::command_language::InstructionPoly*,
+                                      std::vector<tesseract::command_language::InstructionPoly>>;
+
+/** @brief Move each list of instructions in front of the instruction it is keyed by, at any depth of the composite */
+void insertBefore(tesseract::command_language::CompositeInstruction& composite, Insertions& inserted)
+{
+  // Each element is looked up at its own address before the vector holding it is replaced
+  std::vector<tesseract::command_language::InstructionPoly> rebuilt;
+  rebuilt.reserve(composite.size());
+  for (auto& instruction : composite)
+  {
+    if (instruction.isCompositeInstruction())
+      insertBefore(instruction.as<tesseract::command_language::CompositeInstruction>(), inserted);
+    auto before = inserted.find(&instruction);
+    if (before != inserted.end())
+      std::move(before->second.begin(), before->second.end(), std::back_inserter(rebuilt));
+    rebuilt.push_back(std::move(instruction));
+  }
+  composite.setInstructions(std::move(rebuilt));
 }
 }  // namespace
 
@@ -174,6 +199,15 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
                         ci_profile->max_acceleration_scaling_factor);
     return false;
   }
+
+  // The check is written as a negation, so that NaN fails it
+  if (!(ci_profile->upsample_dt >= 0) || !std::isfinite(ci_profile->upsample_dt))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: upsample_dt must be finite and not negative, got {}.",
+                        ci_profile->upsample_dt);
+    return false;
+  }
+  const bool write_samples = ci_profile->upsample_dt > 0;
 
   if (ci_profile->override_limits)
   {
@@ -324,11 +358,15 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   ruckig::Trajectory<ruckig::DynamicDOFs> ruckig_trajectory{ dof };
 
   // Ruckig plans with the scaled velocity and acceleration limits. Jerk is never scaled.
+  const Eigen::VectorXd min_velocity = ci_profile->max_velocity_scaling_factor * velocity_limits.col(0);
+  const Eigen::VectorXd max_velocity = ci_profile->max_velocity_scaling_factor * velocity_limits.col(1);
+  const Eigen::VectorXd min_acceleration = ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(0);
+  const Eigen::VectorXd max_acceleration = ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(1);
   auto toVector = [](const Eigen::VectorXd& v) { return std::vector<double>(v.data(), v.data() + v.size()); };
-  ruckig_input.min_velocity = toVector(ci_profile->max_velocity_scaling_factor * velocity_limits.col(0));
-  ruckig_input.max_velocity = toVector(ci_profile->max_velocity_scaling_factor * velocity_limits.col(1));
-  ruckig_input.min_acceleration = toVector(ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(0));
-  ruckig_input.max_acceleration = toVector(ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(1));
+  ruckig_input.min_velocity = toVector(min_velocity);
+  ruckig_input.max_velocity = toVector(max_velocity);
+  ruckig_input.min_acceleration = toVector(min_acceleration);
+  ruckig_input.max_acceleration = toVector(max_acceleration);
   ruckig_input.max_jerk = toVector(max_jerk);
 
   // The original states, one column per waypoint, clamped into the unscaled limits against rounding errors. A state
@@ -367,6 +405,16 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   };
   std::vector<Checked> passed(static_cast<std::size_t>(n - 1));
 
+  // Each segment is split into the fewest equal parts at most upsample_dt long, counted in double since the quotient
+  // can be past any integer
+  auto countParts = [upsample_dt = ci_profile->upsample_dt](double duration) {
+    return static_cast<std::size_t>(std::min(std::max(std::ceil(duration / upsample_dt), 1.0), std::ldexp(1.0, 52)));
+  };
+
+  // The trajectory of the last passing check of each segment that is split, which its samples are taken from
+  std::vector<std::optional<ruckig::Trajectory<ruckig::DynamicDOFs>>> checked(
+      write_samples ? static_cast<std::size_t>(n - 1) : 0);
+
   std::vector<Eigen::Index> failed;
   while (true)
   {
@@ -379,6 +427,19 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       Checked& last = passed[static_cast<std::size_t>(i)];
       if (last.duration == segment_duration && last.start_factor == start_factor && last.end_factor == end_factor)
         continue;
+
+      // No Ruckig trajectory of this duration exists to sample, and stretching only lengthens it
+      if (write_samples && segment_duration > MAX_RUCKIG_DURATION)
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} is {} s long, which is more "
+                            "than Ruckig's limit of {} s, so Ruckig cannot plan a trajectory of that duration to check "
+                            "or sample.",
+                            i,
+                            i + 1,
+                            segment_duration,
+                            MAX_RUCKIG_DURATION);
+        return false;
+      }
 
       Eigen::Map<Eigen::VectorXd>(ruckig_input.current_position.data(), n_dof) = trajectory.getPosition(i);
       Eigen::Map<Eigen::VectorXd>(ruckig_input.current_velocity.data(), n_dof) = velocities.col(i) / start_factor;
@@ -403,6 +464,8 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       if (ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration)
       {
         last = { segment_duration, start_factor, end_factor };
+        if (write_samples && countParts(segment_duration) > 1)
+          checked[static_cast<std::size_t>(i)] = ruckig_trajectory;
         continue;
       }
 
@@ -467,12 +530,72 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     }
   }
 
+  // Each waypoint inserted is a copy of the move it precedes, on the trajectory of the segment's last passing check
+  Insertions inserted;
+  if (write_samples)
+  {
+    // Ruckig keeps the states within its precision of the limits. The clamp removes the rounding.
+    auto clamp = [n_dof](const std::vector<double>& v, const Eigen::VectorXd& lower, const Eigen::VectorXd& upper) {
+      return Eigen::VectorXd(Eigen::Map<const Eigen::VectorXd>(v.data(), n_dof).cwiseMin(upper).cwiseMax(lower));
+    };
+    std::vector<double> sample_position(dof), sample_velocity(dof), sample_acceleration(dof);
+    for (Eigen::Index i = 0; i < n - 1; ++i)
+    {
+      const double duration = times(i + 1) - times(i);
+      const std::size_t num_parts = countParts(duration);
+      if (num_parts < 2)
+        continue;
+
+      // Times start + k * part increase only if a part is longer than their rounding, at the endpoint farther from zero
+      const double far = std::abs(times(i)) > std::abs(times(i + 1)) ? times(i) : times(i + 1);
+      const double part = duration / static_cast<double>(num_parts);
+      if (!(part >
+            4.0 * std::abs(std::nextafter(far, std::copysign(std::numeric_limits<double>::infinity(), far)) - far)))
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: samples inserted from waypoint {} to {} would be {} apart in "
+                            "time, which cannot be timed apart near {}",
+                            i,
+                            i + 1,
+                            part,
+                            far);
+        return false;
+      }
+
+      const ruckig::Trajectory<ruckig::DynamicDOFs>& segment = *checked[static_cast<std::size_t>(i)];
+      const tesseract::command_language::InstructionPoly& next = flattened[static_cast<std::size_t>(i + 1)].get();
+      const boost::uuids::uuid next_uuid = next.as<tesseract::command_language::MoveInstructionPoly>().getUUID();
+      std::vector<tesseract::command_language::InstructionPoly>& before_next = inserted[&next];
+      before_next.reserve(num_parts - 1);
+      for (std::size_t s = 1; s < num_parts; ++s)
+      {
+        const double offset = static_cast<double>(s) * part;
+        segment.at_time(offset, sample_position, sample_velocity, sample_acceleration);
+
+        tesseract::command_language::InstructionPoly copy(next);
+        auto& move = copy.as<tesseract::command_language::MoveInstructionPoly>();
+        move.regenerateUUID();
+        if (move.getParentUUID().is_nil())
+          move.setParentUUID(next_uuid);
+        auto& swp = move.getWaypoint().as<tesseract::command_language::StateWaypointPoly>();
+        swp.setPosition(Eigen::Map<const Eigen::VectorXd>(sample_position.data(), n_dof));
+        swp.setVelocity(clamp(sample_velocity, min_velocity, max_velocity));
+        swp.setAcceleration(clamp(sample_acceleration, min_acceleration, max_acceleration));
+        swp.setEffort(Eigen::VectorXd());
+        swp.setTime(times(i) + offset);
+        before_next.push_back(std::move(copy));
+      }
+    }
+  }
+
   // Write the smoothed states into the program
   for (Eigen::Index k = 0; k < n; ++k)
   {
     const double factor = waypointFactor(k);
     trajectory.setData(k, velocities.col(k) / factor, accelerations.col(k) / (factor * factor), times(k));
   }
+
+  if (!inserted.empty())
+    insertBefore(composite_instruction, inserted);
 
   return true;
 }

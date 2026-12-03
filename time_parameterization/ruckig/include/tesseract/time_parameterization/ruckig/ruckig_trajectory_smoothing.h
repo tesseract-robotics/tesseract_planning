@@ -51,8 +51,10 @@ public:
    * first clamped into the limits in use, which changes a state beyond them without reporting it, so the program must
    * be timed against the same limits. Ruckig plans each segment to these limits, scaled by the profile's factors, so a
    * program timed below them, by lower factors or tighter limits in the stage that timed it, can reach them between its
-   * waypoints: time it with the same limits and factors. Ruckig's trajectories are not written into the program. When
-   * it returns false, the cause is logged and the program is unchanged.
+   * waypoints: time it with the same limits and factors. With upsample_dt set, samples of each segment's Ruckig
+   * trajectory are inserted between the waypoints. They are not checked again, and most would not pass this check on
+   * their own interval, so running this stage on its own output stretches them. When it returns false, the cause is
+   * logged and the program is unchanged.
    * @return True if successful, otherwise false
    */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,

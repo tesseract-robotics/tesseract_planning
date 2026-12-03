@@ -18,6 +18,7 @@ void serialize(Archive& ar, RuckigTrajectorySmoothingCompositeProfile& obj)
   ar(cereal::make_nvp("max_duration_extension_factor", obj.max_duration_extension_factor));
   ar(cereal::make_nvp("max_velocity_scaling_factor", obj.max_velocity_scaling_factor));
   ar(cereal::make_nvp("max_acceleration_scaling_factor", obj.max_acceleration_scaling_factor));
+  ar(cereal::make_nvp("upsample_dt", obj.upsample_dt));
   ar(cereal::make_nvp("override_limits", obj.override_limits));
   ar(cereal::make_nvp("velocity_limits", obj.velocity_limits));
   ar(cereal::make_nvp("acceleration_limits", obj.acceleration_limits));
