@@ -68,6 +68,15 @@ struct RuckigTrajectorySmoothingCompositeProfile : public tesseract::common::Pro
   double max_acceleration_scaling_factor{ 1 };
 
   /**
+   * @brief Write samples of each segment's Ruckig trajectory, at equal parts at most this long, between the waypoints
+   * @details A controller interpolating between the samples follows the jerk limit the more closely, the shorter this
+   * is against the joints' ramp time, acceleration limit / jerk limit. At or above that ramp time the samples add
+   * little. Must be finite and not negative. Default: 0, which writes none and leaves the waypoints' states as
+   * checked.
+   */
+  double upsample_dt{ 0.0 };
+
+  /**
    * @brief Indicate if overriding limits, otherwise manipulator limits will be used.
    * @details The limits used, these or the manipulator's, must meet the conditions below. A joint without a jerk
    * limit (infinite on both sides) must not have a zero acceleration limit on either side, nor an infinite velocity

@@ -49,8 +49,10 @@ public:
    * segment's duration. A stretched waypoint's state is scaled as a time scaling scales it, velocity by 1 / f and
    * acceleration by 1 / f^2, with the larger factor f of its two segments. Waypoint velocities and accelerations are
    * first clamped into the limits in use, which changes a state beyond them without reporting it, so the program must
-   * be timed against the same limits. Ruckig's trajectories are not written into the program. When it returns false,
-   * the cause is logged and the program is unchanged.
+   * be timed against the same limits. With upsample_dt set, samples of each segment's Ruckig trajectory are inserted
+   * between the waypoints. They are not checked again, and most would not pass this check on their own interval, so
+   * running this stage on its own output stretches them. When it returns false, the cause is logged and the program is
+   * unchanged.
    * @return True if successful, otherwise false
    */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,
