@@ -119,8 +119,6 @@ TaskComposerNodeInfo RuckigTrajectorySmoothingTask::runImpl(TaskComposerContext&
     return info;
   }
 
-  tesseract::common::AnyPoly original_input_data_poly{ input_data_poly };
-
   // Get Composite Profile
   auto profiles = getData(context, INPUT_PROFILES_PORT).as<std::shared_ptr<tesseract::common::ProfileDictionary>>();
 
@@ -130,7 +128,7 @@ TaskComposerNodeInfo RuckigTrajectorySmoothingTask::runImpl(TaskComposerContext&
     // If the output key is not the same as the input key the output data should be assigned the input data for error
     // branching
     if (output_port_mappings_.single(INOUT_PROGRAM_PORT) != input_port_mappings_.single(INOUT_PROGRAM_PORT))
-      setData(context, INOUT_PROGRAM_PORT, original_input_data_poly);
+      setData(context, INOUT_PROGRAM_PORT, input_data_poly);
 
     info.color = "green";
     info.status_code = 1;
@@ -145,11 +143,11 @@ TaskComposerNodeInfo RuckigTrajectorySmoothingTask::runImpl(TaskComposerContext&
   if (!solver.compute(ci, *env, *profiles))
   {
     // If the output key is not the same as the input key the output data should be assigned the input data for error
-    // branching
+    // branching. On failure compute leaves the program unchanged.
     if (output_port_mappings_.single(INOUT_PROGRAM_PORT) != input_port_mappings_.single(INOUT_PROGRAM_PORT))
-      setData(context, INOUT_PROGRAM_PORT, original_input_data_poly);
+      setData(context, INOUT_PROGRAM_PORT, input_data_poly);
 
-    info.status_message = "Failed to perform ruckig trajectory smoothing for process input: %s" + ci.getDescription();
+    info.status_message = "Failed to perform ruckig trajectory smoothing for process input: " + ci.getDescription();
     TESSERACT_LOG_INFO("{}", info.status_message.c_str());
     return info;
   }
