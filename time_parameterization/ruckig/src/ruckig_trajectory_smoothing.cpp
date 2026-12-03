@@ -51,6 +51,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/kinematics/joint_group.h>
 #include <tesseract/environment/environment.h>
+#include <tesseract/scene_graph/joint.h>
 
 // Ruckig is linked statically. Hide the code its headers instantiate here, so that another Ruckig loaded in the same
 // process neither binds to it nor replaces it. Include the standard headers Ruckig uses first: library functions
@@ -91,6 +92,9 @@ namespace
 {
 /** @brief Ruckig fails a trajectory longer than this, its numerical limit, with ErrorTrajectoryDuration */
 constexpr double MAX_RUCKIG_DURATION = 7.6e3;
+
+/** @brief The tolerance with which Ruckig counts a position as reached (its Profile::p_precision, which is private) */
+constexpr double POSITION_PRECISION = 1e-8;
 
 /** @brief Name a Ruckig result */
 std::string toString(ruckig::Result result)
@@ -295,6 +299,25 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     }
   }
 
+  // Position limits of the joints that have them, which Ruckig Community does not enforce. A continuous joint has none.
+  // They are checked only when upsample_dt > 0, for every segment, also one too short to get samples.
+  Eigen::VectorXd lower_position = Eigen::VectorXd::Constant(jg->numJoints(), -std::numeric_limits<double>::infinity());
+  Eigen::VectorXd upper_position = Eigen::VectorXd::Constant(jg->numJoints(), std::numeric_limits<double>::infinity());
+  if (write_samples)
+  {
+    for (Eigen::Index j = 0; j < jg->numJoints(); ++j)
+    {
+      if (env.getJoint(joint_ids[static_cast<std::size_t>(j)])->type == tesseract::scene_graph::JointType::CONTINUOUS)
+        continue;
+
+      lower_position(j) = limits.joint_limits(j, 0);
+      upper_position(j) = limits.joint_limits(j, 1);
+    }
+  }
+  auto beyondPositionLimits = [&lower_position, &upper_position](Eigen::Index j, double min, double max) {
+    return min < lower_position(j) - POSITION_PRECISION || max > upper_position(j) + POSITION_PRECISION;
+  };
+
   // Ruckig indexes every waypoint state by the group's joints
   for (std::size_t i = 0; i < flattened.size(); ++i)
   {
@@ -332,6 +355,23 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
                           i,
                           manip_info.manipulator);
       return false;
+    }
+
+    // No stretching moves a waypoint, so one beyond the limits cannot be written
+    for (Eigen::Index j = 0; j < jg->numJoints(); ++j)
+    {
+      const double position = swp.getPosition()(j);
+      if (beyondPositionLimits(j, position, position))
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint {} has joint {} at {}, beyond its position limits "
+                            "[{}, {}].",
+                            i,
+                            joint_ids[static_cast<std::size_t>(j)].name(),
+                            position,
+                            lower_position(j),
+                            upper_position(j));
+        return false;
+      }
     }
   }
 
@@ -461,7 +501,27 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       const ruckig::Result ruckig_result = otg.validate_input<false>(ruckig_input, true, true) ?
                                                otg.calculate(ruckig_input, ruckig_trajectory) :
                                                ruckig::Result::ErrorInvalidInput;
-      if (ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration)
+      const bool fits_duration =
+          ruckig_result == ruckig::Result::Working && ruckig_trajectory.get_duration() <= segment_duration;
+
+      // Ruckig Community has no position limits, so when writing, the trajectory's extrema are checked against them
+      // too. Stretching lowers the boundary velocities, which usually shortens the braking distance.
+      Eigen::Index leaving_joint = -1;
+      if (fits_duration && write_samples)
+      {
+        const auto extrema = ruckig_trajectory.get_position_extrema();
+        for (Eigen::Index j = 0; j < n_dof; ++j)
+        {
+          const auto& extremum = extrema[static_cast<std::size_t>(j)];
+          if (beyondPositionLimits(j, extremum.min, extremum.max))
+          {
+            leaving_joint = j;
+            break;
+          }
+        }
+      }
+
+      if (fits_duration && leaving_joint < 0)
       {
         last = { segment_duration, start_factor, end_factor };
         if (write_samples && countParts(segment_duration) > 1)
@@ -487,7 +547,19 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
       if (factors(i) >= ci_profile->max_duration_extension_factor)
       {
-        if (ruckig_result == ruckig::Result::Working)
+        if (leaving_joint >= 0)
+          TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} (waypoint factors {} and "
+                              "{}) leaves joint {}'s position limits [{}, {}] at the maximum duration extension "
+                              "factor {}.",
+                              i,
+                              i + 1,
+                              start_factor,
+                              end_factor,
+                              joint_ids[static_cast<std::size_t>(leaving_joint)].name(),
+                              lower_position(leaving_joint),
+                              upper_position(leaving_joint),
+                              factors(i));
+        else if (ruckig_result == ruckig::Result::Working)
           TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} (waypoint factors {} and "
                               "{}) needs {} s but has {} s at the maximum duration extension factor {}.",
                               i,
@@ -577,7 +649,7 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
         if (move.getParentUUID().is_nil())
           move.setParentUUID(next_uuid);
         auto& swp = move.getWaypoint().as<tesseract::command_language::StateWaypointPoly>();
-        swp.setPosition(Eigen::Map<const Eigen::VectorXd>(sample_position.data(), n_dof));
+        swp.setPosition(clamp(sample_position, lower_position, upper_position));
         swp.setVelocity(clamp(sample_velocity, min_velocity, max_velocity));
         swp.setAcceleration(clamp(sample_acceleration, min_acceleration, max_acceleration));
         swp.setEffort(Eigen::VectorXd());
