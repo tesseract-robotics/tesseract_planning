@@ -15,6 +15,28 @@ code should retain only runtime-dependent checks such as plugin lookup, graph to
 Code that previously constructed configurable nodes directly from YAML should use the corresponding factory so schema
 validation is not bypassed.
 
+## Descartes Collision Edge Evaluator Contact Managers
+
+`DescartesCollisionEdgeEvaluator` gets its per-thread contact managers from `tesseract::collision::PerThreadContactManager`.
+Its protected members `discrete_contact_manager_`, `continuous_contact_manager_` and `mutex_` are removed, and
+`discrete_contact_managers_` / `continuous_contact_managers_` are now
+`std::unique_ptr<tesseract::collision::PerThread{Discrete,Continuous}ContactManager>`. Only the one that
+`collision_check_config_.type` checks with is set; the other is null. A subclass gets the calling thread's manager with
+`discrete_contact_managers_->get()`. The evaluator can no longer be copied or moved.
+
+## Descartes Collision Objects Shared Per Solve
+
+`DescartesMoveProfile::createWaypointSampler` and `createEdgeEvaluator` take a fourth argument,
+`DescartesCollisionCache<FloatType>& collision_cache`. The planner creates one cache per solve. Get the vertex collision
+object from `collision_cache.getCollision(...)` and the collision edge evaluator from
+`collision_cache.getEdgeEvaluator(...)` rather than constructing them, so every waypoint and edge that checks the same
+manipulator with the same configuration shares one object. A profile that builds its own objects still works, but it
+holds one collision world per waypoint again. The cache lives only for the call it is passed to: keep the objects it
+returns, never a reference to the cache (a Python profile must not store it on `self`).
+
+`DescartesCollision` checks on a per-thread clone of its contact manager, so one instance can be shared by samplers
+that run on different threads. Its copy constructor and `clone()` now share those managers instead of cloning them.
+
 ## Summary of Changes
 
 - All `tesseract_*` subdirectories renamed (dropping the prefix)
