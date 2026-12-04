@@ -50,6 +50,9 @@ class DescartesCollisionEdgeEvaluator;
  * Objects are matched on the manipulator's name and on every configuration value, so two profiles with equal settings
  * share too. The cache is filled while the planner builds the samplers and evaluators, from one thread; it is not
  * thread safe. The objects it hands out are.
+ *
+ * The planner owns the cache for one solve and passes it to the profile by reference. A profile must not keep that
+ * reference past the call it was passed to; the objects it returns are shared pointers and may be kept.
  */
 template <typename FloatType>
 class DescartesCollisionCache
@@ -93,7 +96,11 @@ public:
   std::size_t edgeEvaluatorCount() const;
 
 private:
-  /** @brief What makes two collision objects check the same thing */
+  /**
+   * @brief What makes two collision objects check the same thing
+   * @details debug is part of the key because the object prints from its own flag: sharing would silence a debug
+   * profile or make a normal one print.
+   */
   struct Key
   {
     std::string manipulator;

@@ -31,7 +31,8 @@ Its protected members `discrete_contact_manager_`, `continuous_contact_manager_`
 object from `collision_cache.getCollision(...)` and the collision edge evaluator from
 `collision_cache.getEdgeEvaluator(...)` rather than constructing them, so every waypoint and edge that checks the same
 manipulator with the same configuration shares one object. A profile that builds its own objects still works, but it
-holds one collision world per waypoint again.
+holds one collision world per waypoint again. The cache lives only for the call it is passed to: keep the objects it
+returns, never a reference to the cache (a Python profile must not store it on `self`).
 
 `DescartesCollision` checks on a per-thread clone of its contact manager, so one instance can be shared by samplers
 that run on different threads. Its copy constructor and `clone()` now share those managers instead of cloning them.
