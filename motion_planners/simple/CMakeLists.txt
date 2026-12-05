@@ -1,5 +1,6 @@
 add_library(
   motion_planners_simple
+  src/blend_ladder.cpp
   src/corner_blending.cpp
   src/interpolation.cpp
   src/simple_motion_planner.cpp
