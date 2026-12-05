@@ -40,8 +40,8 @@ endif()
 
 # TOPPRA
 find_package(toppra QUIET)
-option(TESSERACT_BUILD_TOPPRA "Build the Time Optimal Path Parameterization (toppra) time parameterization implementation"
-       ${toppra_FOUND})
+option(TESSERACT_BUILD_TOPPRA
+       "Build the Time Optimal Path Parameterization (toppra) time parameterization implementation" ${toppra_FOUND})
 if(TESSERACT_BUILD_TOPPRA)
   message("Building TOPPRA")
   list(APPEND SUPPORTED_COMPONENTS time_parameterization_toppra)
