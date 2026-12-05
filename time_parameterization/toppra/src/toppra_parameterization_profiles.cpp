@@ -40,10 +40,19 @@ bool ToppraCompositeProfile::operator==(const ToppraCompositeProfile& rhs) const
       acceleration_limits.col(0), rhs.acceleration_limits.col(0), max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       acceleration_limits.col(1), rhs.acceleration_limits.col(1), max_diff);
+  equal &= (jerk_limits.rows() == rhs.jerk_limits.rows());
+  if (equal && jerk_limits.rows() > 0)
+  {
+    equal &= tesseract::common::almostEqualRelativeAndAbs(jerk_limits.col(0), rhs.jerk_limits.col(0), max_diff);
+    equal &= tesseract::common::almostEqualRelativeAndAbs(jerk_limits.col(1), rhs.jerk_limits.col(1), max_diff);
+  }
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_velocity_scaling_factor, rhs.max_velocity_scaling_factor, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(max_jerk_scaling_factor, rhs.max_jerk_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(jerk_binding_ratio, rhs.jerk_binding_ratio, max_diff);
+  equal &= (max_sqp_rounds == rhs.max_sqp_rounds);
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_translational_velocity, rhs.max_translational_velocity, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_rotational_velocity, rhs.max_rotational_velocity, max_diff);
