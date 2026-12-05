@@ -423,14 +423,22 @@ private:
 /**
  * @brief Limits the norm of the translational or the rotational acceleration of the tool center point
  * @details With p(s) the tool position along the path, x the squared path velocity and u the path acceleration, the
- * tool acceleration is p'' x + p' u. Its squared norm is a quadratic form in (x, u), so the limit is an ellipse in
- * the (x, u) plane, whatever the direction of the acceleration in space. With the Cholesky factor L of that form,
- * z = L^T (x, u) maps the ellipse onto a disc, which is approximated from the inside by a regular polygon.
+ * tool acceleration is p'' x + p' u. It lies in the plane spanned by p' and p'', whatever its direction in space.
+ * With e1 the direction of p' and e2 the direction of the part of p'' across it, p'' = along e1 + across e2, and the
+ * acceleration has the coordinates
  *
- * The polygon has its corners on the axes of z. These are the directions of a purely centripetal and of a purely
- * tangential acceleration, so a sustained corner and a straight stretch get the full limit, and only mixed
- * accelerations lose, at most 1 - cos(pi / sides) of it. Because the corners of a polygon are also corners of the one
- * with twice the sides, the feasible set, and with it the speed, can only grow when the number of sides is doubled.
+ *   z = (across x, along x + |p'| u)
+ *
+ * in that orthonormal basis: the first is centripetal, the second tangential. Its norm is the norm of z, so the
+ * limit is a disc in z, which is approximated from the inside by a regular polygon.
+ *
+ * The polygon has its corners on the axes of z, so a sustained corner and a straight stretch get the full limit,
+ * and only mixed accelerations lose, at most 1 - cos(pi / sides) of it. Because the corners of a polygon are also
+ * corners of the one with twice the sides, the feasible set, and with it the speed, can only grow when the number
+ * of sides is doubled.
+ *
+ * The coordinates are taken from the vectors directly. Factorizing the quadratic form of the norm instead would
+ * divide by the size of p'' where the path is straight and that size is round-off.
  */
 class TcpAccelerationNorm : public toppra::LinearConstraint
 {
@@ -456,7 +464,7 @@ protected:
   {
     // The polygon, for an acceleration divided by its limit: the same at every grid point
     const Eigen::Index sides = nbConstraints();
-    const double half_angle = EIGEN_PI / static_cast<double>(sides);
+    const double half_angle = M_PI / static_cast<double>(sides);
     for (Eigen::Index k = 0; k < sides; ++k)
     {
       const double angle = static_cast<double>((2 * k) + 1) * half_angle;
@@ -472,15 +480,20 @@ protected:
       const Eigen::Vector3d second =
           translational_ ? sample.twist_derivative.head<3>() : sample.twist_derivative.tail<3>();
 
-      Eigen::Matrix2d form;
-      form << second.dot(second), second.dot(first), second.dot(first), first.dot(first);
-      // Keeps the factorization defined where the form is singular, as on a straight stretch
-      form.diagonal().array() += 1e-12 * (1.0 + form.trace());
-      const Eigen::Matrix2d factor = form.llt().matrixL();
+      // The second derivative, split into its part along the first and its part across it
+      const double first_norm = first.norm();
+      double along = 0;
+      Eigen::Vector3d across = second;
+      if (first_norm > 0.0)
+      {
+        const Eigen::Vector3d direction = first / first_norm;
+        along = second.dot(direction);
+        across -= along * direction;
+      }
 
       const double scale = 1.0 / problem_->toolLimit(limit_, i);
-      a[i] << scale * factor(1, 0), scale * factor(1, 1);
-      b[i] << scale * factor(0, 0), 0.0;
+      a[i] << 0.0, scale * first_norm;
+      b[i] << scale * across.norm(), scale * along;
       c[i].setZero();
     }
   }

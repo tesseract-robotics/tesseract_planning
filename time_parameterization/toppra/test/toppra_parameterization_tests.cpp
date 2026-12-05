@@ -332,8 +332,8 @@ TEST_F(ToppraParameterizationUnit, curvedPathKeepsJointLimits)  // NOLINT
   {
     const double u = static_cast<double>(i) / num_points;
     Eigen::VectorXd position(6);
-    position << 1.5 * u, 0.4 * std::sin(2 * EIGEN_PI * u), 0.3 * std::cos(2 * EIGEN_PI * u), 0.5 * u * u, -0.3 * u,
-        0.2 * std::sin(4 * EIGEN_PI * u);
+    position << 1.5 * u, 0.4 * std::sin(2 * M_PI * u), 0.3 * std::cos(2 * M_PI * u), 0.5 * u * u, -0.3 * u,
+        0.2 * std::sin(4 * M_PI * u);
     program.push_back(
         MoveInstruction(StateWaypoint{ joint_ids_, position }, MoveInstructionType::FREESPACE, "profile_name"));
   }
@@ -471,6 +471,8 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationOnStraightLine)  // NOLINT
   auto profile = createToolProfile();
   profile->max_translational_acceleration = max_acceleration;
   ASSERT_TRUE(compute(program, profile));
+  // The polygon lies inside the limit, so nothing needs tightening
+  EXPECT_EQ(report_.tightening_rounds, 0);
 
   auto flattened = program.flatten(moveFilter);
   const InstructionsTrajectory trajectory(flattened);
@@ -498,12 +500,12 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationThroughFilletedCorner)  // NOL
 
   std::vector<Eigen::Vector3d> positions;
   const int leg_steps = static_cast<int>(std::lround(leg / step));
-  const int arc_steps = static_cast<int>(std::lround(0.5 * EIGEN_PI * radius / step));
+  const int arc_steps = static_cast<int>(std::lround(0.5 * M_PI * radius / step));
   for (int i = 0; i <= leg_steps; ++i)  // along +y, ending where the arc starts
     positions.emplace_back(corner + Eigen::Vector3d(0, -leg + (leg * i / leg_steps), 0));
   for (int i = 1; i <= arc_steps; ++i)  // a quarter circle about (-radius, 0), turning from +y to -x
   {
-    const double angle = 0.5 * EIGEN_PI * i / arc_steps;
+    const double angle = 0.5 * M_PI * i / arc_steps;
     positions.emplace_back(corner + Eigen::Vector3d(radius * (std::cos(angle) - 1.0), radius * std::sin(angle), 0));
   }
   for (int i = 1; i <= leg_steps; ++i)  // along -x
@@ -514,6 +516,8 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationThroughFilletedCorner)  // NOL
   profile->max_translational_acceleration = max_acceleration;
   profile->max_grid_step = 1e-3;
   ASSERT_TRUE(compute(program, profile));
+  // The polygon lies inside the limit, so nothing needs tightening
+  EXPECT_EQ(report_.tightening_rounds, 0);
 
   auto flattened = program.flatten(moveFilter);
   const InstructionsTrajectory trajectory(flattened);
@@ -523,7 +527,7 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationThroughFilletedCorner)  // NOL
   const double arc_speed = std::sqrt(max_acceleration * radius);
   const double peak_speed = std::sqrt((max_acceleration * leg) + (0.5 * arc_speed * arc_speed));
   const double leg_time = (peak_speed / max_acceleration) + ((peak_speed - arc_speed) / max_acceleration);
-  const double arc_time = 0.5 * EIGEN_PI * radius / arc_speed;
+  const double arc_time = 0.5 * M_PI * radius / arc_speed;
   const double duration = trajectory.getTimeFromStart(trajectory.size() - 1);
   EXPECT_NEAR(duration, (2.0 * leg_time) + arc_time, 1e-2 * duration);
 
@@ -552,7 +556,7 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationOnCircle)  // NOLINT
 
   // The integral of 1 / sqrt(sin(2 theta)) over [0, pi / 4]
   const double ramp_integral = 1.3110287771460600;
-  const double exact = ((2.0 * ramp_integral) + (angle - (0.5 * EIGEN_PI))) / std::sqrt(scale);
+  const double exact = ((2.0 * ramp_integral) + (angle - (0.5 * M_PI))) / std::sqrt(scale);
 
   double previous_duration = std::numeric_limits<double>::infinity();
   for (const int sides : { 4, 8, 16, 32, 64 })
@@ -563,6 +567,7 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationOnCircle)  // NOLINT
     profile->cartesian_acceleration_polygon_sides = sides;
     profile->max_grid_step = 1e-3;
     ASSERT_TRUE(compute(program, profile));
+    EXPECT_EQ(report_.tightening_rounds, 0);
 
     auto flattened = program.flatten(moveFilter);
     const InstructionsTrajectory trajectory(flattened);
@@ -570,7 +575,7 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationOnCircle)  // NOLINT
 
     // Never faster than the exact limit allows, and slower by no more than the polygon gives away
     EXPECT_GE(duration, exact * (1.0 - 2e-3));
-    EXPECT_LE(duration, exact * (1.0 + 2e-3) / std::sqrt(std::cos(EIGEN_PI / sides)));
+    EXPECT_LE(duration, exact * (1.0 + 2e-3) / std::sqrt(std::cos(M_PI / sides)));
 
     // More sides never slow the motion down
     EXPECT_LE(duration, previous_duration + 1e-9);
@@ -580,7 +585,7 @@ TEST_F(ToppraParameterizationUnit, tcpAccelerationOnCircle)  // NOLINT
     // middle of the arc it is closer than a polygon with a side in that direction could ever get.
     const double squared_velocity = std::pow(trajectory.getVelocity(200)[0], 2);
     EXPECT_LE(squared_velocity, scale * (1.0 + 1e-6));
-    EXPECT_GE(squared_velocity, scale * std::cos(EIGEN_PI / sides));
+    EXPECT_GE(squared_velocity, scale * std::cos(M_PI / sides));
 
     double largest = 0;
     for (Eigen::Index i = 1; i + 1 < trajectory.size(); ++i)
@@ -601,6 +606,8 @@ TEST_F(ToppraParameterizationUnit, rotationalTcpAccelerationLimit)  // NOLINT
   auto profile = createToolProfile();
   profile->max_rotational_acceleration = 0.5;
   ASSERT_TRUE(compute(program, profile));
+  // The polygon lies inside the limit, so nothing needs tightening
+  EXPECT_EQ(report_.tightening_rounds, 0);
 
   auto flattened = program.flatten(moveFilter);
   const InstructionsTrajectory trajectory(flattened);
@@ -692,6 +699,8 @@ TEST_F(ToppraParameterizationUnit, moveProfilesOverrideToolAcceleration)  // NOL
   profiles.addProfile(name_, DEFAULT_PROFILE_KEY, composite_profile);
   profiles.addProfile(name_, "process", process_profile);
   ASSERT_TRUE(compute(program, profiles));
+  // The polygon lies inside the limit, so nothing needs tightening
+  EXPECT_EQ(report_.tightening_rounds, 0);
 
   const InstructionsTrajectory trajectory(flattened);
   EXPECT_TRUE(trajectory.isTimeStrictlyIncreasing());
@@ -741,12 +750,12 @@ TEST_F(ToppraParameterizationUnit, toolSpeedAndAccelerationLimitsTogether)  // N
 
   std::vector<Eigen::Vector3d> positions;
   const int leg_steps = static_cast<int>(std::lround(leg / step));
-  const int arc_steps = static_cast<int>(std::lround(0.5 * EIGEN_PI * radius / step));
+  const int arc_steps = static_cast<int>(std::lround(0.5 * M_PI * radius / step));
   for (int i = 0; i <= leg_steps; ++i)
     positions.emplace_back(corner + Eigen::Vector3d(0, -leg + (leg * i / leg_steps), 0));
   for (int i = 1; i <= arc_steps; ++i)
   {
-    const double angle = 0.5 * EIGEN_PI * i / arc_steps;
+    const double angle = 0.5 * M_PI * i / arc_steps;
     positions.emplace_back(corner + Eigen::Vector3d(radius * (std::cos(angle) - 1.0), radius * std::sin(angle), 0));
   }
   for (int i = 1; i <= leg_steps; ++i)
@@ -769,7 +778,7 @@ TEST_F(ToppraParameterizationUnit, toolSpeedAndAccelerationLimitsTogether)  // N
   ASSERT_GT(leg, ramp_up + ramp_down);
   const double leg_time = (max_speed / max_acceleration) + ((leg - ramp_up - ramp_down) / max_speed) +
                           ((max_speed - arc_speed) / max_acceleration);
-  const double arc_time = 0.5 * EIGEN_PI * radius / arc_speed;
+  const double arc_time = 0.5 * M_PI * radius / arc_speed;
   const double duration = trajectory.getTimeFromStart(trajectory.size() - 1);
   EXPECT_NEAR(duration, (2.0 * leg_time) + arc_time, 1e-2 * duration);
 
@@ -839,8 +848,8 @@ TEST_F(ToppraParameterizationUnit, limitsAreVerifiedBetweenGridPoints)  // NOLIN
     {
       const double u = static_cast<double>(i) / num_points;
       Eigen::VectorXd position(6);
-      position << 1.5 * u, 0.4 * std::sin(2 * EIGEN_PI * u), 0.3 * std::cos(2 * EIGEN_PI * u), 0.5 * u * u, -0.3 * u,
-          0.2 * std::sin(4 * EIGEN_PI * u);
+      position << 1.5 * u, 0.4 * std::sin(2 * M_PI * u), 0.3 * std::cos(2 * M_PI * u), 0.5 * u * u, -0.3 * u,
+          0.2 * std::sin(4 * M_PI * u);
       program.push_back(
           MoveInstruction(StateWaypoint{ joint_ids_, position }, MoveInstructionType::FREESPACE, "profile_name"));
     }
