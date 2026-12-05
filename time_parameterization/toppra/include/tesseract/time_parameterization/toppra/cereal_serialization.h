@@ -20,9 +20,22 @@ void serialize(Archive& ar, ToppraCompositeProfile& obj)
   ar(cereal::make_nvp("max_acceleration_scaling_factor", obj.max_acceleration_scaling_factor));
   ar(cereal::make_nvp("max_translational_velocity", obj.max_translational_velocity));
   ar(cereal::make_nvp("max_rotational_velocity", obj.max_rotational_velocity));
+  ar(cereal::make_nvp("max_translational_acceleration", obj.max_translational_acceleration));
+  ar(cereal::make_nvp("max_rotational_acceleration", obj.max_rotational_acceleration));
+  ar(cereal::make_nvp("cartesian_acceleration_polygon_sides", obj.cartesian_acceleration_polygon_sides));
   ar(cereal::make_nvp("max_path_deviation", obj.max_path_deviation));
   ar(cereal::make_nvp("max_grid_step", obj.max_grid_step));
   ar(cereal::make_nvp("min_angle_change", obj.min_angle_change));
+}
+
+template <class Archive>
+void serialize(Archive& ar, ToppraMoveProfile& obj)
+{
+  ar(cereal::base_class<tesseract::common::Profile>(&obj));
+  ar(cereal::make_nvp("max_translational_velocity", obj.max_translational_velocity));
+  ar(cereal::make_nvp("max_rotational_velocity", obj.max_rotational_velocity));
+  ar(cereal::make_nvp("max_translational_acceleration", obj.max_translational_acceleration));
+  ar(cereal::make_nvp("max_rotational_acceleration", obj.max_rotational_acceleration));
 }
 
 }  // namespace tesseract::time_parameterization

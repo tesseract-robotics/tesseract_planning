@@ -47,6 +47,11 @@ bool ToppraCompositeProfile::operator==(const ToppraCompositeProfile& rhs) const
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_translational_velocity, rhs.max_translational_velocity, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_rotational_velocity, rhs.max_rotational_velocity, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_translational_acceleration, rhs.max_translational_acceleration, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_rotational_acceleration, rhs.max_rotational_acceleration, max_diff);
+  equal &= (cartesian_acceleration_polygon_sides == rhs.cartesian_acceleration_polygon_sides);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_path_deviation, rhs.max_path_deviation, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_grid_step, rhs.max_grid_step, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(min_angle_change, rhs.min_angle_change, max_diff);
@@ -54,5 +59,20 @@ bool ToppraCompositeProfile::operator==(const ToppraCompositeProfile& rhs) const
 }
 
 bool ToppraCompositeProfile::operator!=(const ToppraCompositeProfile& rhs) const { return !operator==(rhs); }
+
+ToppraMoveProfile::ToppraMoveProfile() : Profile(createKey<ToppraMoveProfile>()) {}
+
+bool ToppraMoveProfile::operator==(const ToppraMoveProfile& rhs) const
+{
+  // Compared exactly: infinity is a meaningful value here
+  bool equal = true;
+  equal &= (max_translational_velocity == rhs.max_translational_velocity);
+  equal &= (max_rotational_velocity == rhs.max_rotational_velocity);
+  equal &= (max_translational_acceleration == rhs.max_translational_acceleration);
+  equal &= (max_rotational_acceleration == rhs.max_rotational_acceleration);
+  return equal;
+}
+
+bool ToppraMoveProfile::operator!=(const ToppraMoveProfile& rhs) const { return !operator==(rhs); }
 
 }  // namespace tesseract::time_parameterization

@@ -61,6 +61,20 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
   /** @brief The max rotational speed of the tool center point (rad/s). Not enforced unless positive. Default: 0 */
   double max_rotational_velocity{ 0.0 };
 
+  /** @brief The max translational acceleration of the tool center point (m/s^2). Not enforced unless positive. */
+  double max_translational_acceleration{ 0.0 };
+
+  /** @brief The max rotational acceleration of the tool center point (rad/s^2). Not enforced unless positive. */
+  double max_rotational_acceleration{ 0.0 };
+
+  /**
+   * @brief The number of sides of the polygon that approximates the acceleration limits of the tool center point
+   * from the inside, a multiple of four. The limit is never exceeded. A sustained corner and a straight stretch get
+   * the full limit; a mixed acceleration loses at most 1 - cos(pi / sides) of it: 7.6% for 8 sides, 1.9% for 16,
+   * 0.5% for 32. Doubling the number never slows the motion down. Default: 16
+   */
+  int cartesian_acceleration_polygon_sides{ 16 };
+
   /**
    * @brief The largest distance the interpolating spline may stray from the straight segments between the waypoints,
    * as the largest joint difference (rad). Beyond it the parameterization fails. Default: 0.01
@@ -78,6 +92,34 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
 
   bool operator==(const ToppraCompositeProfile& rhs) const;
   bool operator!=(const ToppraCompositeProfile& rhs) const;
+};
+
+/**
+ * @brief Limits on the motion of the tool center point for a single move, overriding those of the composite profile
+ * @details A move's limits apply on the stretch of path that leads to its waypoint. A value that is not positive
+ * leaves the limit of the composite profile in place; infinity lifts it for this move.
+ */
+struct ToppraMoveProfile : public tesseract::common::Profile
+{
+  using Ptr = std::shared_ptr<ToppraMoveProfile>;
+  using ConstPtr = std::shared_ptr<const ToppraMoveProfile>;
+
+  ToppraMoveProfile();
+
+  /** @brief The max translational speed of the tool center point (m/s) */
+  double max_translational_velocity{ 0.0 };
+
+  /** @brief The max rotational speed of the tool center point (rad/s) */
+  double max_rotational_velocity{ 0.0 };
+
+  /** @brief The max translational acceleration of the tool center point (m/s^2) */
+  double max_translational_acceleration{ 0.0 };
+
+  /** @brief The max rotational acceleration of the tool center point (rad/s^2) */
+  double max_rotational_acceleration{ 0.0 };
+
+  bool operator==(const ToppraMoveProfile& rhs) const;
+  bool operator!=(const ToppraMoveProfile& rhs) const;
 };
 
 }  // namespace tesseract::time_parameterization
