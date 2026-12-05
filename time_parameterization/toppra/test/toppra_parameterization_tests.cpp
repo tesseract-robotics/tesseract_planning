@@ -246,8 +246,8 @@ TEST_F(ToppraParameterizationUnit, curvedPathKeepsJointLimits)  // NOLINT
   {
     const double u = static_cast<double>(i) / num_points;
     Eigen::VectorXd position(6);
-    position << 1.5 * u, 0.4 * std::sin(2 * M_PI * u), 0.3 * std::cos(2 * M_PI * u), 0.5 * u * u, -0.3 * u,
-        0.2 * std::sin(4 * M_PI * u);
+    position << 1.5 * u, 0.4 * std::sin(2 * EIGEN_PI * u), 0.3 * std::cos(2 * EIGEN_PI * u), 0.5 * u * u, -0.3 * u,
+        0.2 * std::sin(4 * EIGEN_PI * u);
     program.push_back(
         MoveInstruction(StateWaypoint{ joint_ids_, position }, MoveInstructionType::FREESPACE, "profile_name"));
   }

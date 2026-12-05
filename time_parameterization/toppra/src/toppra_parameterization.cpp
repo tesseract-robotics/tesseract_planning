@@ -199,9 +199,11 @@ bool ToppraParameterization::compute(tesseract::command_language::CompositeInstr
     acceleration_limits = ci_profile->acceleration_limits;
   }
 
+  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_velocity_scaling_factor > 0.0) && (ci_profile->max_velocity_scaling_factor <= 1.0)))
     throw std::runtime_error("ToppraParameterization, velocity scale factor must be in (0, 1]!");
 
+  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_acceleration_scaling_factor > 0.0) && (ci_profile->max_acceleration_scaling_factor <= 1.0)))
     throw std::runtime_error("ToppraParameterization, acceleration scale factor must be in (0, 1]!");
 
