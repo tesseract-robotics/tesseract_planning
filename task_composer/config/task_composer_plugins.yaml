@@ -1915,3 +1915,327 @@ task_composer_plugins:
             - source: FormatInputTask
               destinations: [MotionPlanningTask]
           terminals: [MotionPlanningTask]
+      BlendedTOPPTask:
+        # Blends the corners of a planned joint path, parameterizes it with toppra and validates it. Where validation
+        # fails, it steps down a fixed ladder of six rungs (see tesseract::motion_planners::BlendRung), each node of a rung
+        # being: ReduceBlend, Toppra, contact check. The ladder state in blend_ladder reports the rung of the result. The
+        # contact checks share the DiscreteContactCheckTask profiles; set their exit condition to ONE_PER_STEP so each rung
+        # acts on every invalid sample.
+        class: PipelineTaskFactory
+        config:
+          conditional: true
+          inputs:
+            program: input_data
+            environment: environment
+            profiles: profiles
+          outputs:
+            program: output_data
+            ladder: blend_ladder
+          nodes:
+            DoneTask:
+              class: DoneTaskFactory
+              config:
+                conditional: false
+            ErrorTask:
+              class: ErrorTaskFactory
+              config:
+                conditional: false
+            BlendPathTask:
+              class: BlendPathTaskFactory
+              config:
+                conditional: true
+                inputs:
+                  program: input_data
+                  profiles: profiles
+                outputs:
+                  program: output_data
+                  ladder: blend_ladder
+            ToppraRung0Task:
+              class: ToppraParameterizationTaskFactory
+              config:
+                conditional: true
+                namespace: ToppraParameterizationTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  program: output_data
+            ContactCheckRung0Task:
+              class: DiscreteContactCheckTaskFactory
+              config:
+                conditional: true
+                namespace: DiscreteContactCheckTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  invalid_indices: invalid_indices_rung0
+            ReduceBlendRung1Task:
+              class: ReduceBlendTaskFactory
+              config:
+                conditional: true
+                namespace: BlendPathTask
+                rung: 1
+                inputs:
+                  program: input_data
+                  blended_program: output_data
+                  profiles: profiles
+                  ladder: blend_ladder
+                  invalid_indices: invalid_indices_rung0
+                outputs:
+                  program: output_data
+                  ladder: blend_ladder
+            ToppraRung1Task:
+              class: ToppraParameterizationTaskFactory
+              config:
+                conditional: true
+                namespace: ToppraParameterizationTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  program: output_data
+            ContactCheckRung1Task:
+              class: DiscreteContactCheckTaskFactory
+              config:
+                conditional: true
+                namespace: DiscreteContactCheckTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  invalid_indices: invalid_indices_rung1
+            ReduceBlendRung2Task:
+              class: ReduceBlendTaskFactory
+              config:
+                conditional: true
+                namespace: BlendPathTask
+                rung: 2
+                inputs:
+                  program: input_data
+                  blended_program: output_data
+                  profiles: profiles
+                  ladder: blend_ladder
+                  invalid_indices: invalid_indices_rung1
+                outputs:
+                  program: output_data
+                  ladder: blend_ladder
+            ToppraRung2Task:
+              class: ToppraParameterizationTaskFactory
+              config:
+                conditional: true
+                namespace: ToppraParameterizationTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  program: output_data
+            ContactCheckRung2Task:
+              class: DiscreteContactCheckTaskFactory
+              config:
+                conditional: true
+                namespace: DiscreteContactCheckTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  invalid_indices: invalid_indices_rung2
+            ReduceBlendRung3Task:
+              class: ReduceBlendTaskFactory
+              config:
+                conditional: true
+                namespace: BlendPathTask
+                rung: 3
+                inputs:
+                  program: input_data
+                  blended_program: output_data
+                  profiles: profiles
+                  ladder: blend_ladder
+                  invalid_indices: invalid_indices_rung2
+                outputs:
+                  program: output_data
+                  ladder: blend_ladder
+            ToppraRung3Task:
+              class: ToppraParameterizationTaskFactory
+              config:
+                conditional: true
+                namespace: ToppraParameterizationTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  program: output_data
+            ContactCheckRung3Task:
+              class: DiscreteContactCheckTaskFactory
+              config:
+                conditional: true
+                namespace: DiscreteContactCheckTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  invalid_indices: invalid_indices_rung3
+            ReduceBlendRung4Task:
+              class: ReduceBlendTaskFactory
+              config:
+                conditional: true
+                namespace: BlendPathTask
+                rung: 4
+                inputs:
+                  program: input_data
+                  blended_program: output_data
+                  profiles: profiles
+                  ladder: blend_ladder
+                  invalid_indices: invalid_indices_rung3
+                outputs:
+                  program: output_data
+                  ladder: blend_ladder
+                  rest_indices: rest_indices
+            ToppraRung4Task:
+              class: ToppraParameterizationTaskFactory
+              config:
+                conditional: true
+                namespace: ToppraParameterizationTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                  rest_indices: rest_indices
+                outputs:
+                  program: output_data
+            ContactCheckRung4Task:
+              class: DiscreteContactCheckTaskFactory
+              config:
+                conditional: true
+                namespace: DiscreteContactCheckTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  invalid_indices: invalid_indices_rung4
+            ReduceBlendRung5Task:
+              class: ReduceBlendTaskFactory
+              config:
+                conditional: true
+                namespace: BlendPathTask
+                rung: 5
+                inputs:
+                  program: input_data
+                  blended_program: output_data
+                  profiles: profiles
+                  ladder: blend_ladder
+                  invalid_indices: invalid_indices_rung4
+                outputs:
+                  program: output_data
+                  ladder: blend_ladder
+                  rest_indices: rest_indices
+            ToppraRung5Task:
+              class: ToppraParameterizationTaskFactory
+              config:
+                conditional: true
+                namespace: ToppraParameterizationTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                  rest_indices: rest_indices
+                outputs:
+                  program: output_data
+            ContactCheckRung5Task:
+              class: DiscreteContactCheckTaskFactory
+              config:
+                conditional: true
+                namespace: DiscreteContactCheckTask
+                inputs:
+                  program: output_data
+                  environment: environment
+                  profiles: profiles
+                outputs:
+                  invalid_indices: invalid_indices_rung5
+          edges:
+            - source: BlendPathTask
+              destinations: [ErrorTask, ToppraRung0Task]
+            - source: ToppraRung0Task
+              destinations: [ReduceBlendRung1Task, ContactCheckRung0Task]
+            - source: ContactCheckRung0Task
+              destinations: [ReduceBlendRung1Task, DoneTask]
+            - source: ReduceBlendRung1Task
+              destinations: [ErrorTask, ToppraRung1Task]
+            - source: ToppraRung1Task
+              destinations: [ReduceBlendRung2Task, ContactCheckRung1Task]
+            - source: ContactCheckRung1Task
+              destinations: [ReduceBlendRung2Task, DoneTask]
+            - source: ReduceBlendRung2Task
+              destinations: [ErrorTask, ToppraRung2Task]
+            - source: ToppraRung2Task
+              destinations: [ReduceBlendRung3Task, ContactCheckRung2Task]
+            - source: ContactCheckRung2Task
+              destinations: [ReduceBlendRung3Task, DoneTask]
+            - source: ReduceBlendRung3Task
+              destinations: [ErrorTask, ToppraRung3Task]
+            - source: ToppraRung3Task
+              destinations: [ReduceBlendRung4Task, ContactCheckRung3Task]
+            - source: ContactCheckRung3Task
+              destinations: [ReduceBlendRung4Task, DoneTask]
+            - source: ReduceBlendRung4Task
+              destinations: [ErrorTask, ToppraRung4Task]
+            - source: ToppraRung4Task
+              destinations: [ReduceBlendRung5Task, ContactCheckRung4Task]
+            - source: ContactCheckRung4Task
+              destinations: [ReduceBlendRung5Task, DoneTask]
+            - source: ReduceBlendRung5Task
+              destinations: [ErrorTask, ToppraRung5Task]
+            - source: ToppraRung5Task
+              destinations: [ErrorTask, ContactCheckRung5Task]
+            - source: ContactCheckRung5Task
+              destinations: [ErrorTask, DoneTask]
+          terminals: [ErrorTask, DoneTask]
+      BlendedTOPPPipeline:
+        class: PipelineTaskFactory
+        config:
+          conditional: false
+          inputs:
+            planning_input: planning_input
+            environment: environment
+            profiles: profiles
+          outputs:
+            program: output_data
+            ladder: blend_ladder
+          nodes:
+            ProcessInputTask:
+              class: ProcessPlanningInputTaskFactory
+              config:
+                conditional: false
+                inputs:
+                  planning_input: planning_input
+                outputs:
+                  program: input_data
+            FormatInputTask:
+              class: FormatPlanningInputTaskFactory
+              config:
+                conditional: false
+                inputs:
+                  program: input_data
+                  environment: environment
+                outputs:
+                  program: input_data
+            MotionPlanningTask:
+              task: BlendedTOPPTask
+              config:
+                conditional: false
+                abort_terminal: 0
+          edges:
+            - source: ProcessInputTask
+              destinations: [FormatInputTask]
+            - source: FormatInputTask
+              destinations: [MotionPlanningTask]
+          terminals: [MotionPlanningTask]

@@ -1,6 +1,7 @@
 #ifndef TESSERACT_TASK_COMPOSER_PLANNING_CEREAL_SERIALIZATION_H
 #define TESSERACT_TASK_COMPOSER_PLANNING_CEREAL_SERIALIZATION_H
 
+#include <tesseract/task_composer/planning/profiles/blend_path_profile.h>
 #include <tesseract/task_composer/planning/profiles/contact_check_profile.h>
 #include <tesseract/task_composer/planning/profiles/fix_state_bounds_profile.h>
 #include <tesseract/task_composer/planning/profiles/fix_state_collision_profile.h>
@@ -19,6 +20,18 @@
 
 namespace tesseract::task_composer
 {
+template <class Archive>
+void serialize(Archive& ar, BlendPathProfile& obj)
+{
+  ar(cereal::base_class<tesseract::common::Profile>(&obj));
+  ar(cereal::make_nvp("radius", obj.radius));
+  ar(cereal::make_nvp("max_step", obj.blend_options.max_step));
+  ar(cereal::make_nvp("min_samples", obj.blend_options.min_samples));
+  ar(cereal::make_nvp("min_corner_spacing", obj.blend_options.min_corner_spacing));
+  ar(cereal::make_nvp("reduction_factor", obj.ladder_options.reduction_factor));
+  ar(cereal::make_nvp("minimum_radius", obj.ladder_options.minimum_radius));
+}
+
 template <class Archive>
 void serialize(Archive& ar, ContactCheckProfile& obj)
 {

@@ -6,6 +6,7 @@
 #include <cereal/archives/xml.hpp>
 #include <cereal/archives/json.hpp>
 
+CEREAL_REGISTER_TYPE(tesseract::task_composer::BlendPathProfile)
 CEREAL_REGISTER_TYPE(tesseract::task_composer::ContactCheckProfile)
 CEREAL_REGISTER_TYPE(tesseract::task_composer::FixStateBoundsProfile)
 CEREAL_REGISTER_TYPE(tesseract::task_composer::FixStateCollisionProfile)
@@ -14,6 +15,7 @@ CEREAL_REGISTER_TYPE(tesseract::task_composer::MinLengthProfile)
 CEREAL_REGISTER_TYPE(tesseract::task_composer::ProfileSwitchProfile)
 CEREAL_REGISTER_TYPE(tesseract::task_composer::UpsampleTrajectoryProfile)
 
+CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile, tesseract::task_composer::BlendPathProfile)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile, tesseract::task_composer::ContactCheckProfile)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile, tesseract::task_composer::FixStateBoundsProfile)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile, tesseract::task_composer::FixStateCollisionProfile)

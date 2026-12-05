@@ -8,6 +8,7 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 find_package(trajopt REQUIRED)
 
 set(LIB_SOURCE_FILES
+    src/nodes/blend_path_task.cpp
     src/nodes/continuous_contact_check_task.cpp
     src/nodes/discrete_contact_check_task.cpp
     src/nodes/fix_state_bounds_task.cpp
@@ -25,6 +26,8 @@ set(LIB_SOURCE_FILES
     src/nodes/upsample_trajectory_task.cpp
     src/nodes/raster_motion_task.cpp
     src/nodes/raster_only_motion_task.cpp
+    src/nodes/reduce_blend_task.cpp
+    src/profiles/blend_path_profile.cpp
     src/profiles/contact_check_profile.cpp
     src/profiles/fix_state_bounds_profile.cpp
     src/profiles/fix_state_collision_profile.cpp
