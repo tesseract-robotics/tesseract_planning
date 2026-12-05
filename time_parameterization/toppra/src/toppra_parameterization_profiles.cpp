@@ -55,6 +55,10 @@ bool ToppraCompositeProfile::operator==(const ToppraCompositeProfile& rhs) const
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_path_deviation, rhs.max_path_deviation, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_grid_step, rhs.max_grid_step, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(min_angle_change, rhs.min_angle_change, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(limit_tolerance, rhs.limit_tolerance, max_diff);
+  equal &= (verification_samples == rhs.verification_samples);
+  equal &= (max_tightening_rounds == rhs.max_tightening_rounds);
+  equal &= (allow_best_effort == rhs.allow_best_effort);
   return equal;
 }
 

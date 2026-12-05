@@ -69,7 +69,7 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
 
   /**
    * @brief The number of sides of the polygon that approximates the acceleration limits of the tool center point
-   * from the inside, a multiple of four. The limit is never exceeded. A sustained corner and a straight stretch get
+   * from the inside, a multiple of four. A sustained corner and a straight stretch get
    * the full limit; a mixed acceleration loses at most 1 - cos(pi / sides) of it: 7.6% for 8 sides, 1.9% for 16,
    * 0.5% for 32. Doubling the number never slows the motion down. Default: 16
    */
@@ -89,6 +89,28 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
 
   /** @brief At least one joint must change by greater than this amount for the point to be added. Default: 1e-6 */
   double min_angle_change{ 1e-6 };
+
+  /**
+   * @brief How far any limit may be used along the motion, as a fraction above the limit. The limits are checked
+   * at and between the grid points; where one is used beyond 1 + limit_tolerance it is tightened there and the
+   * problem is solved again. Default: 1e-3
+   */
+  double limit_tolerance{ 1e-3 };
+
+  /**
+   * @brief The number of positions between two neighbouring grid points at which the limits are checked, evenly
+   * spaced. Both grid points are always checked. Default: 3
+   */
+  int verification_samples{ 3 };
+
+  /** @brief How often the limits may be tightened and the problem solved again. Default: 10 */
+  int max_tightening_rounds{ 10 };
+
+  /**
+   * @brief Return the trajectory even if a limit is still used beyond the tolerance after the last round. The excess
+   * is logged and reported. Default: false
+   */
+  bool allow_best_effort{ false };
 
   bool operator==(const ToppraCompositeProfile& rhs) const;
   bool operator!=(const ToppraCompositeProfile& rhs) const;

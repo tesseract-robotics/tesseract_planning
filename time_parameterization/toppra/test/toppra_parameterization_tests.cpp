@@ -70,6 +70,8 @@ protected:
   tesseract::common::GeneralResourceLocator::Ptr locator_;
   tesseract::environment::Environment::Ptr env_;
   tesseract::common::ManipulatorInfo manip_;
+  /** @brief The report of the last call to compute */
+  mutable ToppraParameterizationReport report_;
   std::vector<tesseract::common::JointId> joint_ids_{
     "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6"
   };
@@ -123,18 +125,22 @@ protected:
     return profile;
   }
 
+  /** @brief Parameterizes the program, and checks that the limits are kept along the whole motion if it succeeds */
   bool compute(CompositeInstruction& program, const std::shared_ptr<ToppraCompositeProfile>& profile) const
   {
     tesseract::common::ProfileDictionary profiles;
     profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile);
-    ToppraParameterization solver(name_);
-    return solver.compute(program, *env_, profiles);
+    const bool success = compute(program, profiles);
+    if (success && !profile->allow_best_effort)
+      EXPECT_LE(report_.worst_limit_ratio, 1.0 + profile->limit_tolerance);
+    return success;
   }
 
   bool compute(CompositeInstruction& program, const tesseract::common::ProfileDictionary& profiles) const
   {
     ToppraParameterization solver(name_);
-    return solver.compute(program, *env_, profiles);
+    report_ = solver.computeWithReport(program, *env_, profiles);
+    return report_.success;
   }
 
   /** @brief A profile whose joint limits are out of reach, so that only the limits on the tool matter */
@@ -221,6 +227,10 @@ TEST_F(ToppraParameterizationUnit, profileSerialization)  // NOLINT
   profile->cartesian_acceleration_polygon_sides = 32;
   profile->max_path_deviation = 0.02;
   profile->max_grid_step = 0.005;
+  profile->limit_tolerance = 1e-4;
+  profile->verification_samples = 3;
+  profile->max_tightening_rounds = 5;
+  profile->allow_best_effort = true;
   profile->min_angle_change = 1e-4;
 
   tesseract::common::testSerializationDerivedClass<tesseract::common::Profile, ToppraCompositeProfile>(profile,
@@ -775,6 +785,112 @@ TEST_F(ToppraParameterizationUnit, toolSpeedAndAccelerationLimitsTogether)  // N
   EXPECT_LE(largest_acceleration, max_acceleration * 1.02);
 }
 
+TEST_F(ToppraParameterizationUnit, rotationalAccelerationWithTurningAxis)  // NOLINT
+{
+  // The three wrist joints move together, so the axis about which the tool turns changes along the path
+  Eigen::VectorXd start = cartesianSeed();
+  Eigen::VectorXd goal = start;
+  goal[3] += 1.2;
+  goal[4] += 0.8;
+  goal[5] -= 1.0;
+  CompositeInstruction program = createProgram({ start, goal }, 300);
+
+  const double max_acceleration = 1.5;
+  auto profile = createToolProfile();
+  profile->max_rotational_acceleration = max_acceleration;
+  ASSERT_TRUE(compute(program, profile));
+  EXPECT_EQ(report_.worst_limit, "rotational acceleration of the tool center point");
+  EXPECT_GT(report_.worst_limit_ratio, 0.98);
+
+  auto flattened = program.flatten(moveFilter);
+  const InstructionsTrajectory trajectory(flattened);
+  EXPECT_TRUE(trajectory.isTimeStrictlyIncreasing());
+
+  // Independent of the Jacobian: the angular velocity between consecutive waypoints from the rotation between their
+  // tool orientations, and the angular acceleration from the change of that velocity
+  auto jg = env_->getJointGroup(manip_.manipulator);
+  auto orientation = [&](Eigen::Index i) -> Eigen::Matrix3d {
+    return jg->calcFwdKin(trajectory.getPosition(i)).at(manip_.tcp_frame).linear();
+  };
+  auto angular_velocity = [&](Eigen::Index i) -> Eigen::Vector3d {
+    const Eigen::AngleAxisd rotation(orientation(i + 1) * orientation(i).transpose());
+    return rotation.axis() * rotation.angle() / (trajectory.getTimeFromStart(i + 1) - trajectory.getTimeFromStart(i));
+  };
+
+  double largest = 0;
+  for (Eigen::Index i = 1; i + 1 < trajectory.size(); ++i)
+  {
+    const double dt = 0.5 * (trajectory.getTimeFromStart(i + 1) - trajectory.getTimeFromStart(i - 1));
+    largest = std::max(largest, (angular_velocity(i) - angular_velocity(i - 1)).norm() / dt);
+  }
+  EXPECT_LE(largest, max_acceleration * 1.02);
+  EXPECT_GE(largest, max_acceleration * 0.95);
+}
+
+TEST_F(ToppraParameterizationUnit, limitsAreVerifiedBetweenGridPoints)  // NOLINT
+{
+  // A curve sampled coarsely and solved on a grid no finer than the waypoints. The solver keeps the limits at the
+  // grid points; the curve goes on between them.
+  auto create = [this]() {
+    CompositeInstruction program;
+    program.setManipulatorInfo(manip_);
+    const int num_points = 60;
+    for (int i = 0; i <= num_points; ++i)
+    {
+      const double u = static_cast<double>(i) / num_points;
+      Eigen::VectorXd position(6);
+      position << 1.5 * u, 0.4 * std::sin(2 * EIGEN_PI * u), 0.3 * std::cos(2 * EIGEN_PI * u), 0.5 * u * u, -0.3 * u,
+          0.2 * std::sin(4 * EIGEN_PI * u);
+      program.push_back(
+          MoveInstruction(StateWaypoint{ joint_ids_, position }, MoveInstructionType::FREESPACE, "profile_name"));
+    }
+    return program;
+  };
+  auto create_profile = []() {
+    auto profile = createProfile(1.0, 2.0);
+    profile->max_grid_step = 1.0;
+    profile->verification_samples = 4;
+    profile->limit_tolerance = 1e-6;
+    return profile;
+  };
+
+  // Without tightening a limit is exceeded between the grid points, and the parameterization fails
+  CompositeInstruction unverified = create();
+  auto profile = create_profile();
+  profile->max_tightening_rounds = 0;
+  EXPECT_FALSE(compute(unverified, profile));
+  EXPECT_GT(report_.worst_limit_ratio, 1.0 + 1e-4);
+  EXPECT_EQ(report_.tightening_rounds, 0);
+  const double excess = report_.worst_limit_ratio;
+
+  // With best effort allowed the trajectory is returned, and the excess is reported
+  CompositeInstruction best_effort = create();
+  profile = create_profile();
+  profile->max_tightening_rounds = 0;
+  profile->allow_best_effort = true;
+  EXPECT_TRUE(compute(best_effort, profile));
+  EXPECT_DOUBLE_EQ(report_.worst_limit_ratio, excess);
+  auto best_effort_flattened = best_effort.flatten(moveFilter);
+  EXPECT_TRUE(InstructionsTrajectory(best_effort_flattened).isTimeStrictlyIncreasing());
+
+  // Tightening where the limit was exceeded brings the whole motion within the limits
+  CompositeInstruction verified = create();
+  profile = create_profile();
+  ASSERT_TRUE(compute(verified, profile));
+  EXPECT_LE(report_.worst_limit_ratio, 1.0 + 1e-6);
+  EXPECT_GE(report_.tightening_rounds, 1);
+  EXPECT_LE(report_.tightening_rounds, 10);
+
+  // The price is small: the verified motion is barely slower
+  auto verified_flattened = verified.flatten(moveFilter);
+  const InstructionsTrajectory verified_trajectory(verified_flattened);
+  const InstructionsTrajectory best_effort_trajectory(best_effort_flattened);
+  const double verified_duration = verified_trajectory.getTimeFromStart(verified_trajectory.size() - 1);
+  const double best_effort_duration = best_effort_trajectory.getTimeFromStart(best_effort_trajectory.size() - 1);
+  EXPECT_GE(verified_duration, best_effort_duration);
+  EXPECT_LE(verified_duration, best_effort_duration * 1.05);
+}
+
 TEST_F(ToppraParameterizationUnit, moveProfileSerialization)  // NOLINT
 {
   auto profile = std::make_shared<ToppraMoveProfile>();
@@ -809,7 +925,7 @@ TEST_F(ToppraParameterizationUnit, sparseWaypointsAreRejected)  // NOLINT
 
   // The same corner sampled densely stays within the default deviation
   CompositeInstruction dense = createProgram({ Eigen::VectorXd::Zero(6), corner, goal }, 100);
-  EXPECT_TRUE(compute(dense, createProfile(1.0, 1.0)));
+  ASSERT_TRUE(compute(dense, createProfile(1.0, 1.0)));
   auto dense_flattened = dense.flatten(moveFilter);
   const InstructionsTrajectory dense_trajectory(dense_flattened);
   EXPECT_TRUE(dense_trajectory.isTimeStrictlyIncreasing());
@@ -889,6 +1005,18 @@ TEST_F(ToppraParameterizationUnit, invalidProfileThrows)  // NOLINT
 
   profile = createProfile(1.0, 1.0);
   profile->cartesian_acceleration_polygon_sides = 6;
+  EXPECT_ANY_THROW(compute(program, profile));  // NOLINT
+
+  profile = createProfile(1.0, 1.0);
+  profile->limit_tolerance = -1e-3;
+  EXPECT_ANY_THROW(compute(program, profile));  // NOLINT
+
+  profile = createProfile(1.0, 1.0);
+  profile->verification_samples = -1;
+  EXPECT_ANY_THROW(compute(program, profile));  // NOLINT
+
+  profile = createProfile(1.0, 1.0);
+  profile->max_tightening_rounds = -1;
   EXPECT_ANY_THROW(compute(program, profile));  // NOLINT
 }
 

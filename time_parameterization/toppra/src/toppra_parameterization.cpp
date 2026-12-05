@@ -30,11 +30,14 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <toppra/constraint/linear_joint_velocity.hpp>
 #include <toppra/geometric_path.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -111,129 +114,27 @@ private:
   std::vector<tesseract::common::SplineFunction> splines_;
 };
 
-/** @brief The tool center point whose motion is limited, and which part of its twist: translation or rotation */
-struct TcpTwist
+/** @brief The kinds of limit on the motion */
+enum Limit : std::size_t
 {
-  std::shared_ptr<const tesseract::kinematics::JointGroup> joint_group;
-  tesseract::common::LinkId tcp_frame;
-  Eigen::Vector3d tcp_point;
-  bool translational{ true };
-
-  /** @brief The derivative of the selected part of the tool pose along the path: the Jacobian times the tangent */
-  Eigen::Vector3d firstDerivative(const toppra::GeometricPath& path, double s) const
-  {
-    const Eigen::MatrixXd jacobian = joint_group->calcJacobian(path.eval_single(s, 0), tcp_frame, tcp_point);
-    const Eigen::VectorXd twist = jacobian * path.eval_single(s, 1);
-    return translational ? twist.head<3>() : twist.tail<3>();
-  }
-
-  /** @brief The second derivative along the path, by a central difference of the first */
-  Eigen::Vector3d secondDerivative(const toppra::GeometricPath& path, double s) const
-  {
-    constexpr double STEP = 1e-5;
-    const toppra::Bound interval = path.pathInterval();
-    const double lower = std::max(s - STEP, interval[0]);
-    const double upper = std::min(s + STEP, interval[1]);
-    return (firstDerivative(path, upper) - firstDerivative(path, lower)) / (upper - lower);
-  }
+  JOINT_VELOCITY,
+  JOINT_ACCELERATION,
+  TCP_TRANSLATIONAL_VELOCITY,
+  TCP_ROTATIONAL_VELOCITY,
+  TCP_TRANSLATIONAL_ACCELERATION,
+  TCP_ROTATIONAL_ACCELERATION,
+  NUM_LIMITS
 };
+
+const std::array<const char*, NUM_LIMITS> LIMIT_NAMES = { "joint velocity",
+                                                          "joint acceleration",
+                                                          "translational velocity of the tool center point",
+                                                          "rotational velocity of the tool center point",
+                                                          "translational acceleration of the tool center point",
+                                                          "rotational acceleration of the tool center point" };
 
 /** @brief A limit that depends on the position along the path. Infinite where there is none. */
 using LimitAlongPath = std::function<double(double)>;
-
-/** @brief Limits the translational or the rotational speed of the tool center point */
-class TcpVelocityNorm : public toppra::constraint::CartesianVelocityNorm
-{
-public:
-  TcpVelocityNorm(TcpTwist twist, LimitAlongPath limit) : twist_(std::move(twist)), limit_(std::move(limit))
-  {
-    // The velocity is divided by its limit, so the limit on the scaled velocity is one everywhere
-    m_S = toppra::Matrix::Zero(6, 6);
-    const Eigen::Index offset = twist_.translational ? 0 : 3;
-    m_S.block<3, 3>(offset, offset).setIdentity();
-    m_limit = 1.0;
-  }
-
-protected:
-  void computeVelocityLimit(toppra::value_type s) override { scale_ = 1.0 / limit_(s); }
-
-  void computeVelocity(const toppra::Vector& q, const toppra::Vector& qdot, toppra::Vector& v) override
-  {
-    v = scale_ * (twist_.joint_group->calcJacobian(q, twist_.tcp_frame, twist_.tcp_point) * qdot);
-  }
-
-private:
-  TcpTwist twist_;
-  LimitAlongPath limit_;
-  double scale_{ 0 };
-};
-
-/**
- * @brief Limits the norm of the translational or the rotational acceleration of the tool center point
- * @details With p(s) the tool position along the path, x the squared path velocity and u the path acceleration, the
- * tool acceleration is p'' x + p' u. Its squared norm is a quadratic form in (x, u), so the limit is an ellipse in
- * the (x, u) plane, whatever the direction of the acceleration in space. With the Cholesky factor L of that form,
- * z = L^T (x, u) maps the ellipse onto a disc, which is approximated from the inside by a regular polygon. The limit
- * is therefore never exceeded.
- *
- * The polygon has its corners on the axes of z. These are the directions of a purely centripetal and of a purely
- * tangential acceleration, so a sustained corner and a straight stretch get the full limit, and only mixed
- * accelerations lose, at most 1 - cos(pi / sides) of it. Because the corners of a polygon are also corners of the one
- * with twice the sides, the feasible set, and with it the speed, can only grow when the number of sides is doubled.
- */
-class TcpAccelerationNorm : public toppra::LinearConstraint
-{
-public:
-  TcpAccelerationNorm(TcpTwist twist, LimitAlongPath limit, int sides)
-    : toppra::LinearConstraint(sides, 2, true, false, false), twist_(std::move(twist)), limit_(std::move(limit))
-  {
-  }
-
-protected:
-  void computeParams_impl(const toppra::GeometricPath& path,
-                          const toppra::Vector& gridpoints,
-                          toppra::Vectors& a,
-                          toppra::Vectors& b,
-                          toppra::Vectors& c,
-                          toppra::Matrices& F,
-                          toppra::Vectors& g,
-                          toppra::Bounds& /*ubound*/,
-                          toppra::Bounds& /*xbound*/) override
-  {
-    // The polygon, for an acceleration divided by its limit: the same at every grid point
-    const Eigen::Index sides = nbConstraints();
-    const double half_angle = EIGEN_PI / static_cast<double>(sides);
-    for (Eigen::Index k = 0; k < sides; ++k)
-    {
-      const double angle = static_cast<double>((2 * k) + 1) * half_angle;
-      F[0](k, 0) = std::cos(angle);
-      F[0](k, 1) = std::sin(angle);
-    }
-    g[0].setConstant(std::cos(half_angle));
-
-    for (Eigen::Index i = 0; i < gridpoints.size(); ++i)
-    {
-      const double s = gridpoints[i];
-      const Eigen::Vector3d first = twist_.firstDerivative(path, s);
-      const Eigen::Vector3d second = twist_.secondDerivative(path, s);
-
-      Eigen::Matrix2d form;
-      form << second.dot(second), second.dot(first), second.dot(first), first.dot(first);
-      // Keeps the factorization defined where the form is singular, as on a straight stretch
-      form.diagonal().array() += 1e-12 * (1.0 + form.trace());
-      const Eigen::Matrix2d factor = form.llt().matrixL();
-
-      const double scale = 1.0 / limit_(s);
-      a[static_cast<std::size_t>(i)] << scale * factor(1, 0), scale * factor(1, 1);
-      b[static_cast<std::size_t>(i)] << scale * factor(0, 0), 0.0;
-      c[static_cast<std::size_t>(i)].setZero();
-    }
-  }
-
-private:
-  TcpTwist twist_;
-  LimitAlongPath limit_;
-};
 
 /** @brief The limits on the motion of the tool center point. Infinite where there is none. */
 struct TcpLimits
@@ -281,6 +182,387 @@ bool isLimited(const std::vector<TcpLimits>& segment_limits, double TcpLimits::*
   });
 }
 
+/** @brief The limits of the motion as given, before any tightening */
+struct Limits
+{
+  Eigen::VectorXd velocity_lower;
+  Eigen::VectorXd velocity_upper;
+  Eigen::VectorXd acceleration_lower;
+  Eigen::VectorXd acceleration_upper;
+
+  /** @brief The limits on the tool center point, empty where there is none anywhere along the path */
+  std::array<LimitAlongPath, NUM_LIMITS> tool;
+
+  bool hasToolLimit() const
+  {
+    return std::any_of(tool.begin(), tool.end(), [](const LimitAlongPath& limit) { return static_cast<bool>(limit); });
+  }
+};
+
+/** @brief The tool center point */
+struct Tcp
+{
+  std::shared_ptr<const tesseract::kinematics::JointGroup> joint_group;
+  tesseract::common::LinkId frame;
+  Eigen::Vector3d point;
+};
+
+/** @brief What the limits need to know of the path at one position */
+struct PathSample
+{
+  double position{ 0 };
+  /** @brief The first and second derivative of the joint values along the path */
+  Eigen::VectorXd tangent;
+  Eigen::VectorXd curvature;
+  /** @brief The derivative of the tool pose along the path, as a twist, and the derivative of that twist */
+  Eigen::Matrix<double, 6, 1> twist{ Eigen::Matrix<double, 6, 1>::Zero() };
+  Eigen::Matrix<double, 6, 1> twist_derivative{ Eigen::Matrix<double, 6, 1>::Zero() };
+};
+
+/**
+ * @brief Evaluates the path at one position
+ * @param tcp The tool center point, or null when no limit concerns it and its Jacobian is not needed
+ */
+PathSample samplePath(const toppra::GeometricPath& path, const Tcp* tcp, double s)
+{
+  PathSample sample;
+  sample.position = s;
+  sample.tangent = path.eval_single(s, 1);
+  sample.curvature = path.eval_single(s, 2);
+  if (tcp == nullptr)
+    return sample;
+
+  auto twist = [&](double position) -> Eigen::Matrix<double, 6, 1> {
+    return tcp->joint_group->calcJacobian(path.eval_single(position, 0), tcp->frame, tcp->point) *
+           path.eval_single(position, 1);
+  };
+  sample.twist = twist(s);
+
+  // The derivative of the twist by a central difference along the path, one-sided at its ends
+  constexpr double STEP = 1e-5;
+  const toppra::Bound interval = path.pathInterval();
+  const double lower = std::max(s - STEP, interval[0]);
+  const double upper = std::min(s + STEP, interval[1]);
+  sample.twist_derivative = (twist(upper) - twist(lower)) / (upper - lower);
+  return sample;
+}
+
+/** @brief How far a value is from zero relative to the bound on its side: one at the bound */
+double boundRatio(double value, double lower, double upper)
+{
+  if (value > 0.0)
+    return upper > 0.0 ? value / upper : std::numeric_limits<double>::infinity();
+  if (value < 0.0)
+    return lower < 0.0 ? value / lower : std::numeric_limits<double>::infinity();
+  return 0.0;
+}
+
+/**
+ * @brief How far each limit is used at one position of the motion: one at the limit
+ * @param x The squared path velocity there
+ * @param u The path acceleration there
+ */
+std::array<double, NUM_LIMITS> limitRatios(const Limits& limits, const PathSample& sample, double x, double u)
+{
+  std::array<double, NUM_LIMITS> ratios{};
+  x = std::max(x, 0.0);
+  const double path_velocity = std::sqrt(x);
+
+  for (Eigen::Index j = 0; j < sample.tangent.size(); ++j)
+  {
+    ratios[JOINT_VELOCITY] =
+        std::max(ratios[JOINT_VELOCITY],
+                 boundRatio(sample.tangent[j] * path_velocity, limits.velocity_lower[j], limits.velocity_upper[j]));
+    ratios[JOINT_ACCELERATION] = std::max(ratios[JOINT_ACCELERATION],
+                                          boundRatio((sample.curvature[j] * x) + (sample.tangent[j] * u),
+                                                     limits.acceleration_lower[j],
+                                                     limits.acceleration_upper[j]));
+  }
+
+  for (const bool translational : { true, false })
+  {
+    const Eigen::Vector3d first = translational ? sample.twist.head<3>() : sample.twist.tail<3>();
+    const Eigen::Vector3d second =
+        translational ? sample.twist_derivative.head<3>() : sample.twist_derivative.tail<3>();
+
+    const Limit velocity = translational ? TCP_TRANSLATIONAL_VELOCITY : TCP_ROTATIONAL_VELOCITY;
+    if (limits.tool[velocity])
+      ratios[velocity] = first.norm() * path_velocity / limits.tool[velocity](sample.position);
+
+    const Limit acceleration = translational ? TCP_TRANSLATIONAL_ACCELERATION : TCP_ROTATIONAL_ACCELERATION;
+    if (limits.tool[acceleration])
+      ratios[acceleration] = ((second * x) + (first * u)).norm() / limits.tool[acceleration](sample.position);
+  }
+  return ratios;
+}
+
+/**
+ * @brief What the constraints share: the path at the grid points, the limits, and the factors, at most one, by which
+ * each limit is tightened at each grid point
+ */
+struct Problem
+{
+  Limits limits;
+  std::vector<PathSample> grid;
+  std::array<Eigen::VectorXd, NUM_LIMITS> tightening;
+
+  /** @brief The index of the grid point at a position */
+  std::size_t gridIndex(double s) const
+  {
+    auto after = std::lower_bound(grid.begin(), grid.end(), s, [](const PathSample& sample, double position) {
+      return sample.position < position - 1e-12;
+    });
+    return std::min(static_cast<std::size_t>(after - grid.begin()), grid.size() - 1);
+  }
+
+  /** @brief The tightened tool limit at a grid point, infinite where there is none */
+  double toolLimit(Limit limit, std::size_t index) const
+  {
+    return limits.tool[limit](grid[index].position) * tightening[limit][static_cast<Eigen::Index>(index)];
+  }
+};
+
+/** @brief The joint velocity limits, tightened per grid point */
+class JointVelocityBounds : public toppra::constraint::LinearJointVelocity
+{
+public:
+  // Constructed with the limits as given: the constructor of the base class for varying limits compares its limits
+  // before they are set
+  JointVelocityBounds(std::shared_ptr<const Problem> problem)
+    : toppra::constraint::LinearJointVelocity(problem->limits.velocity_lower, problem->limits.velocity_upper)
+    , problem_(std::move(problem))
+  {
+  }
+
+protected:
+  void computeVelocityLimits(toppra::value_type s) override
+  {
+    const double factor = problem_->tightening[JOINT_VELOCITY][static_cast<Eigen::Index>(problem_->gridIndex(s))];
+    m_lower = problem_->limits.velocity_lower * factor;
+    m_upper = problem_->limits.velocity_upper * factor;
+  }
+
+private:
+  std::shared_ptr<const Problem> problem_;
+};
+
+/** @brief The joint acceleration limits, tightened per grid point */
+class JointAccelerationBounds : public toppra::LinearConstraint
+{
+public:
+  JointAccelerationBounds(std::shared_ptr<const Problem> problem)
+    : toppra::LinearConstraint(2 * problem->limits.acceleration_lower.size(),
+                               problem->limits.acceleration_lower.size(),
+                               true,
+                               false,
+                               false)
+    , problem_(std::move(problem))
+  {
+  }
+
+protected:
+  void computeParams_impl(const toppra::GeometricPath& /*path*/,
+                          const toppra::Vector& gridpoints,
+                          toppra::Vectors& a,
+                          toppra::Vectors& b,
+                          toppra::Vectors& c,
+                          toppra::Matrices& F,
+                          toppra::Vectors& g,
+                          toppra::Bounds& /*ubound*/,
+                          toppra::Bounds& /*xbound*/) override
+  {
+    // lower <= q'' x + q' u <= upper. The acceleration is divided by the tightening factor, so the bounds stay put.
+    const Eigen::Index dof = nbVariables();
+    F[0].topRows(dof).setIdentity();
+    F[0].bottomRows(dof).setZero();
+    F[0].bottomRows(dof).diagonal().setConstant(-1);
+    g[0].head(dof) = problem_->limits.acceleration_upper;
+    g[0].tail(dof) = -problem_->limits.acceleration_lower;
+
+    for (std::size_t i = 0; i < static_cast<std::size_t>(gridpoints.size()); ++i)
+    {
+      const double scale = 1.0 / problem_->tightening[JOINT_ACCELERATION][static_cast<Eigen::Index>(i)];
+      a[i] = problem_->grid[i].tangent * scale;
+      b[i] = problem_->grid[i].curvature * scale;
+      c[i].setZero();
+    }
+  }
+
+private:
+  std::shared_ptr<const Problem> problem_;
+};
+
+/** @brief Limits the translational or the rotational speed of the tool center point */
+class TcpVelocityNorm : public toppra::constraint::CartesianVelocityNorm
+{
+public:
+  TcpVelocityNorm(std::shared_ptr<const Problem> problem, bool translational)
+    : problem_(std::move(problem)), limit_(translational ? TCP_TRANSLATIONAL_VELOCITY : TCP_ROTATIONAL_VELOCITY)
+  {
+    // The velocity is divided by its limit, so the limit on the scaled velocity is one everywhere
+    m_S = toppra::Matrix::Zero(6, 6);
+    const Eigen::Index offset = translational ? 0 : 3;
+    m_S.block<3, 3>(offset, offset).setIdentity();
+    m_limit = 1.0;
+  }
+
+protected:
+  void computeVelocityLimit(toppra::value_type s) override { index_ = problem_->gridIndex(s); }
+
+  void computeVelocity(const toppra::Vector& /*q*/, const toppra::Vector& /*qdot*/, toppra::Vector& v) override
+  {
+    v = problem_->grid[index_].twist / problem_->toolLimit(limit_, index_);
+  }
+
+private:
+  std::shared_ptr<const Problem> problem_;
+  Limit limit_;
+  std::size_t index_{ 0 };
+};
+
+/**
+ * @brief Limits the norm of the translational or the rotational acceleration of the tool center point
+ * @details With p(s) the tool position along the path, x the squared path velocity and u the path acceleration, the
+ * tool acceleration is p'' x + p' u. Its squared norm is a quadratic form in (x, u), so the limit is an ellipse in
+ * the (x, u) plane, whatever the direction of the acceleration in space. With the Cholesky factor L of that form,
+ * z = L^T (x, u) maps the ellipse onto a disc, which is approximated from the inside by a regular polygon.
+ *
+ * The polygon has its corners on the axes of z. These are the directions of a purely centripetal and of a purely
+ * tangential acceleration, so a sustained corner and a straight stretch get the full limit, and only mixed
+ * accelerations lose, at most 1 - cos(pi / sides) of it. Because the corners of a polygon are also corners of the one
+ * with twice the sides, the feasible set, and with it the speed, can only grow when the number of sides is doubled.
+ */
+class TcpAccelerationNorm : public toppra::LinearConstraint
+{
+public:
+  TcpAccelerationNorm(std::shared_ptr<const Problem> problem, bool translational, int sides)
+    : toppra::LinearConstraint(sides, 2, true, false, false)
+    , problem_(std::move(problem))
+    , translational_(translational)
+    , limit_(translational ? TCP_TRANSLATIONAL_ACCELERATION : TCP_ROTATIONAL_ACCELERATION)
+  {
+  }
+
+protected:
+  void computeParams_impl(const toppra::GeometricPath& /*path*/,
+                          const toppra::Vector& gridpoints,
+                          toppra::Vectors& a,
+                          toppra::Vectors& b,
+                          toppra::Vectors& c,
+                          toppra::Matrices& F,
+                          toppra::Vectors& g,
+                          toppra::Bounds& /*ubound*/,
+                          toppra::Bounds& /*xbound*/) override
+  {
+    // The polygon, for an acceleration divided by its limit: the same at every grid point
+    const Eigen::Index sides = nbConstraints();
+    const double half_angle = EIGEN_PI / static_cast<double>(sides);
+    for (Eigen::Index k = 0; k < sides; ++k)
+    {
+      const double angle = static_cast<double>((2 * k) + 1) * half_angle;
+      F[0](k, 0) = std::cos(angle);
+      F[0](k, 1) = std::sin(angle);
+    }
+    g[0].setConstant(std::cos(half_angle));
+
+    for (std::size_t i = 0; i < static_cast<std::size_t>(gridpoints.size()); ++i)
+    {
+      const PathSample& sample = problem_->grid[i];
+      const Eigen::Vector3d first = translational_ ? sample.twist.head<3>() : sample.twist.tail<3>();
+      const Eigen::Vector3d second =
+          translational_ ? sample.twist_derivative.head<3>() : sample.twist_derivative.tail<3>();
+
+      Eigen::Matrix2d form;
+      form << second.dot(second), second.dot(first), second.dot(first), first.dot(first);
+      // Keeps the factorization defined where the form is singular, as on a straight stretch
+      form.diagonal().array() += 1e-12 * (1.0 + form.trace());
+      const Eigen::Matrix2d factor = form.llt().matrixL();
+
+      const double scale = 1.0 / problem_->toolLimit(limit_, i);
+      a[i] << scale * factor(1, 0), scale * factor(1, 1);
+      b[i] << scale * factor(0, 0), 0.0;
+      c[i].setZero();
+    }
+  }
+
+private:
+  std::shared_ptr<const Problem> problem_;
+  bool translational_;
+  Limit limit_;
+};
+
+/** @brief The largest use of any limit found along the motion: one at the limit */
+struct Verification
+{
+  double ratio{ 0 };
+  Limit limit{ JOINT_VELOCITY };
+};
+
+/**
+ * @brief Checks every limit along the motion and tightens the limits around the places where one is exceeded
+ * @details The solver keeps the limits at the grid points. Between them the squared path velocity is linear and the
+ * path acceleration constant, while the path itself curves on, so a limit can be exceeded there by a small amount.
+ * Each interval is checked at both ends and at samples in between, against the limits as given. Where a limit is
+ * used beyond one plus the tolerance, the limit at the two grid points of the interval is tightened by 1.05 times
+ * the excess for the next round.
+ * @return The largest use found, before the tightening
+ */
+Verification verifyAndTighten(Problem& problem,
+                              const toppra::GeometricPath& path,
+                              const Tcp* tcp,
+                              const toppra::Vector& squared_velocity,
+                              int samples_per_interval,
+                              double tolerance)
+{
+  Verification worst;
+  const auto num_grid = static_cast<Eigen::Index>(problem.grid.size());
+
+  std::array<Eigen::VectorXd, NUM_LIMITS> round;
+  for (Eigen::VectorXd& factors : round)
+    factors = Eigen::VectorXd::Ones(num_grid);
+
+  for (Eigen::Index k = 0; k + 1 < num_grid; ++k)
+  {
+    const PathSample& begin = problem.grid[static_cast<std::size_t>(k)];
+    const PathSample& end = problem.grid[static_cast<std::size_t>(k) + 1];
+    const double length = end.position - begin.position;
+    const double u = (squared_velocity[k + 1] - squared_velocity[k]) / (2.0 * length);
+
+    std::array<double, NUM_LIMITS> interval = limitRatios(problem.limits, begin, squared_velocity[k], u);
+    auto merge = [&interval](const std::array<double, NUM_LIMITS>& ratios) {
+      for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
+        interval[limit] = std::max(interval[limit], ratios[limit]);
+    };
+    merge(limitRatios(problem.limits, end, squared_velocity[k + 1], u));
+    for (int n = 1; n <= samples_per_interval; ++n)
+    {
+      const double offset = length * static_cast<double>(n) / static_cast<double>(samples_per_interval + 1);
+      const PathSample sample = samplePath(path, tcp, begin.position + offset);
+      merge(limitRatios(problem.limits, sample, squared_velocity[k] + (2.0 * u * offset), u));
+    }
+
+    for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
+    {
+      if (interval[limit] > worst.ratio)
+      {
+        worst.ratio = interval[limit];
+        worst.limit = static_cast<Limit>(limit);
+      }
+      if (interval[limit] > 1.0 + tolerance)
+      {
+        const double factor = 1.0 / (1.0 + (1.05 * (interval[limit] - 1.0)));
+        round[limit][k] = std::min(round[limit][k], factor);
+        round[limit][k + 1] = std::min(round[limit][k + 1], factor);
+      }
+    }
+  }
+
+  for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
+    problem.tightening[limit].array() *= round[limit].array();
+
+  return worst;
+}
+
 /** @brief The grid at which the limits are enforced: every waypoint, with the segments between them subdivided */
 toppra::Vector createGrid(const Eigen::VectorXd& abscissae, double max_step, std::vector<Eigen::Index>& waypoint_index)
 {
@@ -306,13 +588,12 @@ toppra::Vector createGrid(const Eigen::VectorXd& abscissae, double max_step, std
 
   return Eigen::Map<const Eigen::VectorXd>(grid.data(), static_cast<Eigen::Index>(grid.size()));
 }
-}  // namespace
-
-ToppraParameterization::ToppraParameterization(std::string name) : TimeParameterization(std::move(name)) {}
-
-bool ToppraParameterization::compute(tesseract::command_language::CompositeInstruction& composite_instruction,
-                                     const tesseract::environment::Environment& env,
-                                     const tesseract::common::ProfileDictionary& profiles) const
+/** @brief Parameterizes the instruction. Returns true if velocity, acceleration and time were written. */
+bool parameterize(tesseract::command_language::CompositeInstruction& composite_instruction,
+                  const tesseract::environment::Environment& env,
+                  const tesseract::common::ProfileDictionary& profiles,
+                  const std::string& name_,
+                  ToppraParameterizationReport& report)
 {
   auto flattened = composite_instruction.flatten(tesseract::command_language::moveFilter);
   if (flattened.empty())
@@ -320,9 +601,9 @@ bool ToppraParameterization::compute(tesseract::command_language::CompositeInstr
 
   const tesseract::common::ManipulatorInfo manip_info = composite_instruction.getManipulatorInfo();
   auto jg = env.getJointGroup(manip_info.manipulator);
-  const tesseract::common::KinematicLimits limits = jg->getLimits();
-  Eigen::MatrixX2d velocity_limits{ limits.velocity_limits };
-  Eigen::MatrixX2d acceleration_limits{ limits.acceleration_limits };
+  const tesseract::common::KinematicLimits kinematic_limits = jg->getLimits();
+  Eigen::MatrixX2d velocity_limits{ kinematic_limits.velocity_limits };
+  Eigen::MatrixX2d acceleration_limits{ kinematic_limits.acceleration_limits };
 
   auto ci_profile = profiles.getProfile<ToppraCompositeProfile>(
       name_, composite_instruction.getProfile(name_), std::make_shared<ToppraCompositeProfile>());
@@ -346,6 +627,13 @@ bool ToppraParameterization::compute(tesseract::command_language::CompositeInstr
 
   if (!(ci_profile->max_grid_step > 0.0))
     throw std::runtime_error("ToppraParameterization, max grid step must be greater than zero!");
+
+  if (!(ci_profile->limit_tolerance >= 0.0))
+    throw std::runtime_error("ToppraParameterization, limit tolerance must not be negative!");
+
+  if (ci_profile->verification_samples < 0 || ci_profile->max_tightening_rounds < 0)
+    throw std::runtime_error("ToppraParameterization, verification samples and tightening rounds must not be "
+                             "negative!");
 
   if (ci_profile->cartesian_acceleration_polygon_sides < 4 || ci_profile->cartesian_acceleration_polygon_sides % 4 != 0)
     throw std::runtime_error("ToppraParameterization, cartesian acceleration polygon sides must be a multiple of "
@@ -440,61 +728,102 @@ bool ToppraParameterization::compute(tesseract::command_language::CompositeInstr
     return false;
   }
 
-  // The limits
-  toppra::LinearConstraintPtrs constraints;
-  constraints.push_back(std::make_shared<toppra::constraint::LinearJointVelocity>(
-      velocity_limits.col(0) * ci_profile->max_velocity_scaling_factor,
-      velocity_limits.col(1) * ci_profile->max_velocity_scaling_factor));
+  // The limits as given
+  auto problem = std::make_shared<Problem>();
+  Limits& limits = problem->limits;
+  limits.velocity_lower = velocity_limits.col(0) * ci_profile->max_velocity_scaling_factor;
+  limits.velocity_upper = velocity_limits.col(1) * ci_profile->max_velocity_scaling_factor;
+  limits.acceleration_lower = acceleration_limits.col(0) * ci_profile->max_acceleration_scaling_factor;
+  limits.acceleration_upper = acceleration_limits.col(1) * ci_profile->max_acceleration_scaling_factor;
 
-  auto acceleration_constraint = std::make_shared<toppra::constraint::LinearJointAcceleration>(
-      acceleration_limits.col(0) * ci_profile->max_acceleration_scaling_factor,
-      acceleration_limits.col(1) * ci_profile->max_acceleration_scaling_factor);
-  acceleration_constraint->discretizationType(toppra::Interpolation);
-  constraints.push_back(acceleration_constraint);
+  const std::array<std::pair<Limit, double TcpLimits::*>, 4> tool_limits = {
+    { { TCP_TRANSLATIONAL_VELOCITY, &TcpLimits::translational_velocity },
+      { TCP_ROTATIONAL_VELOCITY, &TcpLimits::rotational_velocity },
+      { TCP_TRANSLATIONAL_ACCELERATION, &TcpLimits::translational_acceleration },
+      { TCP_ROTATIONAL_ACCELERATION, &TcpLimits::rotational_acceleration } }
+  };
+  for (const auto& [limit, member] : tool_limits)
+    if (isLimited(segment_limits, member))
+      limits.tool[limit] = limitAlongPath(abscissae, segment_limits, member);
 
-  const bool tool_limited = isLimited(segment_limits, &TcpLimits::translational_velocity) ||
-                            isLimited(segment_limits, &TcpLimits::rotational_velocity) ||
-                            isLimited(segment_limits, &TcpLimits::translational_acceleration) ||
-                            isLimited(segment_limits, &TcpLimits::rotational_acceleration);
-  const Eigen::Vector3d tcp_point =
-      tool_limited ? Eigen::Vector3d(env.findTCPOffset(manip_info).translation()) : Eigen::Vector3d::Zero();
-  for (const bool translational : { true, false })
-  {
-    const TcpTwist twist{ jg, manip_info.tcp_frame, tcp_point, translational };
+  // The Jacobian of the tool center point is needed only when a limit concerns it
+  std::unique_ptr<Tcp> tcp;
+  if (limits.hasToolLimit())
+    tcp = std::make_unique<Tcp>(Tcp{ jg, manip_info.tcp_frame, env.findTCPOffset(manip_info).translation() });
 
-    double TcpLimits::*velocity = translational ? &TcpLimits::translational_velocity : &TcpLimits::rotational_velocity;
-    if (isLimited(segment_limits, velocity))
-      constraints.push_back(
-          std::make_shared<TcpVelocityNorm>(twist, limitAlongPath(abscissae, segment_limits, velocity)));
-
-    double TcpLimits::*acceleration =
-        translational ? &TcpLimits::translational_acceleration : &TcpLimits::rotational_acceleration;
-    if (isLimited(segment_limits, acceleration))
-      constraints.push_back(
-          std::make_shared<TcpAccelerationNorm>(twist,
-                                                limitAlongPath(abscissae, segment_limits, acceleration),
-                                                ci_profile->cartesian_acceleration_polygon_sides));
-  }
-
-  // Solve for the squared path velocity at the grid points, starting and ending at rest
+  // The path at the grid points, evaluated once for all constraints and all rounds
   std::vector<Eigen::Index> waypoint_index;
   const toppra::Vector grid = createGrid(abscissae, ci_profile->max_grid_step, waypoint_index);
+  const Eigen::Index num_grid = grid.size();
+  problem->grid.reserve(static_cast<std::size_t>(num_grid));
+  for (Eigen::Index k = 0; k < num_grid; ++k)
+    problem->grid.push_back(samplePath(*path, tcp.get(), grid[k]));
+  for (Eigen::VectorXd& factors : problem->tightening)
+    factors = Eigen::VectorXd::Ones(num_grid);
 
-  toppra::algorithm::TOPPRA algorithm(constraints, path);
-  algorithm.setGridpoints(grid);
-  const toppra::ReturnCode return_code = algorithm.computePathParametrization(0, 0);
-  if (return_code != toppra::ReturnCode::OK)
+  toppra::LinearConstraintPtrs constraints;
+  constraints.push_back(std::make_shared<JointVelocityBounds>(problem));
+  constraints.push_back(std::make_shared<JointAccelerationBounds>(problem));
+  for (const bool translational : { true, false })
   {
-    TESSERACT_LOG_ERROR("ToppraParameterization: unable to parameterize trajectory, toppra return code {}.",
-                        static_cast<int>(return_code));
-    return false;
+    if (limits.tool[translational ? TCP_TRANSLATIONAL_VELOCITY : TCP_ROTATIONAL_VELOCITY])
+      constraints.push_back(std::make_shared<TcpVelocityNorm>(problem, translational));
+
+    if (limits.tool[translational ? TCP_TRANSLATIONAL_ACCELERATION : TCP_ROTATIONAL_ACCELERATION])
+      constraints.push_back(std::make_shared<TcpAccelerationNorm>(
+          problem, translational, ci_profile->cartesian_acceleration_polygon_sides));
   }
 
-  const toppra::Vector& squared_velocity = algorithm.getParameterizationData().parametrization;
-  const Eigen::Index num_grid = grid.size();
+  // Solve for the squared path velocity at the grid points, starting and ending at rest. Then check the limits
+  // along the whole motion; where one is exceeded between grid points, tighten it there and solve again.
+  toppra::Vector squared_velocity;
+  Verification worst;
+  for (int round = 0;; ++round)
+  {
+    toppra::algorithm::TOPPRA algorithm(constraints, path);
+    algorithm.setGridpoints(grid);
+    const toppra::ReturnCode return_code = algorithm.computePathParametrization(0, 0);
+    if (return_code != toppra::ReturnCode::OK)
+    {
+      TESSERACT_LOG_ERROR("ToppraParameterization: unable to parameterize trajectory, toppra return code {}.",
+                          static_cast<int>(return_code));
+      return false;
+    }
+    squared_velocity = algorithm.getParameterizationData().parametrization.cwiseMax(0.0);
+
+    worst = verifyAndTighten(
+        *problem, *path, tcp.get(), squared_velocity, ci_profile->verification_samples, ci_profile->limit_tolerance);
+    report.worst_limit_ratio = worst.ratio;
+    report.worst_limit = LIMIT_NAMES[worst.limit];
+    report.tightening_rounds = round;
+
+    if (worst.ratio <= 1.0 + ci_profile->limit_tolerance)
+      break;
+
+    if (round == ci_profile->max_tightening_rounds)
+    {
+      if (ci_profile->allow_best_effort)
+      {
+        TESSERACT_LOG_WARN("ToppraParameterization: the {} is used {} times over after {} rounds of tightening. The "
+                           "trajectory is returned because best effort is allowed.",
+                           report.worst_limit,
+                           worst.ratio,
+                           round);
+        break;
+      }
+
+      TESSERACT_LOG_ERROR("ToppraParameterization: the {} is used {} times over after {} rounds of tightening, "
+                          "more than the allowed {}.",
+                          report.worst_limit,
+                          worst.ratio,
+                          round,
+                          1.0 + ci_profile->limit_tolerance);
+      return false;
+    }
+  }
 
   // Between grid points the path acceleration is constant, which gives the time of each interval in closed form
-  Eigen::VectorXd path_velocity = squared_velocity.cwiseMax(0.0).cwiseSqrt();
+  const Eigen::VectorXd path_velocity = squared_velocity.cwiseSqrt();
   Eigen::VectorXd time(num_grid);
   time[0] = 0;
   for (Eigen::Index k = 0; k + 1 < num_grid; ++k)
@@ -527,10 +856,9 @@ bool ToppraParameterization::compute(tesseract::command_language::CompositeInstr
     else
       path_acceleration = 0.5 * (interval_acceleration(k - 1) + interval_acceleration(k));
 
-    const Eigen::VectorXd tangent = path->eval_single(grid[k], 1);
-    const Eigen::VectorXd curvature = path->eval_single(grid[k], 2);
-    velocities[i] = tangent * path_velocity[k];
-    accelerations[i] = (curvature * squared_velocity[k]) + (tangent * path_acceleration);
+    const PathSample& sample = problem->grid[static_cast<std::size_t>(k)];
+    velocities[i] = sample.tangent * path_velocity[k];
+    accelerations[i] = (sample.curvature * squared_velocity[k]) + (sample.tangent * path_acceleration);
     times[i] = time[k];
   }
 
@@ -541,6 +869,27 @@ bool ToppraParameterization::compute(tesseract::command_language::CompositeInstr
   }
 
   return true;
+}
+
+}  // namespace
+
+ToppraParameterization::ToppraParameterization(std::string name) : TimeParameterization(std::move(name)) {}
+
+bool ToppraParameterization::compute(tesseract::command_language::CompositeInstruction& composite_instruction,
+                                     const tesseract::environment::Environment& env,
+                                     const tesseract::common::ProfileDictionary& profiles) const
+{
+  return computeWithReport(composite_instruction, env, profiles).success;
+}
+
+ToppraParameterizationReport
+ToppraParameterization::computeWithReport(tesseract::command_language::CompositeInstruction& composite_instruction,
+                                          const tesseract::environment::Environment& env,
+                                          const tesseract::common::ProfileDictionary& profiles) const
+{
+  ToppraParameterizationReport report;
+  report.success = parameterize(composite_instruction, env, profiles, name_, report);
+  return report;
 }
 
 }  // namespace tesseract::time_parameterization

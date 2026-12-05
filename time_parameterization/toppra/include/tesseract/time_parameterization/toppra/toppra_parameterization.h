@@ -24,10 +24,34 @@
 #ifndef TESSERACT_TIME_PARAMETERIZATION_TOPPRA_PARAMETERIZATION_H
 #define TESSERACT_TIME_PARAMETERIZATION_TOPPRA_PARAMETERIZATION_H
 
+#include <tesseract/common/macros.h>
+TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <string>
+TESSERACT_COMMON_IGNORE_WARNINGS_POP
+
 #include <tesseract/time_parameterization/time_parameterization.h>
 
 namespace tesseract::time_parameterization
 {
+/** @brief What the parameterization found, beyond whether it succeeded */
+struct ToppraParameterizationReport
+{
+  /** @brief True if velocity, acceleration and time were written to the waypoints */
+  bool success{ false };
+
+  /**
+   * @brief The largest use of any limit along the motion, checked at and between the points where the solver
+   * enforces the limits: one means a limit is exactly reached
+   */
+  double worst_limit_ratio{ 0 };
+
+  /** @brief The limit that is used most */
+  std::string worst_limit;
+
+  /** @brief How often the limits were tightened and the problem solved again */
+  int tightening_rounds{ 0 };
+};
+
 /**
  * @brief Time-optimal path parameterization by reachability analysis (TOPP-RA), solved with the toppra library
  * @details The waypoints are interpolated with a cubic spline over their cumulative joint-space chord length, and the
@@ -37,6 +61,11 @@ namespace tesseract::time_parameterization
  * The parameterization preserves the path: it writes velocity, acceleration and time to the given waypoints and never
  * moves one. It fails when the interpolating spline strays from the straight segments between the waypoints by more
  * than ToppraCompositeProfile::max_path_deviation, which means the waypoints are too sparse to parameterize as given.
+ *
+ * The solver enforces the limits at grid points along the path. Afterwards every limit is checked along the whole
+ * motion, also between the grid points, against the limits as given. Where one is used beyond
+ * 1 + ToppraCompositeProfile::limit_tolerance, the limits are tightened there and the problem is solved again. If
+ * that does not bring the motion within the limits, the parameterization fails.
  */
 class ToppraParameterization : public TimeParameterization
 {
@@ -51,6 +80,12 @@ public:
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,
                const tesseract::environment::Environment& env,
                const tesseract::common::ProfileDictionary& profiles) const override;
+
+  /** @brief As compute, and reports how far the limits are used along the resulting motion */
+  ToppraParameterizationReport
+  computeWithReport(tesseract::command_language::CompositeInstruction& composite_instruction,
+                    const tesseract::environment::Environment& env,
+                    const tesseract::common::ProfileDictionary& profiles) const;
 };
 
 }  // namespace tesseract::time_parameterization

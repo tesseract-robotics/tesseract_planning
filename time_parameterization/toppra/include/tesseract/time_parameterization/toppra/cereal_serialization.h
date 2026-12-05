@@ -26,6 +26,10 @@ void serialize(Archive& ar, ToppraCompositeProfile& obj)
   ar(cereal::make_nvp("max_path_deviation", obj.max_path_deviation));
   ar(cereal::make_nvp("max_grid_step", obj.max_grid_step));
   ar(cereal::make_nvp("min_angle_change", obj.min_angle_change));
+  ar(cereal::make_nvp("limit_tolerance", obj.limit_tolerance));
+  ar(cereal::make_nvp("verification_samples", obj.verification_samples));
+  ar(cereal::make_nvp("max_tightening_rounds", obj.max_tightening_rounds));
+  ar(cereal::make_nvp("allow_best_effort", obj.allow_best_effort));
 }
 
 template <class Archive>
