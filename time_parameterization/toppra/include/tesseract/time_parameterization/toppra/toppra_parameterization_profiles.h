@@ -1,0 +1,85 @@
+/**
+ * @file toppra_parameterization_profiles.h
+ * @brief Profiles for the toppra time parameterization
+ *
+ * @author Jelle Feringa
+ * @date December 5, 2026
+ *
+ * @copyright Copyright (c) 2026, Jelle Feringa
+ *
+ * @par License
+ * Software License Agreement (Apache License)
+ * @par
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ * @par
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#ifndef TESSERACT_TIME_PARAMETERIZATION_TOPPRA_PARAMETERIZATION_PROFILES_H
+#define TESSERACT_TIME_PARAMETERIZATION_TOPPRA_PARAMETERIZATION_PROFILES_H
+
+#include <tesseract/common/macros.h>
+TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <Eigen/Core>
+TESSERACT_COMMON_IGNORE_WARNINGS_POP
+
+#include <tesseract/common/profile.h>
+
+namespace tesseract::time_parameterization
+{
+struct ToppraCompositeProfile : public tesseract::common::Profile
+{
+  using Ptr = std::shared_ptr<ToppraCompositeProfile>;
+  using ConstPtr = std::shared_ptr<const ToppraCompositeProfile>;
+
+  ToppraCompositeProfile();
+
+  /** @brief Indicate if overriding limits, otherwise manipulator limits will be used. */
+  bool override_limits{ false };
+
+  /** @brief The min/max velocities for each joint */
+  Eigen::MatrixX2d velocity_limits;
+
+  /** @brief The min/max acceleration for each joint */
+  Eigen::MatrixX2d acceleration_limits;
+
+  /** @brief The max velocity scaling factor passed to the solver. Default: 1.0*/
+  double max_velocity_scaling_factor{ 1.0 };
+
+  /** @brief The max acceleration scaling factor passed to the solver. Default: 1.0 */
+  double max_acceleration_scaling_factor{ 1.0 };
+
+  /** @brief The max translational speed of the tool center point (m/s). Not enforced unless positive. Default: 0 */
+  double max_translational_velocity{ 0.0 };
+
+  /** @brief The max rotational speed of the tool center point (rad/s). Not enforced unless positive. Default: 0 */
+  double max_rotational_velocity{ 0.0 };
+
+  /**
+   * @brief The largest distance the interpolating spline may stray from the straight segments between the waypoints,
+   * as the largest joint difference (rad). Beyond it the parameterization fails. Default: 0.01
+   */
+  double max_path_deviation{ 0.01 };
+
+  /**
+   * @brief The largest step between grid points at which the limits are enforced, in joint-space path length (rad).
+   * Every waypoint is a grid point. Default: 0.01
+   */
+  double max_grid_step{ 0.01 };
+
+  /** @brief At least one joint must change by greater than this amount for the point to be added. Default: 1e-6 */
+  double min_angle_change{ 1e-6 };
+
+  bool operator==(const ToppraCompositeProfile& rhs) const;
+  bool operator!=(const ToppraCompositeProfile& rhs) const;
+};
+
+}  // namespace tesseract::time_parameterization
+
+#endif  // TESSERACT_TIME_PARAMETERIZATION_TOPPRA_PARAMETERIZATION_PROFILES_H
