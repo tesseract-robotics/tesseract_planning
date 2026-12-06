@@ -8,7 +8,7 @@ if(NOT WIN32 AND NOT APPLE)
 endif()
 set_target_properties(time_parameterization_toppra PROPERTIES OUTPUT_NAME tesseract_time_parameterization_toppra)
 target_link_libraries(time_parameterization_toppra PUBLIC tesseract::time_parameterization cereal::cereal)
-target_link_libraries(time_parameterization_toppra PRIVATE toppra::toppra)
+target_link_libraries(time_parameterization_toppra PRIVATE toppra::toppra Boost::boost)
 target_include_directories(time_parameterization_toppra PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
                                                                "$<INSTALL_INTERFACE:include>")
 target_compile_options(time_parameterization_toppra PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE})

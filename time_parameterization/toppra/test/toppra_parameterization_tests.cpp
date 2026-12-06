@@ -900,6 +900,43 @@ TEST_F(ToppraParameterizationUnit, limitsAreVerifiedBetweenGridPoints)  // NOLIN
   EXPECT_LE(verified_duration, best_effort_duration * 1.05);
 }
 
+TEST_F(ToppraParameterizationUnit, verificationLocatesPeaksBetweenSamples)  // NOLINT
+{
+  // The curve of limitsAreVerifiedBetweenGridPoints, unverified, so the report gives the largest use as found. A peak
+  // between grid points is located wherever a limit comes close, so one sample per interval finds the same maximum as
+  // sixty-four.
+  auto create = [this]() {
+    CompositeInstruction program;
+    program.setManipulatorInfo(manip_);
+    const int num_points = 60;
+    for (int i = 0; i <= num_points; ++i)
+    {
+      const double u = static_cast<double>(i) / num_points;
+      Eigen::VectorXd position(6);
+      position << 1.5 * u, 0.4 * std::sin(2 * M_PI * u), 0.3 * std::cos(2 * M_PI * u), 0.5 * u * u, -0.3 * u,
+          0.2 * std::sin(4 * M_PI * u);
+      program.push_back(
+          MoveInstruction(StateWaypoint{ joint_ids_, position }, MoveInstructionType::FREESPACE, "profile_name"));
+    }
+    return program;
+  };
+  auto worst = [&](int samples) {
+    auto profile = createProfile(1.0, 2.0);
+    profile->max_grid_step = 1.0;
+    profile->verification_samples = samples;
+    profile->max_tightening_rounds = 0;
+    profile->allow_best_effort = true;
+    CompositeInstruction program = create();
+    EXPECT_TRUE(compute(program, profile));
+    return report_.worst_limit_ratio;
+  };
+
+  const double dense = worst(64);
+  EXPECT_GT(dense, 1.0 + 1e-4);
+  EXPECT_NEAR(worst(1), dense, 1e-6 * dense);
+  EXPECT_NEAR(worst(0), dense, 1e-6 * dense);
+}
+
 TEST_F(ToppraParameterizationUnit, moveProfileSerialization)  // NOLINT
 {
   auto profile = std::make_shared<ToppraMoveProfile>();

@@ -99,7 +99,8 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
 
   /**
    * @brief The number of positions between two neighbouring grid points at which the limits are checked, evenly
-   * spaced. Both grid points are always checked. Default: 3
+   * spaced. Both grid points are always checked. Where a limit comes within 5 % of its value, its maximum between
+   * the neighbouring samples is then located, so a peak between samples is not missed. Default: 3
    */
   int verification_samples{ 3 };
 

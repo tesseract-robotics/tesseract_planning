@@ -29,9 +29,11 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <toppra/constraint/linear_joint_acceleration.hpp>
 #include <toppra/constraint/linear_joint_velocity.hpp>
 #include <toppra/geometric_path.hpp>
+#include <boost/math/tools/minima.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -512,12 +514,21 @@ struct Verification
 };
 
 /**
+ * @brief Use of a limit within this fraction of one, at a sample between grid points, is refined to its maximum
+ * @details Evenly spaced samples can miss a sharp peak between them: on tight turns three samples per interval
+ * underestimated the joint acceleration by up to 0.7 %. The band leaves room for several times that.
+ */
+constexpr double REFINE_BAND = 0.05;
+
+/**
  * @brief Checks every limit along the motion and tightens the limits around the places where one is exceeded
  * @details The solver keeps the limits at the grid points. Between them the squared path velocity is linear and the
  * path acceleration constant, while the path itself curves on, so a limit can be exceeded there by a small amount.
- * Each interval is checked at both ends and at samples in between, against the limits as given. Where a limit is
- * used beyond one plus the tolerance, the limit at the two grid points of the interval is tightened by 1.05 times
- * the excess for the next round.
+ * Each interval is checked at both ends and at evenly spaced samples in between, against the limits as given. Where
+ * the largest sampled use of a limit comes within REFINE_BAND of one, its maximum between the neighbouring samples
+ * is located with Brent's method, so a peak between samples is not missed. Where a limit is used beyond one plus
+ * the tolerance, the limit at the two grid points of the interval is tightened by 1.05 times the excess for the next
+ * round.
  * @return The largest use found, before the tightening
  */
 Verification verifyAndTighten(Problem& problem,
@@ -541,17 +552,45 @@ Verification verifyAndTighten(Problem& problem,
     const double length = end.position - begin.position;
     const double u = (squared_velocity[k + 1] - squared_velocity[k]) / (2.0 * length);
 
-    std::array<double, NUM_LIMITS> interval = limitRatios(problem.limits, begin, squared_velocity[k], u);
-    auto merge = [&interval](const std::array<double, NUM_LIMITS>& ratios) {
-      for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
-        interval[limit] = std::max(interval[limit], ratios[limit]);
+    // The use of every limit at an offset into the interval, where x grows linearly and u is constant
+    const auto ratios_at = [&](double offset) {
+      if (offset <= 0.0)
+        return limitRatios(problem.limits, begin, squared_velocity[k], u);
+      if (offset >= length)
+        return limitRatios(problem.limits, end, squared_velocity[k + 1], u);
+      return limitRatios(
+          problem.limits, samplePath(path, tcp, begin.position + offset), squared_velocity[k] + (2.0 * u * offset), u);
     };
-    merge(limitRatios(problem.limits, end, squared_velocity[k + 1], u));
-    for (int n = 1; n <= samples_per_interval; ++n)
+
+    // Both ends and the evenly spaced samples in between; the largest use of each limit and the sample it is at
+    const int last = samples_per_interval + 1;
+    const double spacing = length / static_cast<double>(last);
+    std::array<double, NUM_LIMITS> interval{};
+    std::array<int, NUM_LIMITS> at{};
+    for (int n = 0; n <= last; ++n)
     {
-      const double offset = length * static_cast<double>(n) / static_cast<double>(samples_per_interval + 1);
-      const PathSample sample = samplePath(path, tcp, begin.position + offset);
-      merge(limitRatios(problem.limits, sample, squared_velocity[k] + (2.0 * u * offset), u));
+      const std::array<double, NUM_LIMITS> ratios = ratios_at(spacing * static_cast<double>(n));
+      for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
+      {
+        if (ratios[limit] > interval[limit])
+        {
+          interval[limit] = ratios[limit];
+          at[limit] = n;
+        }
+      }
+    }
+
+    // Where a limit comes close, locate its maximum between the samples on either side of the largest one
+    for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
+    {
+      if (interval[limit] < 1.0 - REFINE_BAND)
+        continue;
+      const double lower = spacing * static_cast<double>(std::max(at[limit] - 1, 0));
+      const double upper = spacing * static_cast<double>(std::min(at[limit] + 1, last));
+      std::uintmax_t iterations = 32;
+      const auto refined = boost::math::tools::brent_find_minima(
+          [&](double offset) { return -ratios_at(offset)[limit]; }, lower, upper, 24, iterations);
+      interval[limit] = std::max(interval[limit], -refined.second);
     }
 
     for (std::size_t limit = 0; limit < NUM_LIMITS; ++limit)
