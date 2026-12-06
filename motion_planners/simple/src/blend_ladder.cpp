@@ -169,7 +169,8 @@ void markOffendingEdges(BlendLadderState& state,
 
 BlendRungPlan stepBlendLadder(BlendLadderState& state, BlendRung rung, const BlendLadderOptions& options)
 {
-  if (!(options.reduction_factor > 0.0 && options.reduction_factor < 1.0))
+  // Negated so that NaN is rejected too
+  if (!(options.reduction_factor > 0.0 && options.reduction_factor < 1.0))  // NOLINT(readability-simplify-boolean-expr)
     throw std::invalid_argument("stepBlendLadder: the reduction factor must be in (0, 1)");
   if (!(options.minimum_radius > 0.0))
     throw std::invalid_argument("stepBlendLadder: the minimum radius must be positive");

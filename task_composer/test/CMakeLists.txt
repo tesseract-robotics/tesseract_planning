@@ -157,7 +157,7 @@ if(TESSERACT_BUILD_TASK_COMPOSER_PLANNING)
               ${TESSERACT_TCMALLOC_LIB})
     target_compile_definitions(
       tesseract_task_composer_blend_ladder_unit
-      PRIVATE TESSERACT_TASK_COMPOSER_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../config/task_composer_plugins.yaml")
+      PRIVATE TESSERACT_TASK_COMPOSER_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../config/task_composer_toppra_plugins.yaml")
     target_compile_options(tesseract_task_composer_blend_ladder_unit PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE}
                                                                              ${TESSERACT_COMPILE_OPTIONS_PUBLIC})
     target_clang_tidy(tesseract_task_composer_blend_ladder_unit ENABLE ${TESSERACT_ENABLE_CLANG_TIDY})
