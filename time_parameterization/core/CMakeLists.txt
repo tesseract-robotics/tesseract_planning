@@ -1,5 +1,9 @@
-add_library(time_parameterization src/arc_length_events.cpp src/instructions_trajectory.cpp src/time_parameterization.cpp
-                                  src/utils.cpp)
+add_library(
+  time_parameterization
+  src/arc_length_events.cpp
+  src/instructions_trajectory.cpp
+  src/time_parameterization.cpp
+  src/utils.cpp)
 add_library(tesseract::time_parameterization ALIAS time_parameterization)
 set_target_properties(time_parameterization PROPERTIES OUTPUT_NAME tesseract_time_parameterization)
 target_link_libraries(
