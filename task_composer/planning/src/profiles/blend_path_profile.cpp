@@ -64,6 +64,8 @@ BlendPathProfile::BlendPathProfile(const YAML::Node& config,
     throw std::runtime_error("BlendPathProfile: radius must be non-negative");
   if (!(blend_options.max_step > 0.0))
     throw std::runtime_error("BlendPathProfile: max_step must be positive");
+  // Negated so that NaN is rejected too
+  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!(ladder_options.reduction_factor > 0.0 && ladder_options.reduction_factor < 1.0))
     throw std::runtime_error("BlendPathProfile: reduction_factor must be in (0, 1)");
   if (!(ladder_options.minimum_radius > 0.0))
