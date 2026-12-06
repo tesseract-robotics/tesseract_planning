@@ -47,6 +47,12 @@ public:
 
   // Optional
   inline static constexpr char OUTPUT_CONTACT_RESULTS_PORT[] = "contact_results";
+  /**
+   * @brief The indices of the invalid steps, in increasing order, written when the check fails
+   * @details With the profile's default exit condition FIRST only the first invalid step is reported; set
+   * ONE_PER_STEP to get every invalid step.
+   */
+  inline static constexpr char OUTPUT_INVALID_INDICES_PORT[] = "invalid_indices";
 
   using Ptr = std::shared_ptr<ContinuousContactCheckTask>;
   using ConstPtr = std::shared_ptr<const ContinuousContactCheckTask>;

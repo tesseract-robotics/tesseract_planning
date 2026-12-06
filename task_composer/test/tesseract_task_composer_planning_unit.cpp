@@ -2,6 +2,7 @@
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
 #include <memory>
 #include <boost/algorithm/string.hpp>
 #include <tesseract/common/logging.h>
@@ -71,6 +72,11 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/serialization.h>
 
 #include <tesseract/environment/environment.h>
+#include <tesseract/collision/discrete_contact_manager.h>
+#include <tesseract/collision/continuous_contact_manager.h>
+#include <tesseract/kinematics/joint_group.h>
+#include <tesseract/state_solver/state_solver.h>
+#include <tesseract/motion_planners/utils.h>
 
 using namespace tesseract::task_composer;
 using namespace tesseract::command_language;
@@ -190,6 +196,67 @@ protected:
     manip_.tcp_frame = "tool0";
   }
 };
+
+/**
+ * @brief The invalid step indices of a contact check that collects every contact, for comparison with a task's
+ * @param manager The contact manager to check with
+ * @param env The environment
+ * @param manip The manipulator info
+ * @param program The program to check
+ * @param config The collision check config; its exit condition is set to ALL
+ * @param margin The default collision margin
+ */
+template <typename ManagerPtr>
+std::vector<std::size_t> allInvalidStepIndices(const ManagerPtr& manager,
+                                               const tesseract::environment::Environment& env,
+                                               const tesseract::common::ManipulatorInfo& manip,
+                                               const CompositeInstruction& program,
+                                               tesseract::collision::CollisionCheckConfig config,
+                                               double margin)
+{
+  manager->setActiveCollisionObjects(env.getJointGroup(manip.manipulator)->getActiveLinkIds());
+  manager->applyContactManagerConfig(tesseract::collision::ContactManagerConfig(margin));
+  config.exit_condition = tesseract::collision::CollisionCheckExitType::ALL;
+  std::vector<tesseract::collision::ContactResultMap> contacts;
+  const tesseract::collision::ContactTrajectoryResults results =
+      tesseract::motion_planners::contactCheckProgram(contacts, *manager, *env.getStateSolver(), program, config);
+  return tesseract::motion_planners::getInvalidStepIndices(results);
+}
+
+/** @brief Run a contact check task on the example program with a profile of the given margin and relaxation */
+template <typename TaskType>
+std::pair<int, TaskComposerNodeInfo> runContactCheckTask(const tesseract::environment::Environment::Ptr& env,
+                                                         tesseract::collision::CollisionEvaluatorType type,
+                                                         double margin,
+                                                         double margin_relaxation)
+{
+  const std::string name = "TaskComposerContactCheckTaskMarginRelaxationTests";
+  auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  auto profile = std::make_unique<ContactCheckProfile>();
+  profile->contact_manager_config = tesseract::collision::ContactManagerConfig(margin);
+  profile->collision_check_config.type = type;
+  profile->margin_relaxation = margin_relaxation;
+  profiles->addProfile(name, DEFAULT_PROFILE_KEY, std::move(profile));
+
+  auto data = std::make_unique<TaskComposerDataStorage>();
+  data->setData("input_data", test_suite::jointInterpolateExampleProgramABB());
+  data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env));
+  data->setData("profiles", profiles);
+  auto context = std::make_shared<TaskComposerContext>(name, std::move(data));
+  TaskType task(name, "input_data", "environment", "profiles", true);
+  const int result = task.run(*context);
+  auto node_info = context->task_infos->getInfo(task.getUUID());
+  if (!node_info.has_value())
+    throw std::runtime_error("failed");
+  return { result, *node_info };
+}
+
+/** @brief Expect the indices to be strictly increasing */
+void expectStrictlyIncreasing(const std::vector<std::size_t>& indices)
+{
+  EXPECT_TRUE(std::adjacent_find(indices.begin(), indices.end(), [](std::size_t a, std::size_t b) { return a >= b; }) ==
+              indices.end());
+}
 
 TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerContinuousContactCheckTaskTests)  // NOLINT
 {
@@ -348,6 +415,7 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerContinuousContactCheckTask
     auto profile = std::make_unique<ContactCheckProfile>();
     profile->contact_manager_config = tesseract::collision::ContactManagerConfig(1.5);
     profile->collision_check_config.type = tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS;
+    profile->collision_check_config.exit_condition = tesseract::collision::CollisionCheckExitType::ONE_PER_STEP;
     profiles->addProfile("TaskComposerContinuousContactCheckTaskTests", DEFAULT_PROFILE_KEY, std::move(profile));
 
     auto data = std::make_unique<TaskComposerDataStorage>();
@@ -373,6 +441,20 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerContinuousContactCheckTask
                   .as<std::vector<tesseract::collision::ContactResultMap>>()
                   .empty(),
               false);
+
+    // With ONE_PER_STEP every invalid step is reported, in order, the same as a check that collects every contact
+    const auto invalid_indices = node_info->data_storage.getData("invalid_indices").as<std::vector<std::size_t>>();
+    EXPECT_FALSE(invalid_indices.empty());
+    expectStrictlyIncreasing(invalid_indices);
+    tesseract::collision::CollisionCheckConfig check_config = ContactCheckProfile().collision_check_config;
+    check_config.type = tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS;
+    EXPECT_EQ(invalid_indices,
+              allInvalidStepIndices(env_->getContinuousContactManager(),
+                                    *env_,
+                                    manip_,
+                                    test_suite::jointInterpolateExampleProgramABB(),
+                                    check_config,
+                                    1.5));
     EXPECT_EQ(context->isAborted(), false);
     EXPECT_EQ(context->isSuccessful(), true);
     EXPECT_TRUE(context->task_infos->getAbortingNode().is_nil());
@@ -538,6 +620,7 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerDiscreteContactCheckTaskTe
     auto profile = std::make_unique<ContactCheckProfile>();
     profile->contact_manager_config = tesseract::collision::ContactManagerConfig(1.5);
     profile->collision_check_config.type = tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE;
+    profile->collision_check_config.exit_condition = tesseract::collision::CollisionCheckExitType::ONE_PER_STEP;
     profiles->addProfile("TaskComposerDiscreteContactCheckTaskTests", DEFAULT_PROFILE_KEY, std::move(profile));
 
     auto data = std::make_unique<TaskComposerDataStorage>();
@@ -562,6 +645,20 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerDiscreteContactCheckTaskTe
                   .as<std::vector<tesseract::collision::ContactResultMap>>()
                   .empty(),
               false);
+
+    // With ONE_PER_STEP every invalid step is reported, in order, the same as a check that collects every contact
+    const auto invalid_indices = node_info->data_storage.getData("invalid_indices").as<std::vector<std::size_t>>();
+    EXPECT_FALSE(invalid_indices.empty());
+    expectStrictlyIncreasing(invalid_indices);
+    tesseract::collision::CollisionCheckConfig check_config = ContactCheckProfile().collision_check_config;
+    check_config.type = tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE;
+    EXPECT_EQ(invalid_indices,
+              allInvalidStepIndices(env_->getDiscreteContactManager(),
+                                    *env_,
+                                    manip_,
+                                    test_suite::jointInterpolateExampleProgramABB(),
+                                    check_config,
+                                    1.5));
     EXPECT_EQ(context->isAborted(), false);
     EXPECT_EQ(context->isSuccessful(), true);
     EXPECT_TRUE(context->task_infos->getAbortingNode().is_nil());
@@ -4630,6 +4727,47 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerContactCheckProfileTest)  
     EXPECT_EQ(profile.contact_manager_config.default_margin, 0);
     EXPECT_EQ(profile.collision_check_config.type, tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE);
     EXPECT_NEAR(profile.collision_check_config.longest_valid_segment_length, 0.05, 1e-6);
+    EXPECT_EQ(profile.collision_check_config.exit_condition, tesseract::collision::CollisionCheckExitType::FIRST);
+    EXPECT_EQ(profile.margin_relaxation, 0);
+  }
+
+  {  // Margin relaxation and exit condition from yaml
+    const std::string yaml_string = R"(config:
+                                         collision_check_config:
+                                           type: LVS_CONTINUOUS
+                                         margin_relaxation: 0.005)";
+
+    YAML::Node config = YAML::Load(yaml_string);
+    tesseract::common::ProfilePluginFactory plugin_factory;
+    ContactCheckProfile profile(config["config"], plugin_factory);
+
+    EXPECT_EQ(profile.collision_check_config.type, tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS);
+    EXPECT_EQ(profile.collision_check_config.exit_condition, tesseract::collision::CollisionCheckExitType::FIRST);
+    EXPECT_NEAR(profile.margin_relaxation, 0.005, 1e-12);
+    EXPECT_NE(profile, ContactCheckProfile());
+
+    tesseract::common::testSerialization<ContactCheckProfile>(profile, "TaskComposerContactCheckProfileTest");
+  }
+
+  {  // The exit condition from yaml
+    const std::string yaml_string = R"(config:
+                                         collision_check_config:
+                                           exit_condition: ONE_PER_STEP)";
+
+    YAML::Node config = YAML::Load(yaml_string);
+    tesseract::common::ProfilePluginFactory plugin_factory;
+    ContactCheckProfile profile(config["config"], plugin_factory);
+    EXPECT_EQ(profile.collision_check_config.exit_condition,
+              tesseract::collision::CollisionCheckExitType::ONE_PER_STEP);
+  }
+
+  {  // A negative margin relaxation is rejected
+    const std::string yaml_string = R"(config:
+                                         margin_relaxation: -0.005)";
+
+    YAML::Node config = YAML::Load(yaml_string);
+    tesseract::common::ProfilePluginFactory plugin_factory;
+    EXPECT_ANY_THROW(ContactCheckProfile(config["config"], plugin_factory));  // NOLINT
   }
 
   {  // Constructor
@@ -4659,6 +4797,48 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerContactCheckProfileTest)  
     EXPECT_EQ(profile.contact_manager_config.default_margin, 0);
     EXPECT_EQ(profile.collision_check_config.type, tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE);
     EXPECT_NEAR(profile.collision_check_config.longest_valid_segment_length, 0.05, 1e-6);
+  }
+}
+
+TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerContactCheckTaskMarginRelaxationTests)  // NOLINT
+{
+  using tesseract::collision::CollisionEvaluatorType;
+
+  {  // Discrete: no relaxation fails at margin 1.5, a relaxation of 1.5 validates at margin 0 and passes
+    auto [result, info] =
+        runContactCheckTask<DiscreteContactCheckTask>(env_, CollisionEvaluatorType::LVS_DISCRETE, 1.5, 0);
+    EXPECT_EQ(result, 0);
+    // The default exit condition FIRST reports the first invalid step only
+    EXPECT_EQ(info.data_storage.getData("invalid_indices").as<std::vector<std::size_t>>().size(), 1);
+
+    std::tie(result, info) =
+        runContactCheckTask<DiscreteContactCheckTask>(env_, CollisionEvaluatorType::LVS_DISCRETE, 1.5, 1.5);
+    EXPECT_EQ(result, 1);
+    EXPECT_EQ(info.color, "green");
+    EXPECT_FALSE(info.data_storage.hasKey("invalid_indices"));
+
+    std::tie(result, info) =
+        runContactCheckTask<DiscreteContactCheckTask>(env_, CollisionEvaluatorType::LVS_DISCRETE, 1.5, -0.1);
+    EXPECT_EQ(result, 0);
+    EXPECT_NE(info.status_message.find("margin_relaxation"), std::string::npos);
+  }
+
+  {  // Continuous
+    auto [result, info] =
+        runContactCheckTask<ContinuousContactCheckTask>(env_, CollisionEvaluatorType::LVS_CONTINUOUS, 1.5, 0);
+    EXPECT_EQ(result, 0);
+    EXPECT_FALSE(info.data_storage.getData("invalid_indices").as<std::vector<std::size_t>>().empty());
+
+    std::tie(result, info) =
+        runContactCheckTask<ContinuousContactCheckTask>(env_, CollisionEvaluatorType::LVS_CONTINUOUS, 1.5, 1.5);
+    EXPECT_EQ(result, 1);
+    EXPECT_EQ(info.color, "green");
+    EXPECT_FALSE(info.data_storage.hasKey("invalid_indices"));
+
+    std::tie(result, info) =
+        runContactCheckTask<ContinuousContactCheckTask>(env_, CollisionEvaluatorType::LVS_CONTINUOUS, 1.5, -0.1);
+    EXPECT_EQ(result, 0);
+    EXPECT_NE(info.status_message.find("margin_relaxation"), std::string::npos);
   }
 }
 
