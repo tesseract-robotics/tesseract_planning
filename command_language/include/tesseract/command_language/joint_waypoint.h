@@ -103,7 +103,7 @@ private:
   /** @brief Joint distance above position that is allowed. Each element should be >= 0 */
   Eigen::VectorXd upper_tolerance_;
   /** @brief Indicates if it is constrained joint state */
-  bool is_constrained_{ false };
+  bool is_constrained_{ true };
 
   bool equals(const JointWaypointInterface& other) const override final;
 
