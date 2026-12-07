@@ -59,7 +59,7 @@ void runJointWaypointTest()
       EXPECT_TRUE(wp.getPosition().rows() == 0);
       EXPECT_TRUE(std::as_const(wp).getUpperTolerance().rows() == 0);
       EXPECT_TRUE(std::as_const(wp).getLowerTolerance().rows() == 0);
-      EXPECT_FALSE(wp.isConstrained());
+      EXPECT_TRUE(wp.isConstrained());
     }
     {
       std::vector<tesseract::common::JointId> joint_ids{ "j1", "j2", "j3" };
@@ -111,6 +111,8 @@ void runJointWaypointTest()
 
   {  // Test is constrained
     JointWaypointPoly wp{ T() };
+    EXPECT_TRUE(wp.isConstrained());
+    wp.setIsConstrained(false);
     EXPECT_FALSE(wp.isConstrained());
     wp.setIsConstrained(true);
     EXPECT_TRUE(wp.isConstrained());

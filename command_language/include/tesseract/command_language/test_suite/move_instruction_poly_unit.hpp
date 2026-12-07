@@ -554,6 +554,7 @@ void runMoveInstructionSettersTest()
 
   JointWaypointPoly cjwp = instr.createJointWaypoint();
   EXPECT_TRUE(cjwp.getType() == jwp.getType());
+  EXPECT_TRUE(cjwp.isConstrained());
 
   CartesianWaypointPoly ccwp = instr.createCartesianWaypoint();
   EXPECT_TRUE(ccwp.getType() == cwp.getType());
