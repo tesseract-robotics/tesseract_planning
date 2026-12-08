@@ -75,4 +75,35 @@ bool TimeOptimalTrajectoryGenerationCompositeProfile::operator!=(
   return !operator==(rhs);
 }
 
+TimeOptimalTrajectoryGenerationMoveProfile::TimeOptimalTrajectoryGenerationMoveProfile()
+  : Profile(createKey<TimeOptimalTrajectoryGenerationMoveProfile>())
+{
+}
+
+TimeOptimalTrajectoryGenerationMoveProfile::TimeOptimalTrajectoryGenerationMoveProfile(
+    double max_velocity_scaling_factor,
+    double max_acceleration_scaling_factor)
+  : Profile(createKey<TimeOptimalTrajectoryGenerationMoveProfile>())
+  , max_velocity_scaling_factor(max_velocity_scaling_factor)
+  , max_acceleration_scaling_factor(max_acceleration_scaling_factor)
+{
+}
+
+bool TimeOptimalTrajectoryGenerationMoveProfile::operator==(const TimeOptimalTrajectoryGenerationMoveProfile& rhs) const
+{
+  static auto max_diff = static_cast<double>(std::numeric_limits<float>::epsilon());
+
+  bool equal = true;
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_velocity_scaling_factor, rhs.max_velocity_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
+  return equal;
+}
+
+bool TimeOptimalTrajectoryGenerationMoveProfile::operator!=(const TimeOptimalTrajectoryGenerationMoveProfile& rhs) const
+{
+  return !operator==(rhs);
+}
+
 }  // namespace tesseract::time_parameterization

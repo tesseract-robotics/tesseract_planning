@@ -59,10 +59,18 @@ struct TimeOptimalTrajectoryGenerationCompositeProfile : public tesseract::commo
    */
   Eigen::MatrixX2d acceleration_limits;
 
-  /** @brief The max velocity scaling factor passed to the solver. Default: 1.0*/
+  /**
+   * @brief The max velocity scaling factor passed to the solver. Must be in (0, 1]. Default: 1.0
+   * @details The factor of the motion into each waypoint whose move selects no
+   * TimeOptimalTrajectoryGenerationMoveProfile; merged waypoints combine factors as that profile details
+   */
   double max_velocity_scaling_factor{ 1.0 };
 
-  /** @brief The max acceleration scaling factor passed to the solver. Default: 1.0 */
+  /**
+   * @brief The max acceleration scaling factor passed to the solver. Must be in (0, 1]. Default: 1.0
+   * @details The factor of the motion into each waypoint whose move selects no
+   * TimeOptimalTrajectoryGenerationMoveProfile; merged waypoints combine factors as that profile details
+   */
   double max_acceleration_scaling_factor{ 1.0 };
 
   /**
@@ -86,21 +94,23 @@ struct TimeOptimalTrajectoryGenerationCompositeProfile : public tesseract::commo
 
   /**
    * @brief Start at the first waypoint's velocity instead of at rest
-   * @details The velocity must be within the scaled velocity limits and point forward along the path's first segment:
-   * its part across it at most 1e-9 plus 1e-3 times its part along it. The motion starts at the part along it, capped
-   * where it would exceed a joint's limit along the segment, and that is written back to the first waypoint. compute
-   * fails otherwise, as it does when the path leaves no room to slow down. A zero or empty velocity starts at rest; one
-   * measured at rest must be zeroed, as any other must point along the path. Default: false
+   * @details The velocity must be within the velocity limits scaled by the first motion's factors, a move profile's
+   * where one applies, and point forward along the path's first segment: its part across it at most 1e-9 plus 1e-3
+   * times its part along it. The motion starts at the part along it, capped where it would exceed a joint's limit along
+   * the segment, and that is written back to the first waypoint. compute fails otherwise, as it does when the path
+   * leaves no room to slow down. A zero or empty velocity starts at rest; one measured at rest must be zeroed, as any
+   * other must point along the path. Default: false
    */
   bool use_start_velocity{ false };
 
   /**
    * @brief End at the last waypoint's velocity instead of at rest
-   * @details The velocity must be within the scaled velocity limits and point forward along the path's last segment:
-   * its part across it at most 1e-9 plus 1e-3 times its part along it. The motion ends at the part along it, capped
-   * where it would exceed a joint's limit along the segment, and that is written to the last waypoint kept. compute
-   * fails otherwise, as it does when the end velocity is out of reach. A zero or empty velocity ends at rest; one
-   * measured at rest must be zeroed, as any other must point along the path. Default: false
+   * @details The velocity must be within the velocity limits scaled by the last motion's factors, a move profile's
+   * where one applies, and point forward along the path's last segment: its part across it at most 1e-9 plus 1e-3 times
+   * its part along it. The motion ends at the part along it, capped where it would exceed a joint's limit along the
+   * segment, and that is written to the last waypoint kept. compute fails otherwise, as it does when the end velocity
+   * is out of reach. A zero or empty velocity ends at rest; one measured at rest must be zeroed, as any other must
+   * point along the path. Default: false
    */
   bool use_end_velocity{ false };
 
@@ -125,6 +135,42 @@ struct TimeOptimalTrajectoryGenerationCompositeProfile : public tesseract::commo
 
   bool operator==(const TimeOptimalTrajectoryGenerationCompositeProfile& rhs) const;
   bool operator!=(const TimeOptimalTrajectoryGenerationCompositeProfile& rhs) const;
+};
+
+/**
+ * @brief Scaling factors for the motion into one move's waypoint
+ * @details The factors replace the composite profile's factors for that motion; they do not multiply them.
+ * A blended corner's waypoint lies at the blend's middle: the half before it takes the factors of the move into the
+ * waypoint, the half after it the next move's. A path point that stands for several merged waypoints takes the lowest
+ * factors of the moves merged into it. Everything else stays program-wide in the composite profile.
+ *
+ * The profile is selected by the move's profile name in this planner's namespace. A move's profile name is shared
+ * with other planners, so a profile override for this planner's namespace selects the profile without changing the
+ * profiles other planners use. A profile is looked up by that name only: registered under DEFAULT, it applies to the
+ * moves whose profile name is DEFAULT, which a move has unless it is given another. A move whose profile name has no
+ * move profile registered under it takes the composite profile's factors. The program's first move has no motion into
+ * its waypoint, so its profile scales nothing, but its factors must still be in (0, 1].
+ *
+ * Differs from the move profile of the iterative spline parameterization, which applies at the move's waypoint
+ * rather than to the motion into it.
+ */
+struct TimeOptimalTrajectoryGenerationMoveProfile : public tesseract::common::Profile
+{
+  using Ptr = std::shared_ptr<TimeOptimalTrajectoryGenerationMoveProfile>;
+  using ConstPtr = std::shared_ptr<const TimeOptimalTrajectoryGenerationMoveProfile>;
+
+  TimeOptimalTrajectoryGenerationMoveProfile();
+  TimeOptimalTrajectoryGenerationMoveProfile(double max_velocity_scaling_factor,
+                                             double max_acceleration_scaling_factor);
+
+  /** @brief Scales the velocity limits for the motion into the move's waypoint. Must be in (0, 1]. Default: 1 */
+  double max_velocity_scaling_factor{ 1.0 };
+
+  /** @brief Scales the acceleration limits for the motion into the move's waypoint. Must be in (0, 1]. Default: 1 */
+  double max_acceleration_scaling_factor{ 1.0 };
+
+  bool operator==(const TimeOptimalTrajectoryGenerationMoveProfile& rhs) const;
+  bool operator!=(const TimeOptimalTrajectoryGenerationMoveProfile& rhs) const;
 };
 }  // namespace tesseract::time_parameterization
 

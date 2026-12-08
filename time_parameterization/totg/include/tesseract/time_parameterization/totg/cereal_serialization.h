@@ -27,6 +27,14 @@ void serialize(Archive& ar, TimeOptimalTrajectoryGenerationCompositeProfile& obj
   ar(cereal::make_nvp("upsample_num_waypoints", obj.upsample_num_waypoints));
 }
 
+template <class Archive>
+void serialize(Archive& ar, TimeOptimalTrajectoryGenerationMoveProfile& obj)
+{
+  ar(cereal::base_class<tesseract::common::Profile>(&obj));
+  ar(cereal::make_nvp("max_velocity_scaling_factor", obj.max_velocity_scaling_factor));
+  ar(cereal::make_nvp("max_acceleration_scaling_factor", obj.max_acceleration_scaling_factor));
+}
+
 }  // namespace tesseract::time_parameterization
 
 // On Windows and macOS the cereal polymorphic-type registration must be in the header,
