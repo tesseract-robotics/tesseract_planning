@@ -275,7 +275,7 @@ class LinearPathSegment : public PathSegment
 {
 public:
   LinearPathSegment(const Eigen::VectorXd& start, const Eigen::VectorXd& end)
-    : PathSegment((end - start).norm()), end_(end), start_(start)
+    : PathSegment((end - start).norm()), end_(end), start_(start), tangent_((end_ - start_) / length_)
   {
   }
 
@@ -286,9 +286,9 @@ public:
     return (1.0 - s) * start_ + s * end_;
   }
 
-  Eigen::VectorXd getTangent(double /* s */) const override { return (end_ - start_) / length_; }
+  void getTangent(double /* s */, Eigen::VectorXd& tangent) const override { tangent = tangent_; }
 
-  Eigen::VectorXd getCurvature(double /* s */) const override { return Eigen::VectorXd::Zero(start_.size()); }
+  void getCurvature(double /* s */, Eigen::VectorXd& curvature) const override { curvature.setZero(start_.size()); }
 
   std::list<double> getSwitchingPoints() const override { return {}; }
 
@@ -297,6 +297,7 @@ public:
 private:
   Eigen::VectorXd end_;
   Eigen::VectorXd start_;
+  Eigen::VectorXd tangent_;
 };
 
 class CircularPathSegment : public PathSegment
@@ -363,16 +364,16 @@ public:
     return center + radius * (x * cos(angle) + y * sin(angle));
   }
 
-  Eigen::VectorXd getTangent(double s) const override
+  void getTangent(double s, Eigen::VectorXd& tangent) const override
   {
     const double angle = s / radius;
-    return -x * sin(angle) + y * cos(angle);
+    tangent = -x * sin(angle) + y * cos(angle);
   }
 
-  Eigen::VectorXd getCurvature(double s) const override
+  void getCurvature(double s, Eigen::VectorXd& curvature) const override
   {
     const double angle = s / radius;
-    return (-1.0 / radius) * (x * cos(angle) + y * sin(angle));
+    curvature = (-1.0 / radius) * (x * cos(angle) + y * sin(angle));
   }
 
   std::list<double> getSwitchingPoints() const override
@@ -539,14 +540,28 @@ Eigen::VectorXd Path::getConfig(double s) const
 
 Eigen::VectorXd Path::getTangent(double s) const
 {
-  const PathSegment* path_segment = getPathSegment(s);
-  return path_segment->getTangent(s);
+  Eigen::VectorXd tangent;
+  getTangent(s, tangent);
+  return tangent;
 }
 
 Eigen::VectorXd Path::getCurvature(double s) const
 {
+  Eigen::VectorXd curvature;
+  getCurvature(s, curvature);
+  return curvature;
+}
+
+void Path::getTangent(double s, Eigen::VectorXd& tangent) const
+{
   const PathSegment* path_segment = getPathSegment(s);
-  return path_segment->getCurvature(s);
+  path_segment->getTangent(s, tangent);
+}
+
+void Path::getCurvature(double s, Eigen::VectorXd& curvature) const
+{
+  const PathSegment* path_segment = getPathSegment(s);
+  path_segment->getCurvature(s, curvature);
 }
 
 double Path::getNextSwitchingPoint(double s, bool& discontinuity) const
@@ -1007,8 +1022,10 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
 
 double Trajectory::getMinMaxPathAcceleration(double path_position, double path_velocity, bool max)
 {
-  Eigen::VectorXd config_deriv = path_.getTangent(path_position);
-  Eigen::VectorXd config_deriv2 = path_.getCurvature(path_position);
+  path_.getTangent(path_position, tangent_buffer_);
+  path_.getCurvature(path_position, curvature_buffer_);
+  const Eigen::VectorXd& config_deriv = tangent_buffer_;
+  const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   double factor = max ? 1.0 : -1.0;
   double max_path_acceleration = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
@@ -1032,8 +1049,10 @@ double Trajectory::getMinMaxPhaseSlope(double path_position, double path_velocit
 double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 {
   double max_path_velocity = std::numeric_limits<double>::infinity();
-  const Eigen::VectorXd config_deriv = path_.getTangent(path_pos);
-  const Eigen::VectorXd config_deriv2 = path_.getCurvature(path_pos);
+  path_.getTangent(path_pos, tangent_buffer_);
+  path_.getCurvature(path_pos, curvature_buffer_);
+  const Eigen::VectorXd& config_deriv = tangent_buffer_;
+  const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
     if (config_deriv[i] != 0.0)
@@ -1063,7 +1082,8 @@ double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 
 double Trajectory::getVelocityMaxPathVelocity(double path_pos) const
 {
-  const Eigen::VectorXd tangent = path_.getTangent(path_pos);
+  path_.getTangent(path_pos, tangent_buffer_);
+  const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
@@ -1080,7 +1100,8 @@ double Trajectory::getAccelerationMaxPathVelocityDeriv(double path_pos)
 
 double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
 {
-  const Eigen::VectorXd tangent = path_.getTangent(path_pos);
+  path_.getTangent(path_pos, tangent_buffer_);
+  const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   unsigned int active_constraint{ 0 };
   for (unsigned int i = 0; i < joint_num_; ++i)
@@ -1092,7 +1113,8 @@ double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
       active_constraint = i;
     }
   }
-  return -(max_velocity_[active_constraint] * path_.getCurvature(path_pos)[active_constraint]) /
+  path_.getCurvature(path_pos, curvature_buffer_);
+  return -(max_velocity_[active_constraint] * curvature_buffer_[active_constraint]) /
          (tangent[active_constraint] * std::abs(tangent[active_constraint]));
 }
 
@@ -1245,13 +1267,20 @@ Eigen::VectorXd Trajectory::getPosition(const PathData& data) const { return pat
 
 Eigen::VectorXd Trajectory::getVelocity(const PathData& data) const
 {
-  return path_.getTangent(data.path_pos) * data.path_vel;
+  Eigen::VectorXd velocity;
+  path_.getTangent(data.path_pos, velocity);
+  velocity *= data.path_vel;
+  return velocity;
 }
 
 Eigen::VectorXd Trajectory::getAcceleration(const PathData& data) const
 {
-  Eigen::VectorXd path_acc =
-      (path_.getTangent(data.path_pos) * data.path_vel - path_.getTangent(data.prev_path_pos) * data.prev_path_vel);
+  Eigen::VectorXd path_acc;
+  path_.getTangent(data.path_pos, path_acc);
+  path_acc *= data.path_vel;
+  Eigen::VectorXd prev_tangent;
+  path_.getTangent(data.prev_path_pos, prev_tangent);
+  path_acc -= prev_tangent * data.prev_path_vel;
   double time_step = data.time - data.prev_time;
   if (time_step > 0.0)
     path_acc /= time_step;

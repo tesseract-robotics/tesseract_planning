@@ -79,8 +79,10 @@ public:
 
   double getLength() const { return length_; }
   virtual Eigen::VectorXd getConfig(double s) const = 0;
-  virtual Eigen::VectorXd getTangent(double s) const = 0;
-  virtual Eigen::VectorXd getCurvature(double s) const = 0;
+  /** @brief Write the tangent at s into tangent, resizing it to the path's dimension */
+  virtual void getTangent(double s, Eigen::VectorXd& tangent) const = 0;
+  /** @brief Write the curvature at s into curvature, resizing it to the path's dimension */
+  virtual void getCurvature(double s, Eigen::VectorXd& curvature) const = 0;
   virtual std::list<double> getSwitchingPoints() const = 0;
   virtual std::unique_ptr<PathSegment> clone() const = 0;
 
@@ -118,6 +120,10 @@ public:
   Eigen::VectorXd getConfig(double s) const;
   Eigen::VectorXd getTangent(double s) const;
   Eigen::VectorXd getCurvature(double s) const;
+  /** @brief Write the tangent at s into tangent, resizing it to the path's dimension */
+  void getTangent(double s, Eigen::VectorXd& tangent) const;
+  /** @brief Write the curvature at s into curvature, resizing it to the path's dimension */
+  void getCurvature(double s, Eigen::VectorXd& curvature) const;
   double getNextSwitchingPoint(double s, bool& discontinuity) const;
   const std::list<std::pair<double, bool>>& getSwitchingPoints() const&;
   /** @brief A copy, so that it outlives the temporary path */
@@ -270,6 +276,13 @@ private:
     std::list<TrajectoryStep>::const_iterator path_pos_segment;
   };
   mutable LookupCache lookup_;
+
+  /**
+   * @brief The limit evaluations' tangent and curvature, reused so that an evaluation allocates nothing
+   * @details Every limit evaluation overwrites both, so the evaluations are not reentrant
+   */
+  mutable Eigen::VectorXd tangent_buffer_;
+  mutable Eigen::VectorXd curvature_buffer_;
 };
 }  // namespace totg
 }  // namespace tesseract::time_parameterization

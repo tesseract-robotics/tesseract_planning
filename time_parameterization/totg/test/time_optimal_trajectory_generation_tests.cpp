@@ -838,6 +838,16 @@ std::vector<double> alternateEnds(std::vector<double> values)
   return out;
 }
 
+/** @brief The path's ends, switching points and mapping points */
+std::vector<double> pathBoundaries(const Path& path)
+{
+  std::vector<double> boundaries{ 0.0, path.getLength() };
+  for (const auto& switching_point : path.getSwitchingPoints())
+    boundaries.push_back(switching_point.first);
+  boundaries.insert(boundaries.end(), path.getMapping().begin(), path.getMapping().end());
+  return boundaries;
+}
+
 // The first three waypoints are collinear, so the path has no blend at the second, and two lines meet there
 const std::list<Eigen::VectorXd> cursor_waypoints{ Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(1, 0, 0),
                                                    Eigen::Vector3d(2, 0, 0), Eigen::Vector3d(2, 1, 0),
@@ -849,13 +859,7 @@ const Eigen::Vector3d cursor_max_acceleration(1, 2, 3);
 TEST_F(TimeOptimalTrajectoryGenerationUnit, pathLookupsInAnyOrderMatchAFreshPath)  // NOLINT
 {
   const Path path(cursor_waypoints, 0.1);
-  std::vector<double> boundaries{ 0.0, path.getLength() };
-  for (const auto& switching_point : path.getSwitchingPoints())
-    boundaries.push_back(switching_point.first);
-  for (double s : path.getMapping())
-    boundaries.push_back(s);
-
-  for (double s : alternateEnds(withNeighbours(boundaries)))
+  for (double s : alternateEnds(withNeighbours(pathBoundaries(path))))
   {
     const Path fresh(cursor_waypoints, 0.1);
     expectSameBits(path.getConfig(s), fresh.getConfig(s));
@@ -876,6 +880,56 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, pathLookupsInAnyOrderMatchAFreshPath
   path.getConfig(path.getLength());
   const double nan = std::numeric_limits<double>::quiet_NaN();
   expectSameBits(path.getTangent(nan), Path(cursor_waypoints, 0.1).getTangent(nan));
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, outParameterAccessorsOverwriteStaleBuffers)  // NOLINT
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Path path(cursor_waypoints, 0.1);
+  // Of the wrong size and NaN at first, then holding the previous query's result
+  Eigen::VectorXd tangent = Eigen::VectorXd::Constant(7, nan);
+  Eigen::VectorXd curvature = Eigen::VectorXd::Constant(7, nan);
+  for (double s : alternateEnds(withNeighbours(pathBoundaries(path))))
+  {
+    path.getTangent(s, tangent);
+    expectSameBits(tangent, path.getTangent(s));
+    path.getCurvature(s, curvature);
+    expectSameBits(curvature, path.getCurvature(s));
+  }
+
+  const Eigen::VectorXd start = Eigen::Vector3d(0.1, -2.0, 3.0);
+  const Eigen::VectorXd end = Eigen::Vector3d(1.7, 0.4, -0.3);
+  const Path line(std::list<Eigen::VectorXd>{ start, end }, 0.1);
+  const Eigen::VectorXd expected_tangent = (end - start) / (end - start).norm();
+  tangent = Eigen::VectorXd::Constant(2, nan);
+  curvature = Eigen::VectorXd::Constant(2, nan);
+  for (double s : alternateEnds(withNeighbours({ 0.0, 0.5 * line.getLength(), line.getLength() })))
+  {
+    line.getTangent(s, tangent);
+    expectSameBits(tangent, expected_tangent);
+    expectSameBits(tangent, line.getTangent(s));
+    line.getCurvature(s, curvature);
+    expectSameBits(curvature, Eigen::VectorXd::Zero(3));
+    expectSameBits(curvature, line.getCurvature(s));
+  }
+
+  // The blend at a right angle leaves each line max_deviation * sin(pi / 4) / (1 - cos(pi / 4)) from the corner, less
+  // than either half line, and its radius is that distance, as tan(pi / 4) is 1. At its middle the tangent bisects the
+  // two lines, and the curvature points to the centre with magnitude 1 / radius
+  const double max_deviation = 0.1;
+  const double radius = max_deviation * std::sin(0.25 * M_PI) / (1.0 - std::cos(0.25 * M_PI));
+  const Path corner(std::list<Eigen::VectorXd>{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) },
+                    max_deviation);
+  const double middle = (1.0 - radius) + (0.25 * M_PI * radius);
+  tangent = Eigen::VectorXd::Constant(7, nan);
+  curvature = Eigen::VectorXd::Constant(7, nan);
+  corner.getTangent(middle, tangent);
+  ASSERT_EQ(tangent.size(), 2);
+  EXPECT_LT((tangent - Eigen::Vector2d(std::sqrt(0.5), std::sqrt(0.5))).norm(), 1e-12) << tangent.transpose();
+  corner.getCurvature(middle, curvature);
+  ASSERT_EQ(curvature.size(), 2);
+  EXPECT_LT((curvature - Eigen::Vector2d(-std::sqrt(0.5), std::sqrt(0.5)) / radius).norm(), 1e-12)
+      << curvature.transpose();
 }
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, trajectoryLookupsInAnyOrderMatchAFreshTrajectory)  // NOLINT
