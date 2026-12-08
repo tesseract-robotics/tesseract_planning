@@ -162,7 +162,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, test2)  // NOLINT
 
   Trajectory trajectory(Path(waypoints, 100.0), max_velocities, max_accelerations, 10.0);
   EXPECT_TRUE(trajectory.isValid());
-  EXPECT_DOUBLE_EQ(1922.1436537997095, trajectory.getDuration());
+  EXPECT_DOUBLE_EQ(1922.1436555559742, trajectory.getDuration());
 
   // Test start matches
   PathData path_data = trajectory.getPathData(0);
@@ -1836,6 +1836,33 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, velocitySwitchingPointNearAJoinStays
   const Eigen::Vector2d max_velocity(0.86575111890115708, 0.66015347993536211);
   const Eigen::Vector2d max_acceleration(1.3209732291170391, 0.98389769336924671);
   expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.1 } });
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, forwardPassResumesFromTheLimitCurve)  // NOLINT
+{
+  // Random waypoints whose forward pass, at maximum acceleration, steps over the acceleration limit curve where the
+  // curve is a trajectory source: the pass goes on from where it meets the curve, at the maximum acceleration there, so
+  // the step after it stays within the joint limits
+  std::vector<Program> programs(3);
+  programs[0].waypoints.resize(5, 2);
+  programs[0].waypoints << 0, 0, -0.10980900312173084, 0.12921521884355416, -0.46425537607599421, -0.058102480488199465,
+      -0.13452936152184547, 0.16480394779416821, -0.34854167158984395, 0.52387798484645132;
+  programs[0].max_velocity = Eigen::Vector2d(1.4501509567057571, 0.71638431631216781);
+  programs[0].max_acceleration = Eigen::Vector2d(1.2779153826778802, 0.64177699985908221);
+  programs[1].waypoints.resize(8, 2);
+  programs[1].waypoints << 0, 0, 0.31873937887875314, -0.067088614078083891, -0.050478232389870537,
+      -0.14236547044146933, -0.095055134797153079, -0.42200483357440399, 0.25023462766391824, -0.27687719669736277,
+      0.39047993367279155, -0.5901762116020437, 0.48334872494245695, -0.92194461326151944, 0.69184396076842436,
+      -0.57587448849224043;
+  programs[1].max_velocity = Eigen::Vector2d(0.79273718477203303, 1.3645328495328053);
+  programs[1].max_acceleration = Eigen::Vector2d(0.67597261489283156, 1.3504452764157211);
+  programs[2].waypoints.resize(8, 2);
+  programs[2].waypoints << 0, 0, 0.32284073023068338, 0.014948651937841629, 0.30831576035604624, -0.20510791245988383,
+      0.072823210642827485, -0.58215076273145971, 0.39640388932966014, -0.21949932926429772, 0.054335459058948599,
+      -0.43673133303061246, 0.25311519224786749, -0.2522919437838666, 0.13250164349099702, 0.086316444718103735;
+  programs[2].max_velocity = Eigen::Vector2d(1.4902996978541942, 0.89353823821651934);
+  programs[2].max_acceleration = Eigen::Vector2d(0.51169207862795196, 1.0204567349559333);
+  expectValidWithinAccelerationLimits(programs);
 }
 
 int main(int argc, char** argv)

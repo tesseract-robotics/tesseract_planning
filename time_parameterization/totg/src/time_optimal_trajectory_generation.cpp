@@ -1061,7 +1061,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
       // Find more accurate intersection with max-velocity curve using bisection
       TrajectoryStep overshoot = trajectory.back();
       trajectory.pop_back();
-      double before = trajectory.back().path_pos_;
+      const double stored_path_pos = trajectory.back().path_pos_;
+      double before = stored_path_pos;
       double before_path_vel = trajectory.back().path_vel_;
       double after = overshoot.path_pos_;
       double after_path_vel = overshoot.path_vel_;
@@ -1089,6 +1090,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
           before_path_vel = midpoint_path_vel;
         }
       }
+      // Whether the bisection moved off the step before the overshoot
+      const bool moved = before > stored_path_pos;
       trajectory.emplace_back(before, before_path_vel);
 
       if (getAccelerationMaxPathVelocity(after) < getVelocityMaxPathVelocity(after))
@@ -1113,6 +1116,19 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
         {
           return false;
         }
+      }
+
+      // The limit curve was hit where it is a trajectory source, so the pass goes on (Kunz and Stilman 2012, Section
+      // VIII-A). It goes on from the point the bisection stored, at the maximum acceleration there, so the next step
+      // starts where the stored trajectory ends; the overshoot lies past the limit curve. A bisection that did not move
+      // stored the step before the overshoot again, and going on from it could repeat the same step, overshoot and
+      // bisection without end. The pass then goes on from the overshoot, so every continuation advances: by more than
+      // half the bisection's accuracy, or by a full step
+      if (moved)
+      {
+        path_pos = before;
+        path_vel = before_path_vel;
+        acceleration = getMinMaxPathAcceleration(path_pos, path_vel, true);
       }
     }
   }
