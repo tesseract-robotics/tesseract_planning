@@ -30,6 +30,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/types.h>
+#include <tesseract/common/utils.h>
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/common/cereal_serialization.h>
 #include <tesseract/common/unit_test_utils.h>
@@ -44,6 +45,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/utils.h>
 
 #include <tesseract/motion_planners/trajopt/trajopt_motion_planner.h>
 #include <tesseract/motion_planners/trajopt/cereal_serialization.h>
@@ -88,6 +90,54 @@ protected:
     manip.manipulator = "manipulator";
     manip.manipulator_ik_solver = "KDLInvKinChainLMA";
   }
+
+  /** @brief Pose of the tcp frame in the working frame, which is the pose a cartesian waypoint term compares */
+  Eigen::Isometry3d calcToolPose(const Eigen::VectorXd& position) const
+  {
+    auto joint_group = env_->getJointGroup(manip.manipulator);
+    tesseract::common::LinkIdTransformMap fk = joint_group->calcFwdKin(position);
+    // Transform from the root frame to the working frame (usually they are the same)
+    return fk.at(manip.working_frame).inverse() * fk.at(manip.tcp_frame);
+  }
+
+  /**
+   * @brief Solve a freespace move from a joint state to a cartesian waypoint with the default TrajOpt profiles
+   * @details The seed is interpolated without IK, so every step of it is at the start state
+   * @param cartesian_as_cost Model the cartesian waypoint as a cost instead of the default constraint
+   */
+  PlannerResponse planJointToCartesian(const Eigen::VectorXd& start_position,
+                                       const CartesianWaypoint& goal,
+                                       bool cartesian_as_cost) const
+  {
+    auto joint_group = env_->getJointGroup(manip.manipulator);
+    JointWaypoint start{ joint_group->getJointIds(), start_position };
+
+    CompositeInstruction program("TEST_PROFILE");
+    program.setManipulatorInfo(manip);
+    program.push_back(MoveInstruction(start, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+    program.push_back(MoveInstruction(goal, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+
+    CompositeInstruction interpolated_program = generateInterpolatedProgram(program, env_, 3.14, 1.0, 3.14, 10);
+
+    auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
+    move_profile->cartesian_cost_config.enabled = cartesian_as_cost;
+    move_profile->cartesian_constraint_config.enabled = !cartesian_as_cost;
+    auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
+    auto solver_profile = std::make_shared<TrajOptOSQPSolverProfile>();
+
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+    profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", composite_profile);
+    profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
+
+    PlannerRequest request;
+    request.instructions = interpolated_program;
+    request.env = env_;
+    request.profiles = profiles;
+
+    TrajOptMotionPlanner test_planner(TRAJOPT_DEFAULT_NAMESPACE);
+    return test_planner.solve(request);
+  }
 };
 
 namespace tesseract_tests
@@ -117,7 +167,7 @@ bool objectIsType(Base unit)
 
 }  // namespace tesseract_tests
 
-// This test checks that the boolean flags are adding the correct costs for smoothing and collision
+// Test that the boolean flags are adding the correct costs for smoothing and collision
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptPlannerBooleanFlagsJointJoint)  // NOLINT
 {
   auto joint_group = env_->getJointGroup(manip.manipulator);
@@ -203,7 +253,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptPlannerBooleanFlagsJointJoint)  // N
   }
 }
 
-// This test tests freespace motion b/n 2 joint waypoints
+// This tests freespace motion b/n 2 joint waypoints
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointJoint)  // NOLINT
 {
   auto joint_group = env_->getJointGroup(manip.manipulator);
@@ -289,7 +339,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointJoint)  // NOLINT
   }
 }
 
-// This test tests freespace motion b/n 1 joint waypoint and 1 cartesian waypoint
+// This tests freespace motion b/n 1 joint waypoint and 1 cartesian waypoint
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCart)  // NOLINT
 {
   auto joint_group = env_->getJointGroup(manip.manipulator);
@@ -375,7 +425,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCart)  // NOLINT
   }
 }
 
-// This test tests freespace motion b/n 1 cartesian waypoint and 1 joint waypoint
+// This tests freespace motion b/n 1 cartesian waypoint and 1 joint waypoint
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceCartJoint)  // NOLINT
 {
   auto joint_group = env_->getJointGroup(manip.manipulator);
@@ -462,7 +512,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceCartJoint)  // NOLINT
   }
 }
 
-// This test tests freespace motion b/n 2 cartesian waypoints
+// This tests freespace motion b/n 2 cartesian waypoints
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceCartCart)  // NOLINT
 {
   // Specify a CartesianWaypoint as the start
@@ -546,7 +596,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceCartCart)  // NOLINT
   }
 }
 
-// This test checks that the boolean flags are adding the correct costs for smoothing, collision, and cartesian cnts
+// This tests that the boolean flags are adding the correct costs for smoothing, collision, and cartesian cnts
 // are / added correctly
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptPlannerBooleanFlagsCartCart)  // NOLINT
 {
@@ -635,7 +685,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptPlannerBooleanFlagsCartCart)  // NOL
       (tesseract_tests::vectorContainsType<sco::Cost::Ptr, trajopt::TrajOptCostFromErrFunc>(problem->getCosts())));
 }
 
-// This test checks that the terms are being added correctly for joint cnts
+// This tests that the terms are being added correctly for joint cnts
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptArrayJointConstraint)  // NOLINT
 {
   auto joint_group = env_->getJointGroup(manip.manipulator);
@@ -695,7 +745,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptArrayJointConstraint)  // NOLINT
       (tesseract_tests::vectorContainsType<sco::Cost::Ptr, trajopt::TrajOptCostFromErrFunc>(problem->getCosts())));
 }
 
-// This test checks that the terms are being added correctly for joint costs
+// This tests that the terms are being added correctly for joint costs
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptArrayJointCost)  // NOLINT
 {
   auto joint_group = env_->getJointGroup(manip.manipulator);
@@ -754,6 +804,73 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptArrayJointCost)  // NOLINT
   EXPECT_TRUE((tesseract_tests::vectorContainsType<sco::Cost::Ptr, trajopt::JointPosEqCost>(problem->getCosts())));
   EXPECT_FALSE(
       (tesseract_tests::vectorContainsType<sco::Cost::Ptr, trajopt::TrajOptCostFromErrFunc>(problem->getCosts())));
+}
+
+// This tests planning to a cartesian waypoint that may turn about the tool z axis. The planner should stop as soon as
+// the tool is inside that tolerance instead of going to the exact goal pose.
+TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCartToleranced)  // NOLINT
+{
+  Eigen::VectorXd start_position(7);
+  start_position << 0, 0, 0, -1.57, 0, 0, 0;
+
+  // The goal is the start pose turned 0.8 rad about the tool z axis
+  const Eigen::Isometry3d goal_pose = calcToolPose(start_position) * Eigen::AngleAxisd(0.8, Eigen::Vector3d::UnitZ());
+
+  // Only the rotation about the tool z axis is free, by up to 0.5 rad either way
+  Eigen::VectorXd lower_tol = Eigen::VectorXd::Zero(6);
+  Eigen::VectorXd upper_tol = Eigen::VectorXd::Zero(6);
+  lower_tol(5) = -0.5;
+  upper_tol(5) = 0.5;
+
+  // Error of the last state's tool pose from the goal, as [x, y, z, rx, ry, rz] in the goal frame. This is the error
+  // the cartesian term applies the tolerance to, so the start state has an rz error of -0.8.
+  auto calcReachedError = [&](const PlannerResponse& response) {
+    const MoveInstructionPoly* last = response.results.getLastMoveInstruction();
+    return tesseract::common::calcTransformError(goal_pose, calcToolPose(getJointPosition(last->getWaypoint())));
+  };
+
+  for (bool as_cost : { false, true })
+  {
+    SCOPED_TRACE(as_cost ? "cartesian cost" : "cartesian constraint");
+    PlannerResponse response =
+        planJointToCartesian(start_position, CartesianWaypoint(goal_pose, lower_tol, upper_tol), as_cost);
+    ASSERT_TRUE(response.successful) << response.message;
+
+    Eigen::VectorXd err = calcReachedError(response);
+    for (Eigen::Index i = 0; i < 6; ++i)
+    {
+      EXPECT_GE(err(i), lower_tol(i) - 1e-3) << "error component " << i;
+      EXPECT_LE(err(i), upper_tol(i) + 1e-3) << "error component " << i;
+    }
+
+    // The tool turns only until it reaches the edge of the tolerance nearest the start, not to the goal
+    EXPECT_NEAR(err(5), lower_tol(5), 1e-3);
+  }
+
+  {
+    // Without the tolerance the same goal is reached exactly, so the result above comes from the tolerance
+    PlannerResponse response = planJointToCartesian(start_position, CartesianWaypoint(goal_pose), false);
+    ASSERT_TRUE(response.successful) << response.message;
+    EXPECT_LT(calcReachedError(response).norm(), 1e-3);
+  }
+}
+
+// A cartesian waypoint accepts a tolerance of any size, but the TrajOpt cartesian term needs one or six values.
+// Planning with three should fail with an error instead of crashing.
+TEST_F(TesseractPlanningTrajoptUnit, TrajoptCartesianToleranceWrongSize)  // NOLINT
+{
+  Eigen::VectorXd start_position(7);
+  start_position << 0, 0, 0, -1.57, 0, 0, 0;
+
+  CartesianWaypoint goal{ Eigen::Isometry3d::Identity() * Eigen::Translation3d(-.20, .4, 0.2) *
+                              Eigen::Quaterniond(0, 0, 1.0, 0),
+                          Eigen::VectorXd::Constant(3, -0.1),
+                          Eigen::VectorXd::Constant(3, 0.1) };
+  EXPECT_TRUE(CartesianWaypointPoly(goal).isToleranced());
+
+  PlannerResponse response = planJointToCartesian(start_position, goal, false);
+  EXPECT_FALSE(response.successful);
+  EXPECT_NE(response.message.find("Expected 1 or 6"), std::string::npos) << response.message;
 }
 
 int main(int argc, char** argv)
