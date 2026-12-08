@@ -801,11 +801,18 @@ Trajectory::Trajectory(const Path& path,
         step->path_acc_ = after->path_acc_;
     }
 
-    // A stretch of zero path velocity, such as a zero velocity limit on a moving joint gives, is timed as infinite
+    // A stretch of zero path velocity, such as a zero velocity limit on a moving joint gives, is timed as infinite. The
+    // first step is timed as 0/0 where it has zero length from rest: the forward pass stores its start twice where its
+    // first step crosses the limit curve and its bisection cannot move off the start
     if (!std::isfinite(trajectory_.back().time_))
     {
       valid_ = false;
-      TESSERACT_LOG_ERROR("Trajectory duration is not finite, a moving joint likely has a zero velocity limit");
+      const auto first_step = std::next(trajectory_.begin());
+      if (first_step->path_pos_ == trajectory_.front().path_pos_ && !std::isfinite(first_step->time_))
+        TESSERACT_LOG_ERROR("Trajectory duration is not finite: the first step crosses the limit curve, and the "
+                            "bisection to the curve cannot move off the start");
+      else
+        TESSERACT_LOG_ERROR("Trajectory duration is not finite, a moving joint likely has a zero velocity limit");
     }
   }
 }
@@ -1092,7 +1099,12 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
       }
       // Whether the bisection moved off the step before the overshoot
       const bool moved = before > stored_path_pos;
-      trajectory.emplace_back(before, before_path_vel);
+      // A bisection that did not move stores nothing: storing the step before the overshoot again would end the
+      // trajectory on a step of zero length, which has no slope for the backward pass to meet. Only where the
+      // trajectory holds just its start, as when the first step overshoots, is the start stored again, as the backward
+      // pass needs two steps; the trajectory then ends invalid
+      if (moved || trajectory.size() == 1)
+        trajectory.emplace_back(before, before_path_vel);
 
       if (getAccelerationMaxPathVelocity(after) < getVelocityMaxPathVelocity(after))
       {
@@ -1120,10 +1132,10 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
 
       // The limit curve was hit where it is a trajectory source, so the pass goes on (Kunz and Stilman 2012, Section
       // VIII-A). It goes on from the point the bisection stored, at the maximum acceleration there, so the next step
-      // starts where the stored trajectory ends; the overshoot lies past the limit curve. A bisection that did not move
-      // stored the step before the overshoot again, and going on from it could repeat the same step, overshoot and
-      // bisection without end. The pass then goes on from the overshoot, so every continuation advances: by more than
-      // half the bisection's accuracy, or by a full step
+      // starts where the stored trajectory ends; the overshoot lies past the limit curve. After a bisection that did
+      // not move, going on from the step before the overshoot could repeat the same step, overshoot and bisection
+      // without end. The pass then goes on from the overshoot, so every continuation advances: by more than half the
+      // bisection's accuracy, or by a full step
       if (moved)
       {
         path_pos = before;

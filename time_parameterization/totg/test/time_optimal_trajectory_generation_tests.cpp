@@ -1865,6 +1865,66 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, forwardPassResumesFromTheLimitCurve)
   expectValidWithinAccelerationLimits(programs);
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassMeetsAForwardPassThatBisectsInPlace)  // NOLINT
+{
+  // Random waypoints whose forward pass meets the limit curve at a trajectory sink within the bisection's accuracy of
+  // its last step, so the bisection does not move off that step. The backward pass from the next switching point meets
+  // the forward pass's last step just past its end
+  Eigen::MatrixXd waypoints(3, 6);
+  waypoints << -0.30443917496351525, -0.0028133120498074482, 0.31211100615856335, -0.315922920410666,
+      0.053211171215259062, 0.14459871817212222, -0.45750788392577307, 0.098268445917721325, 0.52528186340188909,
+      -0.66147141570575685, -0.061127912378383636, 0.0096634472241407254, -0.24623786424527244, 0.20630124427067426,
+      0.29736743293493151, -0.62493592819447541, 0.18314525690534592, 0.011883510924527009;
+  Eigen::VectorXd max_velocity(6);
+  max_velocity << 0.065031784434176634, 0.061563990385287273, 0.033266665611414115, 1.625198996209601,
+      1.0655450959686339, 0.13056417450598909;
+  Eigen::VectorXd max_acceleration(6);
+  max_acceleration << 3.4639364052978197, 9.189422864907602, 1.5392073729796065, 0.20679845926054924,
+      0.52951823437152756, 0.16490567466279832;
+
+  const Path path(asWaypoints(waypoints), 0.001);
+  const Trajectory trajectory(path, max_velocity, max_acceleration);
+  ASSERT_TRUE(trajectory.isValid());
+  EXPECT_LT(worstAccelerationInSteps(path, trajectory, max_acceleration, 0.001), 1.05);
+
+  // Lookups find the steps in order: each step found starts later, and further along the path, than the one before
+  const double probe = 1e-5;
+  PathData previous = trajectory.getPathData(0.0);
+  for (int k = 1; k * probe < trajectory.getDuration(); ++k)
+  {
+    const PathData data = trajectory.getPathData(k * probe);
+    if (data.prev_time == previous.prev_time)
+      continue;
+    EXPECT_GT(data.prev_time, previous.prev_time);
+    EXPECT_GT(data.prev_path_pos, previous.prev_path_pos);
+    previous = data;
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, firstStepOverTheLimitCurveAtASinkFails)  // NOLINT
+{
+  // Waypoints whose linear lead-in is too short for the path to keep, so the path starts on a blend. The first step
+  // from rest is shorter than the bisection's accuracy and ends over the acceleration limit curve, where the curve is a
+  // trajectory sink. The backward pass then has only the start to meet, and the trajectory is invalid. The input is
+  // feasible: the failure is a limit of the fixed-step integration, expected here so that it stays a reported
+  // failure. An integration that resolves such a step makes these trajectories valid and inverts this expectation
+  const Eigen::Vector2d max_velocity(1, 1);
+  const Path path03({ Eigen::Vector2d(0, 0), Eigen::Vector2d(2e-6, 0), Eigen::Vector2d(2e-6 - 0.3, 1) }, 0.1);
+  EXPECT_FALSE(Trajectory(path03, max_velocity, Eigen::Vector2d(1.5, 1)).isValid());
+  const Path path05({ Eigen::Vector2d(0, 0), Eigen::Vector2d(2e-6, 0), Eigen::Vector2d(2e-6 - 0.5, 1) }, 0.1);
+  EXPECT_FALSE(Trajectory(path05, max_velocity, Eigen::Vector2d(1.9, 1)).isValid());
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, firstStepOverTheLimitCurveAtASourceFails)  // NOLINT
+{
+  // Waypoints whose path starts on a blend shorter than the bisection's accuracy. The first step from rest ends over
+  // the acceleration limit curve, and the bisection cannot move off the start, which is stored twice. The forward
+  // pass's test, reading the curve's slope over a window wider than the blend, takes the curve for a trajectory source
+  // and goes on from the overshoot. The zero-length step from rest has no duration, and the trajectory is invalid
+  const Path path({ Eigen::Vector2d(0, 0), Eigen::Vector2d(2e-6, 0), Eigen::Vector2d(2e-6 - 0.01, 0.01) }, 0.001);
+  EXPECT_FALSE(Trajectory(path, Eigen::Vector2d(0.001, 0.001), Eigen::Vector2d(1, 1)).isValid());
+}
+
 int main(int argc, char** argv)
 {
   testing::InitGoogleTest(&argc, argv);
