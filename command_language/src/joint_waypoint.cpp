@@ -22,11 +22,7 @@ JointWaypoint::JointWaypoint(std::vector<tesseract::common::JointId> joint_ids,
                              const Eigen::VectorXd& position,   // NOLINT(modernize-pass-by-value)
                              const Eigen::VectorXd& lower_tol,  // NOLINT(modernize-pass-by-value)
                              const Eigen::VectorXd& upper_tol)  // NOLINT(modernize-pass-by-value)
-  : joint_ids_(std::move(joint_ids))
-  , position_(position)
-  , lower_tolerance_(lower_tol)
-  , upper_tolerance_(upper_tol)
-  , is_constrained_(true)
+  : joint_ids_(std::move(joint_ids)), position_(position), lower_tolerance_(lower_tol), upper_tolerance_(upper_tol)
 {
   if (static_cast<Eigen::Index>(joint_ids_.size()) != position_.size() || position_.size() != lower_tolerance_.size() ||
       position_.size() != upper_tolerance_.size())
