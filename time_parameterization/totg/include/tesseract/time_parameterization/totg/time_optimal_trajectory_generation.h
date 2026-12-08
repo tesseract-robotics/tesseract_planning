@@ -71,8 +71,9 @@ public:
    * min_angle_change of a kept one's input position. When nothing moves, only the first move instruction is kept.
    * Other instructions keep their place relative to the motion. Where the path turns back, or a corner would blend
    * at a radius below 1e-4, the motion stops: the waypoint there has zero velocity and the acceleration the motion
-   * leaves it with. Throws if the profile's min_angle_change is below 1e-5. The motion starts and ends at rest, unless
-   * the profile's use_start_velocity or use_end_velocity takes the first or last waypoint's velocity instead.
+   * leaves it with, or the one it stops with where the move into it has the lower acceleration scaling factor. Throws
+   * if the profile's min_angle_change is below 1e-5. The motion starts and ends at rest, unless the profile's
+   * use_start_velocity or use_end_velocity takes the first or last waypoint's velocity instead.
    *
    * A waypoint at a blended corner is moved onto the blend, where its time, velocity and acceleration are taken, by up
    * to the profile's path_tolerance (the Euclidean distance in joint space). It stays within the joint ranges of the
@@ -87,6 +88,11 @@ public:
    * input's segments as the waypoints moved onto it are. Throws if both are set, or either is negative, or upsample_dt
    * is not finite. Fails, leaving the waypoints as they were, if the inserted waypoints would be too close together for
    * their times to increase.
+   *
+   * A move whose profile name selects a TimeOptimalTrajectoryGenerationMoveProfile in this planner's namespace scales
+   * the limits along the motion into its waypoint by that profile's factors instead of the composite profile's. The
+   * start and end velocities are checked against the limits of the first and last motions. Throws if a selected move
+   * profile's factor is not in (0, 1].
    *
    * The trajectory limits acceleration, not jerk: the acceleration jumps at the profile's switches, and a controller's
    * smooth interpolation briefly exceeds the acceleration limit across a jump, however densely the profile is

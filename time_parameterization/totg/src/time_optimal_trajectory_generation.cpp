@@ -189,6 +189,21 @@ std::pair<double, Eigen::Index> velocityLimitAlong(const Eigen::VectorXd& direct
   return limit;
 }
 
+/** @brief Throw, naming the factor's kind, unless factor is in (0, 1] */
+void checkScalingFactor(double factor, const std::string& kind)
+{
+  // Written as a negation so a NaN factor throws too
+  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
+  if (!((factor > 0.0) && (factor <= 1.0)))
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, " + kind + " scale factor must be in (0, 1]!");
+}
+
+/** @brief The componentwise minimum of two limit scales */
+totg::LimitScale min(const totg::LimitScale& a, const totg::LimitScale& b)
+{
+  return { std::min(a.velocity, b.velocity), std::min(a.acceleration, b.acceleration) };
+}
+
 /**
  * @brief Write states[j] to waypoint kept[j], moving it where the state has a position; of a state with more joints
  * than the waypoints, only their joints
@@ -363,13 +378,8 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
   }
 
   // Set scaling factors
-  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
-  if (!((ci_profile->max_velocity_scaling_factor > 0.0) && (ci_profile->max_velocity_scaling_factor <= 1.0)))
-    throw std::runtime_error("TimeOptimalTrajectoryGeneration, velocity scale factor must be in (0, 1]!");
-
-  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
-  if (!((ci_profile->max_acceleration_scaling_factor > 0.0) && (ci_profile->max_acceleration_scaling_factor <= 1.0)))
-    throw std::runtime_error("TimeOptimalTrajectoryGeneration, acceleration scale factor must be in (0, 1]!");
+  checkScalingFactor(ci_profile->max_velocity_scaling_factor, "velocity");
+  checkScalingFactor(ci_profile->max_acceleration_scaling_factor, "acceleration");
 
   // Without a positive tolerance the core leaves corners unblended, which no finite acceleration can follow
   if (!(ci_profile->path_tolerance > 0.0))
@@ -390,9 +400,9 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
     throw std::runtime_error("TimeOptimalTrajectoryGeneration, set upsample dt or upsample number of waypoints, not "
                              "both!");
 
-  // The core takes one symmetric limit per joint, so each joint gets the tighter of its two sides, scaled
+  // The core takes one symmetric limit per joint, so each joint gets the tighter of its two sides
   const Eigen::Index num_joints = jg->numJoints();
-  const auto tighter_side = [num_joints](const Eigen::MatrixX2d& limits, const std::string& kind, double scale) {
+  const auto tighter_side = [num_joints](const Eigen::MatrixX2d& limits, const std::string& kind) {
     const std::string error = "TimeOptimalTrajectoryGeneration, " + kind + " limits must ";
     if (limits.rows() != num_joints)
       throw std::runtime_error(error + "have one row per joint!");
@@ -405,12 +415,27 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
     if (!limits.allFinite())
       throw std::runtime_error(error + "be finite!");
 
-    return Eigen::VectorXd((-limits.col(0)).cwiseMin(limits.col(1)) * scale);
+    return Eigen::VectorXd((-limits.col(0)).cwiseMin(limits.col(1)));
   };
-  const Eigen::VectorXd max_velocity =
-      tighter_side(velocity_limits, "velocity", ci_profile->max_velocity_scaling_factor);
-  const Eigen::VectorXd max_acceleration =
-      tighter_side(acceleration_limits, "acceleration", ci_profile->max_acceleration_scaling_factor);
+  const Eigen::VectorXd max_velocity = tighter_side(velocity_limits, "velocity");
+  const Eigen::VectorXd max_acceleration = tighter_side(acceleration_limits, "acceleration");
+
+  // Entry i scales the limits along the motion into waypoint i: the factors of the move's profile where it has one,
+  // and the composite profile's otherwise
+  std::vector<totg::LimitScale> move_scales(
+      flattened.size(), { ci_profile->max_velocity_scaling_factor, ci_profile->max_acceleration_scaling_factor });
+  for (std::size_t i = 0; i < flattened.size(); ++i)
+  {
+    const auto& mi = flattened[i].get().as<tesseract::command_language::MoveInstructionPoly>();
+    const auto move_profile =
+        profiles.getProfile<TimeOptimalTrajectoryGenerationMoveProfile>(name_, mi.getProfile(name_));
+    if (!move_profile)
+      continue;
+
+    checkScalingFactor(move_profile->max_velocity_scaling_factor, "move profile velocity");
+    checkScalingFactor(move_profile->max_acceleration_scaling_factor, "move profile acceleration");
+    move_scales[i] = { move_profile->max_velocity_scaling_factor, move_profile->max_acceleration_scaling_factor };
+  }
 
   // The limits and the loops below index every waypoint by the group's joints
   const std::vector<tesseract::common::JointId>& group_joint_ids = jg->getJointIds();
@@ -523,20 +548,37 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
     }
   }
 
+  // The motion into path point j stands for the moves merged into it, each kept or dropped after kept[j - 1], and
+  // takes the lowest of their factors; the last point also stands for the moves after it, which a goal that cannot
+  // replace it leaves dropped. Entry 0 holds the composite profile's factors, which the path ignores
+  std::vector<totg::LimitScale> point_scales(
+      kept.size(), { ci_profile->max_velocity_scaling_factor, ci_profile->max_acceleration_scaling_factor });
+  for (std::size_t j = 1; j < kept.size(); ++j)
+  {
+    const std::size_t merged_end = (j + 1 == kept.size()) ? last : kept[j];
+    point_scales[j] = move_scales[kept[j]];
+    for (std::size_t i = kept[j - 1] + 1; i <= merged_end; ++i)
+      point_scales[j] = min(point_scales[j], move_scales[i]);
+  }
+
   // The profile can ask to start at the first waypoint's velocity, or end at the last one's, each along the path's
-  // direction there; the trajectory then starts or ends at its part along that direction. The goal carries the end
-  // velocity even where it was merged into the waypoint before it
+  // direction there and within the limits of the motion there; the trajectory then starts or ends at its part along
+  // that direction. The goal carries the end velocity even where it was merged into the waypoint before it
   const std::optional<double> start_path_velocity =
       ci_profile->use_start_velocity ?
-          boundaryPathVelocity(
-              trajectory.getVelocity(static_cast<Eigen::Index>(kept.front())), points, max_velocity, true) :
+          boundaryPathVelocity(trajectory.getVelocity(static_cast<Eigen::Index>(kept.front())),
+                               points,
+                               max_velocity * point_scales[std::min<std::size_t>(1, point_scales.size() - 1)].velocity,
+                               true) :
           0.0;
   if (!start_path_velocity)
     return false;
   const std::optional<double> end_path_velocity =
-      ci_profile->use_end_velocity ?
-          boundaryPathVelocity(trajectory.getVelocity(static_cast<Eigen::Index>(last)), points, max_velocity, false) :
-          0.0;
+      ci_profile->use_end_velocity ? boundaryPathVelocity(trajectory.getVelocity(static_cast<Eigen::Index>(last)),
+                                                          points,
+                                                          max_velocity * point_scales.back().velocity,
+                                                          false) :
+                                     0.0;
   if (!end_path_velocity)
     return false;
 
@@ -568,7 +610,11 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
   {
     const auto piece_begin = points.begin() + static_cast<std::ptrdiff_t>(cuts[k]);
     const auto piece_end = points.begin() + static_cast<std::ptrdiff_t>(cuts[k + 1]) + 1;
-    const totg::Path path(std::list<Eigen::VectorXd>(piece_begin, piece_end), ci_profile->path_tolerance);
+    const auto scales_begin = point_scales.begin() + static_cast<std::ptrdiff_t>(cuts[k]);
+    const auto scales_end = point_scales.begin() + static_cast<std::ptrdiff_t>(cuts[k + 1]) + 1;
+    const totg::Path path(std::list<Eigen::VectorXd>(piece_begin, piece_end),
+                          ci_profile->path_tolerance,
+                          std::vector<totg::LimitScale>(scales_begin, scales_end));
     pieces.push_back(std::make_unique<totg::Trajectory>(path,
                                                         max_velocity,
                                                         max_acceleration,
@@ -584,7 +630,7 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
 
   // Every piece is timed, and every waypoint to insert made, before any waypoint is written, so a failure leaves them
   // as they were. Each piece starts where the one before stops; the waypoint they share takes the later piece's state,
-  // at rest with its starting acceleration
+  // at rest, with the acceleration of the side accelerationFromBefore takes
   std::vector<totg::Trajectory::PointState> states;
   states.reserve(kept.size());
   double time_offset{ 0 };
@@ -599,7 +645,11 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
       return false;
     }
     if (!states.empty())
+    {
+      if (accelerationFromBefore(point_scales[cuts[k]], point_scales[cuts[k] + 1]))
+        piece_states->front().acceleration = states.back().acceleration;
       states.pop_back();
+    }
     states.insert(
         states.end(), std::make_move_iterator(piece_states->begin()), std::make_move_iterator(piece_states->end()));
     time_offset += pieces[k]->getDuration();

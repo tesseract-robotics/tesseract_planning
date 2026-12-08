@@ -41,6 +41,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -105,9 +106,17 @@ protected:
   void expectComputeError(const std::function<void(TimeOptimalTrajectoryGenerationCompositeProfile&)>& change,
                           const std::string& expected) const;
 
-  /** @brief Run compute on the program with profile, or else the override profile, for the fixture's manipulator */
-  bool computeWithOverrideProfile(CompositeInstruction& program,
-                                  TimeOptimalTrajectoryGenerationCompositeProfile::Ptr profile = nullptr) const;
+  /**
+   * @brief Run compute on the program with profile, or else the override profile, for the fixture's manipulator, with
+   * each of move_profiles registered under its key
+   */
+  bool computeWithOverrideProfile(
+      CompositeInstruction& program,
+      TimeOptimalTrajectoryGenerationCompositeProfile::Ptr profile = nullptr,
+      const std::map<std::string, TimeOptimalTrajectoryGenerationMoveProfile::ConstPtr>& move_profiles = {}) const;
+
+  /** @brief Give move slow_move of the program the SLOW profile, and run compute with slowMoveProfiles() registered */
+  bool computeWithSlowMove(CompositeInstruction& program, std::size_t slow_move) const;
 
   /** @brief Time positions through compute, expecting success, increasing times and motion within the limits */
   CompositeInstruction runWithinLimits(const std::vector<Eigen::VectorXd>& positions,
@@ -439,6 +448,21 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, testCommandLanguageInterface)  // NO
   EXPECT_ANY_THROW(TimeOptimalTrajectoryGeneration(std::move(empty_name)));  // NOLINT
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, moveProfileComparesAndSerializes)  // NOLINT
+{
+  const TimeOptimalTrajectoryGenerationMoveProfile defaults;
+  EXPECT_DOUBLE_EQ(defaults.max_velocity_scaling_factor, 1.0);
+  EXPECT_DOUBLE_EQ(defaults.max_acceleration_scaling_factor, 1.0);
+  EXPECT_TRUE(defaults == TimeOptimalTrajectoryGenerationMoveProfile());
+  EXPECT_FALSE(TimeOptimalTrajectoryGenerationMoveProfile(0.5, 1.0) == defaults);
+  EXPECT_FALSE(TimeOptimalTrajectoryGenerationMoveProfile(1.0, 0.5) == defaults);
+  EXPECT_TRUE(TimeOptimalTrajectoryGenerationMoveProfile(0.5, 1.0) != defaults);
+
+  tesseract::common::testSerializationDerivedClass<tesseract::common::Profile,
+                                                   TimeOptimalTrajectoryGenerationMoveProfile>(
+      std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(0.5, 0.25), "totgMoveProfile");
+}
+
 /** @brief A straight trajectory in the first joint, with the given joint ids and number of joints per waypoint */
 CompositeInstruction createStraightTrajectory(const std::vector<tesseract::common::JointId>& joint_ids,
                                               Eigen::Index num_joints)
@@ -548,11 +572,14 @@ void TimeOptimalTrajectoryGenerationUnit::expectComputeError(
 
 bool TimeOptimalTrajectoryGenerationUnit::computeWithOverrideProfile(
     CompositeInstruction& program,
-    TimeOptimalTrajectoryGenerationCompositeProfile::Ptr profile) const
+    TimeOptimalTrajectoryGenerationCompositeProfile::Ptr profile,
+    const std::map<std::string, TimeOptimalTrajectoryGenerationMoveProfile::ConstPtr>& move_profiles) const
 {
   program.setManipulatorInfo(manip_);
   tesseract::common::ProfileDictionary profiles;
   profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile ? std::move(profile) : createOverrideProfile());
+  for (const auto& [key, move_profile] : move_profiles)
+    profiles.addProfile(name_, key, move_profile);
   const TimeOptimalTrajectoryGeneration solver(name_);
   return solver.compute(program, *env_, profiles);
 }
@@ -4180,6 +4207,362 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, coreEndVelocityUsesTheLastSegmentsLi
   const Trajectory moving(path, v, a, 0.001, 0.0, 0.5);
   ASSERT_TRUE(moving.isValid());
   EXPECT_NEAR(moving.getPathData(moving.getDuration()).path_vel, 0.5, 1e-12);
+}
+
+namespace
+{
+using MoveProfiles = std::map<std::string, TimeOptimalTrajectoryGenerationMoveProfile::ConstPtr>;
+
+/** @brief A move profile at half the velocity and acceleration limits, registered as SLOW */
+MoveProfiles slowMoveProfiles()
+{
+  return { { "SLOW", std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(0.5, 0.5) } };
+}
+
+/** @brief A move profile at the full velocity and acceleration limits, registered as FULL */
+MoveProfiles fullMoveProfiles()
+{
+  return { { "FULL", std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(1.0, 1.0) } };
+}
+
+/** @brief The override profile with both composite factors at 0.5 */
+TimeOptimalTrajectoryGenerationCompositeProfile::Ptr createHalfSpeedProfile()
+{
+  auto profile = createOverrideProfile();
+  profile->max_velocity_scaling_factor = 0.5;
+  profile->max_acceleration_scaling_factor = 0.5;
+  return profile;
+}
+
+/** @brief Give every move of a program without nested composites the profile name */
+void setEveryMoveProfile(CompositeInstruction& program, const std::string& profile)
+{
+  for (auto& instruction : program)
+    instruction.as<MoveInstructionPoly>().setProfile(profile);
+}
+
+/** @brief Expect the same moves, with the same bits in every position, time, velocity and acceleration */
+void expectSameTiming(const CompositeInstruction& actual, const CompositeInstruction& expected)
+{
+  const std::size_t size = actual.flatten(moveFilter).size();
+  ASSERT_EQ(size, expected.flatten(moveFilter).size());
+  for (std::size_t i = 0; i < size; ++i)
+  {
+    SCOPED_TRACE("waypoint " + std::to_string(i));
+    expectSameBits(waypointAt(actual, i).getPosition(), waypointAt(expected, i).getPosition());
+    expectSameBits(waypointAt(actual, i).getTime(), waypointAt(expected, i).getTime());
+    expectSameBits(waypointAt(actual, i).getVelocity(), waypointAt(expected, i).getVelocity());
+    expectSameBits(waypointAt(actual, i).getAcceleration(), waypointAt(expected, i).getAcceleration());
+  }
+}
+}  // namespace
+
+bool TimeOptimalTrajectoryGenerationUnit::computeWithSlowMove(CompositeInstruction& program,
+                                                              std::size_t slow_move) const
+{
+  program[slow_move].as<MoveInstructionPoly>().setProfile("SLOW");
+  return computeWithOverrideProfile(program, nullptr, slowMoveProfiles());
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, moveProfilesSlowTheMotionIntoTheirWaypoint)  // NOLINT
+{
+  // 0 to 1 at v = a = 1, braking to 0.5 by waypoint 1, takes 1.625 s; 1 to 2 at v = a = 0.5 takes 2.5 s
+  CompositeInstruction program = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithSlowMove(program, 2));
+  EXPECT_NEAR(waypointAt(program, 2).getTime(), 4.125, 5e-3);
+  EXPECT_NEAR(waypointAt(program, 1).getVelocity()[0], 0.5, 1e-3);
+  EXPECT_LE(waypointAt(program, 1).getVelocity()[0], 0.5 * (1 + 1e-9));
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, unusedMoveProfilesChangeNothing)  // NOLINT
+{
+  CompositeInstruction with_unused = joint1Program({ 0, 1, 2 });
+  CompositeInstruction without = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithOverrideProfile(
+      with_unused,
+      createOverrideProfile(),
+      { { "UNUSED", std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(0.5, 0.5) } }));
+  ASSERT_TRUE(computeWithOverrideProfile(without));
+  expectSameTiming(with_unused, without);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, moveProfilesReplaceTheCompositeScaling)  // NOLINT
+{
+  CompositeInstruction replaced = joint1Program({ 0, 1, 2 });
+  setEveryMoveProfile(replaced, "FULL");
+  ASSERT_TRUE(computeWithOverrideProfile(replaced, createHalfSpeedProfile(), fullMoveProfiles()));
+
+  CompositeInstruction full = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithOverrideProfile(full));
+  expectSameTiming(replaced, full);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, moveProfilesOnEveryMoveMatchTheComposite)  // NOLINT
+{
+  // Factors that are not powers of two round differently if multiplied in another order
+  CompositeInstruction by_move = joint1Program({ 0, 1, 2 });
+  setEveryMoveProfile(by_move, "SCALED");
+  ASSERT_TRUE(computeWithOverrideProfile(
+      by_move,
+      createOverrideProfile(),
+      { { "SCALED", std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(0.3, 0.7) } }));
+
+  auto scaled = createOverrideProfile();
+  scaled->max_velocity_scaling_factor = 0.3;
+  scaled->max_acceleration_scaling_factor = 0.7;
+  CompositeInstruction by_composite = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithOverrideProfile(by_composite, scaled));
+  expectSameTiming(by_move, by_composite);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, profileOverridesSelectTheMoveProfile)  // NOLINT
+{
+  CompositeInstruction overridden = joint1Program({ 0, 1, 2 });
+  overridden[2].as<MoveInstructionPoly>().setProfileOverrides({ { name_, "SLOW" } });
+  ASSERT_EQ(overridden[2].as<MoveInstructionPoly>().getProfile(), DEFAULT_PROFILE_KEY);
+  ASSERT_TRUE(computeWithOverrideProfile(overridden, createOverrideProfile(), slowMoveProfiles()));
+
+  CompositeInstruction named = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithSlowMove(named, 2));
+  EXPECT_NEAR(waypointAt(named, 2).getTime(), 4.125, 5e-3);
+  expectSameTiming(overridden, named);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, waypointOnAnAccelerationStepTakesTheLowerFactorsSide)  // NOLINT
+{
+  // Waypoint 1 lies between the moves into waypoints 1 and 2, on a straight line, so its acceleration has a value on
+  // each side: the one of the move with the lower acceleration factor, or of the move out of it at equal factors
+  const auto waypoint_1_acceleration = [this](double velocity_factor, double acceleration_factor, std::size_t move) {
+    CompositeInstruction program = joint1Program({ 0, 0.5, 2 });
+    program[move].as<MoveInstructionPoly>().setProfile("SCALED");
+    const MoveProfiles scaled{
+      { "SCALED", std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(velocity_factor, acceleration_factor) }
+    };
+    EXPECT_TRUE(computeWithOverrideProfile(program, createOverrideProfile(), scaled));
+    return waypointAt(program, 1).getAcceleration()[0];
+  };
+  // Still speeding up at waypoint 1, at 0.5 before it and 1 after it; the step that ends on waypoint 1 is shortened
+  // onto it, which moves its acceleration by rounding of the integration
+  const double slow_into_fast = waypoint_1_acceleration(1.0, 0.5, 1);
+  EXPECT_NEAR(slow_into_fast, 0.5, 1e-3);
+  EXPECT_LE(slow_into_fast, 0.5);
+  // Braking at 1 into the slow move, cruising at its velocity limit after waypoint 1
+  EXPECT_NEAR(waypoint_1_acceleration(0.5, 0.5, 2), 0.0, 1e-3);
+  // Only the velocity factor steps: cruising at 0.5 before waypoint 1, speeding up at 1 after it
+  EXPECT_NEAR(waypoint_1_acceleration(0.5, 1.0, 1), 1.0, 1e-3);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, reversalTakesTheAccelerationOfTheSlowerMove)  // NOLINT
+{
+  // The motion is cut at the reversal at waypoint 1, so it stops there: braking at the limit of the move into it, then
+  // starting at the limit of the move out of it, both towards negative joint 1. The waypoint takes the value of the
+  // move with the lower acceleration factor
+  for (const std::size_t slow_move : { std::size_t{ 1 }, std::size_t{ 2 } })
+  {
+    CompositeInstruction program = joint1Program({ 0, 1, 0.5 });
+    ASSERT_TRUE(computeWithSlowMove(program, slow_move));
+    EXPECT_NEAR(waypointAt(program, 1).getAcceleration()[0], -0.5, 1e-9) << slow_move;
+  }
+
+  // At equal factors the later piece's: turning back 3e-3 short of straight back, it starts with joint 2 moving too
+  const double turn = 3e-3;
+  CompositeInstruction full;
+  full.push_back(joint1Move(0));
+  full.push_back(joint1Move(1));
+  full.push_back(joint1Move(1 - (0.5 * std::cos(turn)), 0.5 * std::sin(turn)));
+  ASSERT_TRUE(computeWithOverrideProfile(full));
+  EXPECT_NEAR(waypointAt(full, 1).getAcceleration()[0], -1.0, 1e-9);
+  EXPECT_NEAR(waypointAt(full, 1).getAcceleration()[1], std::tan(turn), 1e-9);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, blendedWaypointTakesTheLimitsOfBothItsMoves)  // NOLINT
+{
+  for (const std::size_t slow_move : { std::size_t{ 1 }, std::size_t{ 2 } })
+  {
+    SCOPED_TRACE("slow move " + std::to_string(slow_move));
+    CompositeInstruction program;
+    program.push_back(joint1Move(0, 0));
+    program.push_back(joint1Move(1, 0));
+    program.push_back(joint1Move(1, 1));
+    CompositeInstruction plain = program;
+    ASSERT_TRUE(computeWithSlowMove(program, slow_move));
+    ASSERT_TRUE(computeWithOverrideProfile(plain, nullptr));
+    // Still at the blend's middle; within the slow move's limits (0.5) at the waypoint the two halves share. On a blend
+    // the acceleration of the step ending there is chosen at the step's start, so it keeps the limit to the
+    // integration's tolerance, as every step does
+    EXPECT_LT((waypointAt(program, 1).getPosition() - waypointAt(plain, 1).getPosition()).norm(), 1e-12);
+    EXPECT_LE(waypointAt(program, 1).getVelocity().cwiseAbs().maxCoeff(), 0.5 * (1 + 1e-9));
+    EXPECT_LE(waypointAt(program, 1).getAcceleration().cwiseAbs().maxCoeff(), 0.5 * 1.05);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, mergedWaypointsTakeTheSlowestMove)  // NOLINT
+{
+  // Waypoint 2 repeats waypoint 1 and is dropped, so its motion becomes part of the motion into waypoint 3
+  CompositeInstruction merged = joint1Program({ 0, 1, 1.0005, 2 });
+  ASSERT_TRUE(computeWithSlowMove(merged, 2));
+
+  CompositeInstruction direct = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithSlowMove(direct, 2));
+  EXPECT_NEAR(waypointAt(direct, 2).getTime(), 4.125, 5e-3);
+  expectSameTiming(merged, direct);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, goalTakesTheSlowestMoveItReplaces)  // NOLINT
+{
+  // The goal repeats waypoint 2 and replaces it, so waypoint 2's motion becomes part of the motion into the goal
+  CompositeInstruction replaced = joint1Program({ 0, 1, 2, 2.0005 });
+  ASSERT_TRUE(computeWithSlowMove(replaced, 2));
+
+  CompositeInstruction direct = joint1Program({ 0, 1, 2.0005 });
+  ASSERT_TRUE(computeWithSlowMove(direct, 2));
+  EXPECT_NEAR(waypointAt(direct, 2).getTime(), 4.126, 5e-3);
+  expectSameTiming(replaced, direct);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, droppedGoalSlowsTheMotionIntoTheLastWaypoint)  // NOLINT
+{
+  // I/O keeps the goal from replacing waypoint 1, so the goal is dropped and its motion becomes part of the motion into
+  // waypoint 1; 0 to 1 at v = a = 0.5 takes 1 + 1 + 1 s
+  CompositeInstruction blocked = joint1Program({ 0, 1 });
+  blocked.push_back(SetDigitalInstruction("io", 0, true));
+  blocked.push_back(joint1Move(1.0005));
+  ASSERT_TRUE(computeWithSlowMove(blocked, blocked.size() - 1));
+  ASSERT_EQ(blocked.flatten(moveFilter).size(), 2);
+
+  CompositeInstruction direct = joint1Program({ 0, 1 });
+  ASSERT_TRUE(computeWithSlowMove(direct, 1));
+  EXPECT_NEAR(waypointAt(direct, 1).getTime(), 3.0, 5e-3);
+  expectSameTiming(blocked, direct);
+}
+
+namespace
+{
+/** @brief joint1Program({ 0, 1, 2 }) with joint 1 moving at 0.8 at the given waypoint */
+CompositeInstruction programMovingAt(std::size_t waypoint)
+{
+  CompositeInstruction program = joint1Program({ 0, 1, 2 });
+  program[waypoint].as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().setVelocity(joints(0.8));
+  return program;
+}
+}  // namespace
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, startVelocityIsCheckedAgainstTheFirstMotionsFactors)  // NOLINT
+{
+  // The first motion's move profile is slower than the start velocity
+  auto profile = createOverrideProfile();
+  profile->use_start_velocity = true;
+  CompositeInstruction slowed = programMovingAt(0);
+  slowed[1].as<MoveInstructionPoly>().setProfile("SLOW");
+  EXPECT_FALSE(computeWithOverrideProfile(slowed, profile, slowMoveProfiles()));
+  CompositeInstruction full = programMovingAt(0);
+  EXPECT_TRUE(computeWithOverrideProfile(full, profile, slowMoveProfiles()));
+
+  // The first motion's move profile allows the start velocity, which the composite's factors and the last motion's
+  // do not
+  auto half = createHalfSpeedProfile();
+  half->use_start_velocity = true;
+  CompositeInstruction sped_up = programMovingAt(0);
+  sped_up[1].as<MoveInstructionPoly>().setProfile("FULL");
+  EXPECT_TRUE(computeWithOverrideProfile(sped_up, half, fullMoveProfiles()));
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, endVelocityIsCheckedAgainstTheLastMotionsFactors)  // NOLINT
+{
+  // The last motion's move profile is slower than the end velocity
+  auto profile = createOverrideProfile();
+  profile->use_end_velocity = true;
+  CompositeInstruction slowed = programMovingAt(2);
+  slowed[2].as<MoveInstructionPoly>().setProfile("SLOW");
+  EXPECT_FALSE(computeWithOverrideProfile(slowed, profile, slowMoveProfiles()));
+  CompositeInstruction full = programMovingAt(2);
+  EXPECT_TRUE(computeWithOverrideProfile(full, profile, slowMoveProfiles()));
+
+  // The last motion's move profile allows the end velocity, which the composite's factors and the first motion's do
+  // not
+  auto half = createHalfSpeedProfile();
+  half->use_end_velocity = true;
+  CompositeInstruction sped_up = programMovingAt(2);
+  sped_up[2].as<MoveInstructionPoly>().setProfile("FULL");
+  EXPECT_TRUE(computeWithOverrideProfile(sped_up, half, fullMoveProfiles()));
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, moveScalingSurvivesAStop)  // NOLINT
+{
+  // The motion stops where it turns back at waypoint 1; at v = a = 1 each leg takes 2 s, and at v = a = 0.5 the leg
+  // back takes 1 + 1 + 1 s
+  CompositeInstruction slowed = joint1Program({ 0, 1, 0 });
+  ASSERT_TRUE(computeWithSlowMove(slowed, 2));
+  EXPECT_NEAR(waypointAt(slowed, 1).getTime(), 2.0, 5e-3);
+  EXPECT_NEAR(waypointAt(slowed, 2).getTime(), 5.0, 5e-3);
+
+  CompositeInstruction full = joint1Program({ 0, 1, 0 });
+  ASSERT_TRUE(computeWithOverrideProfile(full));
+  EXPECT_NEAR(waypointAt(full, 2).getTime(), 4.0, 5e-3);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, upsampledWaypointsKeepTheirMovesScaling)  // NOLINT
+{
+  CompositeInstruction sparse = joint1Program({ 0, 1, 2 });
+  ASSERT_TRUE(computeWithSlowMove(sparse, 2));
+  const double slowed_from = waypointAt(sparse, 1).getTime();
+
+  auto profile = createOverrideProfile();
+  profile->upsample_dt = 0.05;
+  CompositeInstruction dense = joint1Program({ 0, 1, 2 });
+  dense[2].as<MoveInstructionPoly>().setProfile("SLOW");
+  ASSERT_TRUE(computeWithOverrideProfile(dense, profile, slowMoveProfiles()));
+
+  int slowed = 0;
+  for (const auto& move : dense.flatten(moveFilter))
+  {
+    const auto& waypoint = move.get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+    if (!(waypoint.getTime() > slowed_from))
+      continue;
+    ++slowed;
+    EXPECT_LE(std::abs(waypoint.getVelocity()[0]), 0.5 * (1 + 1e-9)) << "at " << waypoint.getTime();
+    EXPECT_LE(std::abs(waypoint.getAcceleration()[0]), 0.5 * (1 + 1e-3)) << "at " << waypoint.getTime();
+  }
+  EXPECT_GT(slowed, 1);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, stillProgramWithMoveProfilesIsUnchanged)  // NOLINT
+{
+  CompositeInstruction slowed = joint1Program({ 0, 0 });
+  ASSERT_TRUE(computeWithSlowMove(slowed, 1));
+
+  CompositeInstruction plain = joint1Program({ 0, 0 });
+  ASSERT_TRUE(computeWithOverrideProfile(plain));
+  expectSameTiming(slowed, plain);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, invalidMoveProfileFactorsAreRejected)  // NOLINT
+{
+  const auto message = [this](double velocity_factor, double acceleration_factor) -> std::string {
+    CompositeInstruction program = joint1Program({ 0, 1, 2 });
+    program[1].as<MoveInstructionPoly>().setProfile("BAD");
+    const MoveProfiles bad{
+      { "BAD", std::make_shared<TimeOptimalTrajectoryGenerationMoveProfile>(velocity_factor, acceleration_factor) }
+    };
+    try
+    {
+      computeWithOverrideProfile(program, createOverrideProfile(), bad);
+    }
+    catch (const std::runtime_error& e)
+    {
+      return e.what();
+    }
+    return {};
+  };
+  for (double factor : { 0.0, 1.5, std::numeric_limits<double>::quiet_NaN() })
+  {
+    EXPECT_EQ(message(factor, 1.0),
+              "TimeOptimalTrajectoryGeneration, move profile velocity scale factor must be in (0, 1]!")
+        << factor;
+    EXPECT_EQ(message(1.0, factor),
+              "TimeOptimalTrajectoryGeneration, move profile acceleration scale factor must be in (0, 1]!")
+        << factor;
+  }
 }
 
 int main(int argc, char** argv)
