@@ -43,6 +43,11 @@ public:
   RuckigTrajectorySmoothing(RuckigTrajectorySmoothing&&) = delete;
   RuckigTrajectorySmoothing& operator=(RuckigTrajectorySmoothing&&) = delete;
 
+  /**
+   * @brief Smooth the program's velocities and accelerations with Ruckig, stretching its times where needed
+   * @details When it returns false, the cause is logged and the program is unchanged.
+   * @return True if successful, otherwise false
+   */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,
                const tesseract::environment::Environment& env,
                const tesseract::common::ProfileDictionary& profiles) const override;
