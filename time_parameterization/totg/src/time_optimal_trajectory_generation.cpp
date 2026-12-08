@@ -924,6 +924,7 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
 {
   const double step_size = 0.001;
   const double accuracy = 0.000001;
+  const double start_path_pos = path_pos;
 
   // Start the scan one step past path_pos, so the switching point it brackets lies past path_pos and a search that
   // resumes from it advances. Where the two slopes agree to rounding, as under very high velocity limits, path_pos
@@ -961,6 +962,26 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
     else
     {
       after_path_pos = path_pos;
+    }
+  }
+
+  // The minimum path acceleration on the velocity limit curve jumps where the curvature does, at a segment end, and the
+  // scan for (40) brackets such a jump as it would a zero. A segment end in the bracket is the switching point, by
+  // (41)-(42) (Kunz and Stilman 2012, Section VII-B.2), or lies within the search's accuracy of a zero of (40). Only a
+  // segment end past the search's start counts, so a search that resumes from it advances. A lookup at the segment end
+  // reads the segment after it, so the accelerations are read EPS inside each side, as at the discontinuities the
+  // acceleration search finds
+  for (const auto& [switching_path_pos, discontinuity] : path_.getSwitchingPoints())
+  {
+    if (switching_path_pos > after_path_pos)
+      break;
+    if (discontinuity && switching_path_pos > start_path_pos && before_path_pos < switching_path_pos)
+    {
+      const double switching_path_vel = getVelocityMaxPathVelocity(switching_path_pos);
+      before_acceleration = getMinMaxPathAcceleration(switching_path_pos - EPS, switching_path_vel, false);
+      after_acceleration = getMinMaxPathAcceleration(switching_path_pos + EPS, switching_path_vel, true);
+      next_switching_point = TrajectoryStep(switching_path_pos, switching_path_vel);
+      return false;
     }
   }
 

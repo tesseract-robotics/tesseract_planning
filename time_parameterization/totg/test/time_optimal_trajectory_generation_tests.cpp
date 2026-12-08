@@ -1545,6 +1545,27 @@ double worstAccelerationInSteps(const Path& path,
   }
   return worst;
 }
+
+/** @brief A program for the trajectory: waypoints, joint limits and the path's blend deviation */
+struct Program
+{
+  Eigen::MatrixXd waypoints;
+  Eigen::VectorXd max_velocity;
+  Eigen::VectorXd max_acceleration;
+  double max_deviation{ 0.1 };
+};
+
+/** @brief Expect each program's trajectory to be valid and within 1.05 times its acceleration limits in every step */
+void expectValidWithinAccelerationLimits(const std::vector<Program>& programs)
+{
+  for (std::size_t i = 0; i < programs.size(); ++i)
+  {
+    const Path path(asWaypoints(programs[i].waypoints), programs[i].max_deviation);
+    const Trajectory trajectory(path, programs[i].max_velocity, programs[i].max_acceleration);
+    ASSERT_TRUE(trajectory.isValid()) << i;
+    EXPECT_LT(worstAccelerationInSteps(path, trajectory, programs[i].max_acceleration, 0.001), 1.05) << i;
+  }
+}
 }  // namespace
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, oracleSeesStepsShorterThanItsProbe)  // NOLINT
@@ -1775,6 +1796,46 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, reportedAccelerationsFollowTheProfil
   const Eigen::VectorXd difference = trajectory.getVelocity(trajectory.getPathData(h)) / h;
   EXPECT_TRUE(trajectory.getAcceleration(start).isApprox(difference, 1e-4))
       << trajectory.getAcceleration(start).transpose() << " vs " << difference.transpose();
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, velocitySwitchingPointOnAJoinStaysWithinTheLimits)  // NOLINT
+{
+  // Random waypoints whose velocity limit curve, where a blend meets the next line, turns from one the minimum path
+  // acceleration leaves upwards to one it can follow: the minimum path acceleration on the curve jumps there with the
+  // curvature, and the backward pass from that segment end decelerates as the blend before it allows
+  std::vector<Program> programs(3);
+  programs[0].waypoints.resize(7, 2);
+  programs[0].waypoints << 0, 0, 0.29428334736515599, -0.35315263317889606, 0.34835634045971203, -0.51635186259901023,
+      0.56852768786685037, -0.76946672210982736, 0.17625901701341046, -0.75313661230659645, -0.19214423966219435,
+      -0.64235633535298198, -0.55502064599692802, -0.86872333675114621;
+  programs[0].max_velocity = Eigen::Vector2d(1.0937091183373893, 0.57891222626981087);
+  programs[0].max_acceleration = Eigen::Vector2d(0.56940870124877896, 1.0960261648357332);
+  programs[1].waypoints.resize(5, 2);
+  programs[1].waypoints << 0, 0, 0.22982497570004368, -0.25605961761744189, 0.46211116347802172, -0.31800369412291296,
+      0.74777775137350244, -0.63097130104818433, 0.41506127239760082, -0.28478654970924322;
+  programs[1].max_velocity = Eigen::Vector2d(0.50994218328608065, 1.3342173528806756);
+  programs[1].max_acceleration = Eigen::Vector2d(0.89625919121808617, 0.50998993920198776);
+  programs[2].waypoints.resize(8, 2);
+  programs[2].waypoints << 0, 0, -0.3728494112567563, -0.37801905946694664, -0.73485861126190732, -0.5211173291630985,
+      -1.048402160991039, -0.7532533723851218, -1.1659661959529048, -0.69216688424907458, -0.78357258119920881,
+      -0.66011964389477407, -1.142407634845767, -0.47204006820036126, -0.95261448477664312, -0.68239219595048517;
+  programs[2].max_velocity = Eigen::Vector2d(0.8344060570542956, 1.3707099975236372);
+  programs[2].max_acceleration = Eigen::Vector2d(1.1320460140560789, 0.51697951466555925);
+  expectValidWithinAccelerationLimits(programs);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, velocitySwitchingPointNearAJoinStaysWithinTheLimits)  // NOLINT
+{
+  // Random waypoints with a velocity limit scaled so that, on a blend, the slope of the minimum-acceleration trajectory
+  // falls to the velocity limit curve's 3e-7 before the blend meets the next line: a switching point within the
+  // search's accuracy of the segment end
+  Eigen::MatrixXd waypoints(6, 2);
+  waypoints << 0, 0, -0.31649758464349331, -0.23679879905245393, -0.49993263501901675, -0.406499619179987,
+      -0.8353866630749881, -0.60777940741774839, -0.72056521077334457, -0.98436933054221687, -0.60779584950852084,
+      -0.99771276713144208;
+  const Eigen::Vector2d max_velocity(0.86575111890115708, 0.66015347993536211);
+  const Eigen::Vector2d max_acceleration(1.3209732291170391, 0.98389769336924671);
+  expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.1 } });
 }
 
 int main(int argc, char** argv)
