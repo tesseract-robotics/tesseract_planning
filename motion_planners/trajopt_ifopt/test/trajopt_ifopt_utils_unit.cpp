@@ -60,10 +60,12 @@ protected:
   {
     auto locator = std::make_shared<tesseract::common::GeneralResourceLocator>();
     env_ = std::make_shared<tesseract::environment::Environment>();
-    std::filesystem::path urdf_path(
-        locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.urdf")->getFilePath());
-    std::filesystem::path srdf_path(
-        locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.srdf")->getFilePath());
+    const auto urdf_resource = locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.urdf");
+    ASSERT_NE(urdf_resource, nullptr);
+    const auto srdf_resource = locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.srdf");
+    ASSERT_NE(srdf_resource, nullptr);
+    const std::filesystem::path urdf_path(urdf_resource->getFilePath());
+    const std::filesystem::path srdf_path(srdf_resource->getFilePath());
     ASSERT_TRUE(env_->init(urdf_path, srdf_path, locator));
 
     auto manip = env_->getJointGroup(manip_info_.manipulator);
