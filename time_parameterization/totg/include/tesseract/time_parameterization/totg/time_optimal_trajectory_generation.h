@@ -46,6 +46,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <list>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 #include <cassert>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
@@ -98,6 +99,17 @@ public:
 
 namespace totg
 {
+/** @brief Factors that scale the velocity and acceleration limits along a stretch of a path */
+struct LimitScale
+{
+  double velocity{ 1.0 };
+  double acceleration{ 1.0 };
+  bool operator==(const LimitScale& other) const
+  {
+    return velocity == other.velocity && acceleration == other.acceleration;
+  }
+};
+
 class PathSegment
 {
 public:
@@ -126,15 +138,25 @@ public:
   virtual std::unique_ptr<PathSegment> clone() const = 0;
 
   double position_{ 0 };
+  LimitScale limit_scale_;
 
 protected:
   double length_{ 0 };
 };
 
+/** @brief A path position resolved to the segment it lies on */
+struct SegmentPosition
+{
+  /** @brief The segment, owned by the path, so valid while the path is */
+  const PathSegment* segment{ nullptr };
+  /** @brief The position along the segment, measured from its start */
+  double s{ 0 };
+};
+
 /**
  * @brief A piecewise linear path through waypoints, with its corners blended
- * @details getConfig, getTangent and getCurvature resume their segment lookup from the last one, so they must not be
- * called concurrently on one object.
+ * @details getConfig, getTangent, getCurvature, getLimitScale and getSegmentPosition resume their segment lookup from
+ * the last one, so they must not be called concurrently on one object.
  */
 class Path
 {
@@ -144,11 +166,18 @@ public:
    * @details With max_deviation <= 0, the default included, the corners are left unblended, and a Trajectory along
    * them reports velocity jumps that no finite acceleration can follow. TimeOptimalTrajectoryGeneration::compute
    * rejects such a tolerance. A line or blend of zero length is left out.
+   *
+   * Entry i of limit_scales scales the limits along the motion into waypoint i, entry 0 being ignored; a blend at a
+   * waypoint is split at its middle, where the waypoint lies, when the two entries differ: the half before takes entry
+   * i, the half after entry i + 1. Empty means all 1.
    * @throws std::invalid_argument with fewer than two waypoints, with a waypoint that is not finite or whose size
    * differs from the first waypoint's, with waypoints that all coincide, with waypoints whose path length is not
-   * finite, or with a blend whose start or end is not finite
+   * finite, with a blend whose start or end is not finite, with limit_scales non-empty and of a size other than the
+   * number of waypoints, or with a factor of entries 1 onwards that is not finite and positive
    */
-  Path(const std::list<Eigen::VectorXd>& path, double max_deviation = 0.0);
+  Path(const std::list<Eigen::VectorXd>& path,
+       double max_deviation = 0.0,
+       const std::vector<LimitScale>& limit_scales = {});
   ~Path() = default;
   Path(const Path& path);
   Path& operator=(const Path&) = delete;
@@ -184,6 +213,33 @@ public:
    * arc's middle at getMapping()[i]
    */
   bool isBlended(std::size_t i) const;
+  /**
+   * @brief The limit factors of the segment at path position s
+   * @details At a segment's start position this is that segment, the one after the join; any position short of it reads
+   * the segment before. The two sides of a limit step are read this way
+   */
+  LimitScale getLimitScale(double s) const;
+  /**
+   * @brief The segment at path position s, found by a single lookup, and s's position along it
+   * @details The segment's getTangent, getCurvature and limit_scale_ at that position are bit for bit what getTangent,
+   * getCurvature and getLimitScale return at s, so one call serves a caller that needs several of them
+   */
+  SegmentPosition getSegmentPosition(double s) const;
+  /** @brief Whether s is the start of a segment whose limit factors differ from those of the previous segment */
+  bool isLimitStep(double s) const;
+  /**
+   * @brief Whether s lies within rounding of a limit step: within 4 ulps of one, the ulp taken at the step. A switching
+   * point other than a discontinuity that lies there is that step: it is no switching point candidate of its own, and
+   * no neighbour that bounds another switching point's reads
+   */
+  bool isWithinRoundingOfLimitStep(double s) const;
+  /**
+   * @brief Whether getLimitScale reads a different velocity factor at s than just short of it, s being the start of a
+   * segment
+   */
+  bool isVelocityLimitStep(double s) const;
+  /** @brief The first position past s where isVelocityLimitStep holds, or infinity if there is none */
+  double getNextVelocityLimitStep(double s) const;
 
 private:
   PathSegment* getPathSegment(double& s) const;
@@ -193,6 +249,13 @@ private:
   std::list<std::pair<double, bool>> switching_points_;
   std::vector<double> segment_ends_;
   bool has_reversal_{ false };
+  /**
+   * @brief The start positions of the segments that change the limit factors, ascending; each is the segment's own
+   * position_, which isLimitStep matches exactly
+   */
+  std::vector<double> limit_steps_;
+  /** @brief The positions isVelocityLimitStep holds at, ascending; each is a segment's own position_ */
+  std::vector<double> velocity_limit_steps_;
   std::list<std::unique_ptr<PathSegment>> path_segments_;
   /** @brief The segment the last lookup found, where the next one starts */
   mutable std::list<std::unique_ptr<PathSegment>>::const_iterator cursor_;
@@ -251,7 +314,10 @@ public:
   /**
    * @brief Return the path data for a given point in time
    * @details A time before 0 or after getDuration() reads the first or last point, and a NaN time gives a NaN path
-   * position and velocity
+   * position and velocity. At the time of a step on a limit step the acceleration has a value on each side: this reads
+   * the side with the lower acceleration factor, whose value lies within the limits of both, and the side after the
+   * step at equal factors. On the side before the step, the path position read is the largest below the step, so the
+   * tangent and curvature are those of the segment there
    */
   PathData getPathData(double time) const;
   /** @brief Return the position/configuration vector for a given point in time */
@@ -316,7 +382,12 @@ private:
     double path_acc_{ 0 };
   };
 
+  /**
+   * @param resume_at_limit_step Whether path_pos lies just short of a limit step on which the forward pass stopped
+   * @return True at the end of the path
+   */
   bool getNextSwitchingPoint(double path_pos,
+                             bool resume_at_limit_step,
                              TrajectoryStep& next_switching_point,
                              double& before_acceleration,
                              double& after_acceleration);
@@ -324,24 +395,49 @@ private:
                                          TrajectoryStep& next_switching_point,
                                          double& before_acceleration,
                                          double& after_acceleration);
+  /** @param resume_at_limit_step As for getNextSwitchingPoint */
   bool getNextVelocitySwitchingPoint(double path_pos,
+                                     bool resume_at_limit_step,
                                      TrajectoryStep& next_switching_point,
                                      double& before_acceleration,
                                      double& after_acceleration);
-  bool integrateForward(std::list<TrajectoryStep>& trajectory, double acceleration);
+  /**
+   * @brief Integrate forward from the trajectory's last step, at the maximum acceleration and along the velocity curve
+   * @param stopped_at_limit_step Set if the pass stopped on a step down of the limit curve: its last step then lies on
+   * the step, above the limit after it
+   * @return True at the end of the path or on an invalid trajectory; false where the next switching point is needed
+   */
+  bool integrateForward(std::list<TrajectoryStep>& trajectory, double acceleration, bool& stopped_at_limit_step);
   void
   integrateBackward(std::list<TrajectoryStep>& start_trajectory, double path_pos, double path_vel, double acceleration);
   double getMinMaxPathAcceleration(double path_position, double path_velocity, bool max);
   double getMinMaxPhaseSlope(double path_position, double path_velocity, bool max);
   double getAccelerationMaxPathVelocity(double path_pos) const;
   double getVelocityMaxPathVelocity(double path_pos) const;
-  double getAccelerationMaxPathVelocityDeriv(double path_pos);
+  /** @brief The derivative of the acceleration curve, a central difference over step on each side of path_pos */
+  double getAccelerationMaxPathVelocityDeriv(double path_pos, double step = 0.000001);
   double getVelocityMaxPathVelocityDeriv(double path_pos);
+  /** @brief The limit curve, the lower of the acceleration and velocity curves */
+  double getMaxPathVelocity(double path_pos) const;
+  /**
+   * @brief The derivative of the limit curve, that of whichever curve is the lower one at path_pos, the acceleration
+   * curve's a central difference over step on each side
+   */
+  double getMaxPathVelocityDeriv(double path_pos, double step = 0.000001);
+  /**
+   * @brief How far inside each side of the switching point at path_pos it is read: 1e-6, or a third of the distance to
+   * the neighbouring switching point on that side where that is closer than 3e-6 and either point is a limit step, so
+   * that the reads at that distance, the derivatives at twice it and their finite differences over it stay between the
+   * two points. A switching point within rounding of a limit step is no neighbour of its own: it is that step
+   * @return The distances before and after path_pos
+   */
+  std::pair<double, double> readOffsets(double path_pos) const;
   /**
    * @brief Write the tangent at path_pos into tangent_buffer_, and the curvature into curvature_buffer_ if curvature is
    * set, computing only what a last read at the same position left out
+   * @return The limit factors at path_pos
    */
-  void readPath(double path_pos, bool curvature) const;
+  LimitScale readPath(double path_pos, bool curvature) const;
 
   std::list<TrajectoryStep>::const_iterator getTrajectorySegment(double time) const;
   std::list<TrajectoryStep>::const_iterator getTrajectorySegmentFromDist(double pos) const;
@@ -385,7 +481,12 @@ private:
   mutable double read_path_pos_{ std::numeric_limits<double>::quiet_NaN() };
   /** @brief Whether curvature_buffer_ holds the curvature at read_path_pos_ */
   mutable bool read_curvature_{ false };
-  /** @brief Per joint whose tangent is not zero, its acceleration limit over the tangent's magnitude */
+  /** @brief The limit factors at read_path_pos_ */
+  mutable LimitScale read_scale_;
+  /**
+   * @brief Per joint whose tangent is not zero, its acceleration limit times the segment's acceleration factor, over
+   * the tangent's magnitude
+   */
   mutable Eigen::VectorXd acceleration_over_tangent_;
   /** @brief Per joint whose tangent is not zero, its curvature over its tangent */
   mutable Eigen::VectorXd curvature_over_tangent_;

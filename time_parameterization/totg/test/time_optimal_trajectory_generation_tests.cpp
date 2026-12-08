@@ -70,8 +70,10 @@
 using namespace tesseract::time_parameterization;
 using namespace tesseract::command_language;
 
+using tesseract::time_parameterization::totg::LimitScale;
 using tesseract::time_parameterization::totg::Path;
 using tesseract::time_parameterization::totg::PathData;
+using tesseract::time_parameterization::totg::SegmentPosition;
 using tesseract::time_parameterization::totg::Trajectory;
 
 class TimeOptimalTrajectoryGenerationUnit : public ::testing::Test
@@ -909,6 +911,14 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, pathLookupsInAnyOrderMatchAFreshPath
     expectSameBits(path.getConfig(s), fresh.getConfig(s));
     expectSameBits(path.getTangent(s), fresh.getTangent(s));
     expectSameBits(path.getCurvature(s), fresh.getCurvature(s));
+    const SegmentPosition at = path.getSegmentPosition(s);
+    Eigen::VectorXd tangent;
+    at.segment->getTangent(at.s, tangent);
+    expectSameBits(tangent, fresh.getTangent(s));
+    Eigen::VectorXd curvature;
+    at.segment->getCurvature(at.s, curvature);
+    expectSameBits(curvature, fresh.getCurvature(s));
+    EXPECT_EQ(at.segment->limit_scale_, fresh.getLimitScale(s));
   }
 
   // The lines that meet at the second waypoint, approached from below and from above
@@ -1597,6 +1607,7 @@ namespace
 {
 /**
  * @brief The worst exact joint acceleration T(s) s'' + K(s) s'^2 inside any integration step, divided by the limit
+ * there, max_acceleration scaled by the path's local acceleration factor
  * @details Recovers the steps from lookups at a probe interval well below time_step and at the time of every segment
  * end, so it reads every step longer than the probe interval and every step that starts on a segment end; a step it
  * does not read counts as part of the step before. Each step's s'' is the path acceleration a lookup inside it reports.
@@ -1642,7 +1653,8 @@ double worstAccelerationInSteps(const Path& path,
       const double s = steps[i].s + (fraction * ds);
       const double v = steps[i].v + (fraction * dt * sdd);
       const Eigen::VectorXd a = path.getTangent(s) * sdd + path.getCurvature(s) * v * v;
-      worst = std::max(worst, a.cwiseAbs().cwiseQuotient(max_acceleration).maxCoeff());
+      const Eigen::VectorXd limit = max_acceleration * path.getLimitScale(s).acceleration;
+      worst = std::max(worst, a.cwiseAbs().cwiseQuotient(limit).maxCoeff());
     }
   }
   return worst;
@@ -1699,9 +1711,11 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, oracleSeesStepsShorterThanItsProbe) 
   EXPECT_LT(worstAccelerationInSteps(short_path, short_trajectory, short_max_acceleration, 0.001), 1.05);
 }
 
-TEST_F(TimeOptimalTrajectoryGenerationUnit, integrationStepsKeepTheAccelerationLimit)  // NOLINT
+namespace
 {
-  // Dense random waypoints, whose backward pass decelerates from lines into blends
+/** @brief Dense random waypoints, whose backward pass decelerates from lines into blends */
+std::list<Eigen::VectorXd> denseRandomWaypoints()
+{
   Eigen::MatrixXd waypoints(17, 6);
   waypoints << -0.65579606047800976, 1.6305341103863198, 0.88375613919118434, 1.3792520549974243, 1.7297410090512955,
       0.49512407542683956, -0.64119901666227186, 1.6171914013989865, 0.88087381761232797, 1.373922123016432,
@@ -1724,6 +1738,50 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, integrationStepsKeepTheAccelerationL
       -0.66622953226728421, 1.5432965727050212, 0.89346645327788454, 1.2935351176906522, 1.7670554413385506,
       0.50847057964665465, -0.67351162523156705, 1.5487164714846922, 0.89654305428978187, 1.3077168078161017,
       1.7550246475502032, 0.49900248878812331;
+  return asWaypoints(waypoints);
+}
+
+/** @brief Expect the same duration, and the same bits in every point state's time, velocity and acceleration */
+void expectSameStates(const Trajectory& actual, const Trajectory& expected)
+{
+  expectSameBits(actual.getDuration(), expected.getDuration());
+  const auto actual_states = actual.getPointStates();
+  const auto expected_states = expected.getPointStates();
+  if (!actual_states.has_value() || !expected_states.has_value())
+    GTEST_FAIL() << "a valid trajectory has point states";
+  ASSERT_EQ(actual_states->size(), expected_states->size());
+  for (std::size_t j = 0; j < expected_states->size(); ++j)
+  {
+    expectSameBits((*actual_states)[j].time, (*expected_states)[j].time);
+    expectSameBits((*actual_states)[j].velocity, (*expected_states)[j].velocity);
+    expectSameBits((*actual_states)[j].acceleration, (*expected_states)[j].acceleration);
+  }
+}
+}  // namespace
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, uniformScalesMatchScaledLimits)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> waypoints = denseRandomWaypoints();
+  Eigen::VectorXd v(6);
+  v << 0.9, 1.3, 0.7, 1.1, 1.7, 0.6;
+  Eigen::VectorXd a(6);
+  a << 1.2, 0.8, 1.5, 0.9, 1.1, 1.4;
+  // Factors that are not powers of two, so that multiplying before or after dividing by the tangent differs in
+  // rounding, and unit factors, which match a path without factors
+  for (const LimitScale scale : { LimitScale{ 0.3, 0.7 }, LimitScale{ 1.0, 1.0 } })
+  {
+    SCOPED_TRACE("factors " + std::to_string(scale.velocity) + " " + std::to_string(scale.acceleration));
+    const Trajectory scaled_limits(Path(waypoints, 0.1), v * scale.velocity, a * scale.acceleration);
+    const Trajectory scaled_path(Path(waypoints, 0.1, std::vector<LimitScale>(waypoints.size(), scale)), v, a);
+    ASSERT_TRUE(scaled_limits.isValid() && scaled_path.isValid());
+    expectSameStates(scaled_path, scaled_limits);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, integrationStepsKeepTheAccelerationLimit)  // NOLINT
+{
+  // Dense random waypoints, whose backward pass decelerates from lines into blends
+  const std::list<Eigen::VectorXd> waypoints = denseRandomWaypoints();
   Eigen::VectorXd max_velocity(6);
   max_velocity << 0.7483295128489762, 1.2746354603674193, 1.8479081329738245, 1.1446014158050404, 1.7600521322113427,
       0.77593825559627749;
@@ -1731,7 +1789,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, integrationStepsKeepTheAccelerationL
   max_acceleration << 0.89230822956140776, 1.5009400983009549, 0.82768002176751199, 1.2866478274695268,
       1.2981213905675786, 0.5019603210569894;
 
-  const Path path(asWaypoints(waypoints), 0.1);
+  const Path path(waypoints, 0.1);
   const Trajectory trajectory(path, max_velocity, max_acceleration);
   ASSERT_TRUE(trajectory.isValid());
 
@@ -3062,6 +3120,781 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, invalidUpsamplingIsRejected)  // NOL
     expectSameBits(waypointAt(failing, i).getTime(), waypointAt(before, i).getTime());
     expectSameBits(waypointAt(failing, i).getVelocity(), waypointAt(before, i).getVelocity());
   }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathSplitsABlendBetweenDifferingFactors)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Path path(corner, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.25 } });
+  const double middle = path.getMapping()[1];
+  EXPECT_EQ(path.getLimitScale(0.1), (LimitScale{ 1.0, 1.0 }));                          // line into waypoint 1
+  EXPECT_EQ(path.getLimitScale(std::nextafter(middle, 0.0)), (LimitScale{ 1.0, 1.0 }));  // half before it
+  EXPECT_EQ(path.getLimitScale(middle), (LimitScale{ 0.5, 0.25 }));                      // half after it
+  EXPECT_EQ(path.getLimitScale(path.getLength() - 0.01), (LimitScale{ 0.5, 0.25 }));     // line into waypoint 2
+  const std::vector<double>& ends = path.getSegmentEnds();
+  ASSERT_EQ(ends.size(), std::size_t{ 3 });
+  EXPECT_FALSE(path.isLimitStep(ends[0]));
+  expectSameBits(ends[1], middle);
+  EXPECT_TRUE(path.isLimitStep(middle));
+  EXPECT_FALSE(path.isLimitStep(ends[2]));
+  // A blend of zero length, at collinear waypoints, is left out: the factors step where the lines meet
+  const std::list<Eigen::VectorXd> collinear{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(2, 0) };
+  const Path straight(collinear, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.25 } });
+  ASSERT_EQ(straight.getSegmentEnds().size(), std::size_t{ 1 });
+  EXPECT_TRUE(straight.isLimitStep(straight.getMapping()[1]));
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathSplitsABlendAtItsNextVelocityLimitStep)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Path split(corner, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.25 } });
+  const double middle = split.getMapping()[1];
+  expectSameBits(split.getNextVelocityLimitStep(0.0), middle);
+  expectSameBits(split.getNextVelocityLimitStep(std::nextafter(middle, 0.0)), middle);
+  EXPECT_EQ(split.getNextVelocityLimitStep(middle), std::numeric_limits<double>::infinity());
+  const Path equal(corner, 0.1, { {}, { 0.5, 1.0 }, { 0.5, 0.25 } });
+  EXPECT_TRUE(equal.isLimitStep(equal.getMapping()[1]));
+  EXPECT_EQ(equal.getNextVelocityLimitStep(0.0), std::numeric_limits<double>::infinity());
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathKeepsABlendWholeBetweenEqualFactors)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Path slow(corner, 0.1, { {}, { 0.5, 0.25 }, { 0.5, 0.25 } });
+  EXPECT_EQ(slow.getSegmentEnds().size(), std::size_t{ 2 });
+  for (const auto& [s, discontinuity] : slow.getSwitchingPoints())
+    EXPECT_FALSE(slow.isLimitStep(s)) << s;
+  // Factors of 1 throughout build the path an empty list builds
+  const Path scaled(corner, 0.1, { {}, { 1.0, 1.0 }, { 1.0, 1.0 } });
+  const Path plain(corner, 0.1);
+  EXPECT_EQ(scaled.getSwitchingPoints(), plain.getSwitchingPoints());
+  expectSameBits(scaled.getLength(), plain.getLength());
+  for (int i = 0; i < 50; ++i)
+  {
+    const double s = plain.getLength() * i / 49.0;
+    expectSameBits(scaled.getConfig(s), plain.getConfig(s));
+    expectSameBits(scaled.getTangent(s), plain.getTangent(s));
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendHalvesMatchTheWholeArc)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector3d(0, 0, 0),
+                                           Eigen::Vector3d(1, 0.2, 0.1),
+                                           Eigen::Vector3d(1.3, 1, -0.4) };
+  const Path whole(corner, 0.1);
+  const Path split(corner, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.25 } });
+  const double start = whole.getSegmentEnds()[0];
+  const double end = whole.getSegmentEnds()[1];
+  // The end itself is a segment end of both paths, each placed by its own sum of segment lengths
+  for (int i = 0; i < 100; ++i)
+  {
+    const double s = start + ((end - start) * i / 100.0);
+    EXPECT_LT((split.getConfig(s) - whole.getConfig(s)).norm(), 1e-12) << s;
+    EXPECT_LT((split.getTangent(s) - whole.getTangent(s)).norm(), 1e-12) << s;
+    EXPECT_LT((split.getCurvature(s) - whole.getCurvature(s)).norm(), 1e-12) << s;
+  }
+  const auto pointsOf = [](const Path& path, bool discontinuity) {
+    std::vector<double> points;
+    for (const auto& [s, is_discontinuity] : path.getSwitchingPoints())
+    {
+      if (is_discontinuity == discontinuity)
+        points.push_back(s);
+    }
+    return points;
+  };
+  const auto expectNear = [](const std::vector<double>& actual, const std::vector<double>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i)
+      EXPECT_NEAR(actual[i], expected[i], 1e-12) << i;
+  };
+  expectNear(pointsOf(split, false), pointsOf(whole, false));
+  std::vector<double> ends = pointsOf(whole, true);
+  ends.push_back(split.getMapping()[1]);
+  std::sort(ends.begin(), ends.end());
+  expectNear(pointsOf(split, true), ends);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, copiedPathKeepsTheSplit)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Path split(corner, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.25 } });
+  const Path copy(split);  // NOLINT(performance-unnecessary-copy-initialization)
+  const std::vector<double>& ends = split.getSegmentEnds();
+  const double middle = split.getMapping()[1];
+  for (const double s : { middle, std::nextafter(middle, 0.0), 0.5 * (ends[0] + middle), 0.5 * (middle + ends[2]) })
+  {
+    SCOPED_TRACE(s);
+    expectSameBits(copy.getConfig(s), split.getConfig(s));
+    expectSameBits(copy.getTangent(s), split.getTangent(s));
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathWithoutScalesHasNoLimitSteps)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Path path(corner, 0.1);
+  for (const auto& [s, discontinuity] : path.getSwitchingPoints())
+    EXPECT_FALSE(path.isLimitStep(s));
+  EXPECT_EQ(path.getLimitScale(0.5), LimitScale{});
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathRejectsBadScales)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> line{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0) };
+  EXPECT_THROW(Path(line, 0.1, { {}, {}, {} }), std::invalid_argument);
+  for (double bad : { 0.0, -1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
+  {
+    EXPECT_THROW(Path(line, 0.1, { {}, { bad, 1.0 } }), std::invalid_argument) << bad;
+    EXPECT_THROW(Path(line, 0.1, { {}, { 1.0, bad } }), std::invalid_argument) << bad;
+  }
+  EXPECT_NO_THROW(Path(line, 0.1, { { 0.0, 0.0 }, {} }));  // entry 0 is ignored
+}
+
+namespace
+{
+/**
+ * @brief The worst joint velocity |f'(s)| s' at a sample every 1e-4 s, divided by the limit there, max_velocity scaled
+ * by the path's local velocity factor
+ */
+double worstVelocity(const Path& path, const Trajectory& trajectory, const Eigen::VectorXd& max_velocity)
+{
+  double worst{ 0 };
+  for (int i = 0; i * 1e-4 <= trajectory.getDuration(); ++i)
+  {
+    const PathData data = trajectory.getPathData(i * 1e-4);
+    const Eigen::VectorXd limit = max_velocity * path.getLimitScale(data.path_pos).velocity;
+    worst = std::max(worst, trajectory.getVelocity(data).cwiseAbs().cwiseQuotient(limit).maxCoeff());
+  }
+  return worst;
+}
+
+/** @brief Expect a valid trajectory along the path, within the limits scaled by the path's factors */
+void expectWithinScaledLimits(const Path& path,
+                              const Eigen::VectorXd& max_velocity,
+                              const Eigen::VectorXd& max_acceleration,
+                              double time_step = 0.001)
+{
+  const Trajectory trajectory(path, max_velocity, max_acceleration, time_step);
+  ASSERT_TRUE(trajectory.isValid());
+  EXPECT_LT(worstAccelerationInSteps(path, trajectory, max_acceleration, time_step), 1.05);
+  EXPECT_LT(worstVelocity(path, trajectory, max_velocity), 1.0 + 1e-4);
+}
+}  // namespace
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, motionChangesSpeedAtASlowerStretch)  // NOLINT
+{
+  // Into the slower stretch: accelerate to 1, cruise, brake to 0.5 by s = 1, cruise at 0.5, brake at 0.5: 1 + 0.125 +
+  // 0.5 + 1.5 + 1 s. Out of it: accelerate to 0.5 at 0.5, cruise at 0.5, accelerate to 1 from s = 1, cruise, brake: 1 +
+  // 1.5 + 0.5 + 0.125 + 1 s
+  const std::list<Eigen::VectorXd> collinear{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(2, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const LimitScale full{ 1.0, 1.0 };
+  const LimitScale half{ 0.5, 0.5 };
+  for (const bool into_slower : { true, false })
+  {
+    SCOPED_TRACE(into_slower ? "into the slower stretch" : "out of the slower stretch");
+    const Path path(collinear, 0.1, { {}, into_slower ? full : half, into_slower ? half : full });
+    const Trajectory trajectory(path, v, a);
+    ASSERT_TRUE(trajectory.isValid());
+    EXPECT_NEAR(trajectory.getDuration(), 4.125, 5e-3);
+    EXPECT_NEAR(trajectory.getPathData(trajectory.getTime(1.0)).path_vel, 0.5, 1e-3);
+    EXPECT_LT(worstAccelerationInSteps(path, trajectory, a, 0.001), 1.05);
+    EXPECT_LT(worstVelocity(path, trajectory, v), 1.0 + 1e-4);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, slowerBlendKeepsItsLimits)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(corner, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.5 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, slowerBlendUnderTheVelocityCurveKeepsItsLimits)  // NOLINT
+{
+  // The velocity curve is the lower one and rises from the blend's middle, at first order, so the step down must be
+  // read exactly at the middle, where it is within the velocity limit
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(1.2, 1.1), Eigen::Vector2d(1, 0.3), Eigen::Vector2d(0, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(100, 100);
+  const Path path(corner, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.5 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendAtAJointReversalKeepsItsLimits)  // NOLINT
+{
+  // Joint 2 reverses at the corner, so its tangent is zero at or near the blend's middle, where the factors step
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  // At 0.8 the velocity factor steps where the acceleration curve is the lower one on both sides, so the limit curve
+  // does not step at the middle and the zero tangent there decides the switching point. Offsets of 3e-5 and 4.5e-5 put
+  // the zero tangent about 1.8e-6 and 2.7e-6 from the middle, within the 3e-6 that unconfined reads reach, far beyond
+  // rounding of the step: a switching point of its own
+  const std::vector<std::pair<LimitScale, LimitScale>> pairs{
+    { { 1.0, 1.0 }, { 0.3, 0.3 } }, { { 0.3, 0.3 }, { 1.0, 1.0 } }, { { 1.0, 0.3 }, { 1.0, 1.0 } },
+    { { 0.3, 1.0 }, { 1.0, 1.0 } }, { { 1.0, 1.0 }, { 0.8, 1.0 } }, { { 0.8, 1.0 }, { 1.0, 1.0 } }
+  };
+  for (const double e : { 0.0, 1e-12, 1e-9, 1e-6, -1e-6, 3e-5, -3e-5, 4.5e-5, -4.5e-5 })
+  {
+    const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 1), Eigen::Vector2d(2, e) };
+    for (const auto& [into, out] : pairs)
+    {
+      SCOPED_TRACE("offset " + std::to_string(e) + ", factors " + std::to_string(into.velocity) + " " +
+                   std::to_string(into.acceleration) + " into, " + std::to_string(out.velocity) + " " +
+                   std::to_string(out.acceleration) + " out");
+      expectWithinScaledLimits(Path(corner, 0.1, { {}, into, out }), v, a);
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, shortSplitBlendKeepsItsLimits)  // NOLINT
+{
+  // Halves of about 9e-5 and 4e-6, a few times the distance the step rule reads at on each side of a step. Blends this
+  // tight overshoot the acceleration limit within an integration step whether split or not, so the split blend is held
+  // to the worse of the two whole blends that take either motion's factors
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const LimitScale full{ 1.0, 1.0 };
+  const LimitScale slow{ 0.3, 0.3 };
+  for (const double max_deviation : { 5e-5, 2e-6 })
+  {
+    const auto worstAcceleration = [&](const std::vector<LimitScale>& scales) {
+      const Path path(corner, max_deviation, scales);
+      const Trajectory trajectory(path, v, a);
+      EXPECT_TRUE(trajectory.isValid());
+      EXPECT_LT(worstVelocity(path, trajectory, v), 1.0 + 1e-4);
+      return worstAccelerationInSteps(path, trajectory, a, 0.001);
+    };
+    const double whole = std::max(worstAcceleration({ {}, full, full }), worstAcceleration({ {}, slow, slow }));
+    for (const bool into_slower : { true, false })
+    {
+      SCOPED_TRACE("deviation " + std::to_string(max_deviation) + (into_slower ? ", into slower" : ", out of slower"));
+      EXPECT_LE(worstAcceleration({ {}, into_slower ? full : slow, into_slower ? slow : full }), whole * (1 + 1e-6));
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendNextToAJointReversalKeepsItsLimits)  // NOLINT
+{
+  // At the last corner the acceleration factor steps down at the blend's middle, and a joint's tangent vanishes 1e-6
+  // after it, closer than the step's one-sided reads: the limit curve dips there below its value at the step
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                              Eigen::Vector2d(-0.12802250938897411, -0.33684847817900493),
+                                              Eigen::Vector2d(-0.31918368877327752, -0.46213911916478634),
+                                              Eigen::Vector2d(0.029203921867286098, -0.71355266567019926),
+                                              Eigen::Vector2d(0.37210837101963906, -1.0641058960157295),
+                                              Eigen::Vector2d(0.10234116099057144, -0.98793562815995628),
+                                              Eigen::Vector2d(0.47680226596126235, -1.0305640072424909),
+                                              Eigen::Vector2d(0.27412916326751713, -1.0537958002502994) };
+  const std::vector<LimitScale> scales{ { 0.7, 0.7 },  { 1.0, 1.0 },  { 0.35, 0.2 }, { 0.2, 1.0 },
+                                        { 0.35, 0.7 }, { 0.35, 0.2 }, { 0.2, 0.7 },  { 0.5, 0.2 } };
+  const Eigen::Vector2d v(1.0778911135329494, 1.3174078474506425);
+  const Eigen::Vector2d a(1.4043597733083164, 1.2570481135311531);
+  expectWithinScaledLimits(Path(waypoints, 0.02, scales), v, a, 0.0005);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit,
+       splitBlendAtAJointReversalWithinRoundingOfItsMiddleKeepsItsLimits)  // NOLINT
+{
+  // A joint reverses at the third waypoint, and the switching point where its tangent vanishes, at the blend's middle,
+  // lies one ulp before the split there rather than on it: within rounding of the limit step there, so it is that step.
+  // In the first program both factors step there, and at deviation 0.02 the zero tangent rounds onto the split, leaving
+  // no point of its own, while the one at the sixth waypoint lies one ulp before its split. In the second only the
+  // velocity factor steps there, and the acceleration curve binds on both sides, whose values differ by rounding
+  {
+    SCOPED_TRACE("factors step at the reversal");
+    const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                                Eigen::Vector2d(-0.055880438279025627, 0.066128071642493499),
+                                                Eigen::Vector2d(-0.11176087655805125, 0),
+                                                Eigen::Vector2d(-0.055880438279025627, -0.066128071642493499),
+                                                Eigen::Vector2d(-0.11176087655805125, -0.132256143284987),
+                                                Eigen::Vector2d(-0.055880438279025627, -0.19838421492748048),
+                                                Eigen::Vector2d(0, -0.13225614328498697) };
+    const std::vector<LimitScale> scales{ { 1, 0.5 },   { 1, 0.35 },    { 1, 0.2 }, { 0.7, 1 },
+                                          { 0.7, 0.7 }, { 0.35, 0.35 }, { 1, 0.5 } };
+    const Eigen::Vector2d v(1.0589185511777819, 0.69953891903170673);
+    const Eigen::Vector2d a(1.1202867073325165, 0.93683356541020568);
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+    expectWithinScaledLimits(Path(waypoints, 0.02, scales), v, a, 0.0005);
+  }
+  {
+    SCOPED_TRACE("velocity factor steps down at the reversal");
+    const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                                Eigen::Vector2d(-0.35233591004619219, 0.26511540020652868),
+                                                Eigen::Vector2d(-0.70467182009238438, 0),
+                                                Eigen::Vector2d(-1.0570077301385765, 0.26511540020652868),
+                                                Eigen::Vector2d(-0.70467182009238427, 0.53023080041305737),
+                                                Eigen::Vector2d(-1.0570077301385765, 0.79534620061958605) };
+    const std::vector<LimitScale> scales{ { 0.35, 1 },   { 0.2, 1 },  { 0.7, 0.2 },
+                                          { 0.35, 0.2 }, { 0.35, 1 }, { 0.2, 0.2 } };
+    const Eigen::Vector2d v(0.93912239509380191, 1.013420606535796);
+    const Eigen::Vector2d a(1.066214475925906, 1.2592359651942995);
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendWithAJointReversalJustPastItsMiddleKeepsItsLimits)  // NOLINT
+{
+  // Joint 2 reverses 2e-6 past the blend's middle, far beyond rounding of the step there, so its zero tangent is a
+  // switching point of its own. The velocity curve binds before the middle, and after it the acceleration curve, 1.4e-6
+  // above the velocity curve's value there, which it approaches to 1.2e-7 at the zero tangent. The forward pass reaches
+  // the step on the velocity curve and hits the limit curve between the step and the zero tangent, from where the next
+  // switching point is searched
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 1), Eigen::Vector2d(2, 3.3e-5) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  expectWithinScaledLimits(Path(corner, 0.1, { {}, { 0.3, 1.0 }, { 1.0, 0.372782 } }), v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit,
+       splitBlendWithAJointReversalWithinTheReadDistancePastItsMiddleKeepsItsLimits)  // NOLINT
+{
+  // Joint 2 reverses 6e-7 past the blend's middle, closer to the limit step there than the 1e-6 a switching point's
+  // sides are read at but far beyond rounding of it, so its zero tangent is a switching point of its own, whose reads
+  // and the step's stay between the two. The velocity limit curve binds before the middle and the acceleration limit
+  // curve after it, 1.1e-6 higher at the step and dipping towards the zero tangent. The forward pass, on the velocity
+  // limit curve, hits the limit curve at the step, and the zero tangent is the next switching point
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 1), Eigen::Vector2d(2, 1e-5) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  expectWithinScaledLimits(Path(corner, 0.1, { {}, { 0.3, 1.0 }, { 1.0, 0.3727908 } }), v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit,
+       splitBlendWithAJointReversalWithinTheReadDistanceBeforeItsMiddleKeepsItsLimits)  // NOLINT
+{
+  // The same blend traversed the other way: joint 2 reverses 6e-7 before the middle, the acceleration limit curve binds
+  // before it and the velocity limit curve after it. The zero tangent and then the step down are switching points of
+  // their own, and the backward pass from the step meets the trajectory that leaves the zero tangent
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(2, 1e-5), Eigen::Vector2d(1, 1), Eigen::Vector2d(0, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  expectWithinScaledLimits(Path(corner, 0.1, { {}, { 1.0, 0.3727908 }, { 0.3, 1.0 } }), v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, velocitySwitchingPointJustShortOfAVelocityStepKeepsItsLimits)  // NOLINT
+{
+  // The slower side's velocity curve turns from a sink into a source closer to the blend's middle, where the
+  // velocity factor steps up, than one step of the velocity switching point search
+  {
+    SCOPED_TRACE("velocity factor steps");
+    const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                                Eigen::Vector2d(-0.017419798037533376, 0.30507155288638937),
+                                                Eigen::Vector2d(-0.15532663583830097, 0.19917249639076295),
+                                                Eigen::Vector2d(-0.15735088121009772, -0.16509327090833414),
+                                                Eigen::Vector2d(-0.13313464200679981, -0.25716210722886756),
+                                                Eigen::Vector2d(-0.077229118739062491, -0.56677247229580818),
+                                                Eigen::Vector2d(-0.010972178471265789, -0.37159166805206284),
+                                                Eigen::Vector2d(-0.26486403173301643, -0.47161790070220622) };
+    const std::vector<LimitScale> scales{ { 1, 0.5 },   { 0.35, 0.5 }, { 0.2, 0.5 }, { 1, 0.5 },
+                                          { 0.7, 0.5 }, { 0.35, 0.5 }, { 0.5, 0.5 }, { 0.7, 0.5 } };
+    const Eigen::Vector2d v(1.0230839356217294, 1.4076020151369215);
+    const Eigen::Vector2d a(1.2461629016736357, 1.1471574758044474);
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  }
+  {
+    SCOPED_TRACE("both factors step");
+    const std::list<Eigen::VectorXd> waypoints{ (Eigen::VectorXd(6) << 0, 0, 0, 0, 0, 0).finished(),
+                                                (Eigen::VectorXd(6) << 0.19386471385121873,
+                                                 -0.16939369303571114,
+                                                 0.011355120988324252,
+                                                 0.33309409182624006,
+                                                 0.11586657712993711,
+                                                 0.066410526339336681)
+                                                    .finished(),
+                                                (Eigen::VectorXd(6) << -0.030250050989255539,
+                                                 -0.49974148525562767,
+                                                 -0.15816203228100953,
+                                                 0.25266931549348687,
+                                                 0.017997007228280765,
+                                                 0.45123905031836531)
+                                                    .finished(),
+                                                (Eigen::VectorXd(6) << -0.11606480709153852,
+                                                 -0.89803655156952822,
+                                                 -0.31460196346678559,
+                                                 -0.071158406647475136,
+                                                 -0.28833319782614875,
+                                                 0.13979995258458378)
+                                                    .finished(),
+                                                (Eigen::VectorXd(6) << 0.11358595725471879,
+                                                 -1.2539728044528009,
+                                                 -0.26256200988695066,
+                                                 -0.10456091092993611,
+                                                 0.041098010197547608,
+                                                 -0.2439865759246943)
+                                                    .finished(),
+                                                (Eigen::VectorXd(6) << -0.16816127462613809,
+                                                 -1.1018018939227407,
+                                                 -0.037705333575150629,
+                                                 -0.059092660045360082,
+                                                 -0.32556004442863906,
+                                                 -0.11393198079508055)
+                                                    .finished(),
+                                                (Eigen::VectorXd(6) << -0.32535947047626057,
+                                                 -1.1362879670745709,
+                                                 -0.0083078046833906551,
+                                                 -0.43637324183219756,
+                                                 0.049756299226387024,
+                                                 0.23101517708866004)
+                                                    .finished() };
+    const std::vector<LimitScale> scales{
+      { 0.34999999999999998, 0.34999999999999998 }, { 0.5, 0.5 }, { 1, 1 }, { 0.5, 0.5 },
+      { 0.69999999999999996, 0.69999999999999996 }, { 0.5, 0.5 }, { 1, 1 }
+    };
+    const Eigen::VectorXd v = (Eigen::VectorXd(6) << 0.58088180060929484,
+                               0.51807199436603968,
+                               1.4780758055244962,
+                               0.978484661645316,
+                               0.64327042710059823,
+                               1.0422229043841416)
+                                  .finished();
+    const Eigen::VectorXd a = (Eigen::VectorXd(6) << 1.1041469292638264,
+                               1.0216234137461631,
+                               1.26073740794523,
+                               0.97187283428269389,
+                               1.4706855607180063,
+                               1.2494234517481151)
+                                  .finished();
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendWithOneFactorSteppingKeepsItsLimits)  // NOLINT
+{
+  // At the higher acceleration limit the velocity curve is the lower one at the blend's middle
+  const std::vector<std::pair<LimitScale, LimitScale>> pairs{ { { 0.3, 1.0 }, { 1.0, 1.0 } },
+                                                              { { 1.0, 1.0 }, { 0.3, 1.0 } },
+                                                              { { 1.0, 0.3 }, { 1.0, 1.0 } },
+                                                              { { 1.0, 1.0 }, { 1.0, 0.3 } } };
+  const std::list<Eigen::VectorXd> square{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1, 1) };
+  const std::list<Eigen::VectorXd> skew{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0.3), Eigen::Vector2d(1.2, 1.1) };
+  const Eigen::Vector2d v(1, 1);
+  for (const auto& [corner, max_acceleration] : { std::make_pair(square, 1.0), std::make_pair(skew, 100.0) })
+  {
+    for (const auto& [into, out] : pairs)
+    {
+      SCOPED_TRACE("acceleration " + std::to_string(max_acceleration) + ", factors " + std::to_string(into.velocity) +
+                   " " + std::to_string(into.acceleration) + " into, " + std::to_string(out.velocity) + " " +
+                   std::to_string(out.acceleration) + " out");
+      expectWithinScaledLimits(Path(corner, 0.1, { {}, into, out }), v, Eigen::Vector2d::Constant(max_acceleration));
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, fasterLineOutOfABlendKeepsItsLimits)  // NOLINT
+{
+  // The faster motion out of the corner steps the factors up at the blend's middle only
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(0.1, 0.2),
+                                           Eigen::Vector2d(1.3, 0.7),
+                                           Eigen::Vector2d(1.6, 1.9) };
+  const Eigen::Vector2d v(1, 1);
+  for (const double max_acceleration : { 1.0, 4.0 })
+  {
+    for (const LimitScale slow : { LimitScale{ 0.5, 0.5 }, LimitScale{ 1.0, 0.5 }, LimitScale{ 0.5, 1.0 } })
+    {
+      SCOPED_TRACE("acceleration " + std::to_string(max_acceleration) + ", factors " + std::to_string(slow.velocity) +
+                   " " + std::to_string(slow.acceleration));
+      const Eigen::Vector2d a = Eigen::Vector2d::Constant(max_acceleration);
+      const Path path(corner, 0.1, { {}, slow, { 1.0, 1.0 } });
+      const std::vector<double>& ends = path.getSegmentEnds();
+      ASSERT_EQ(ends.size(), std::size_t{ 3 });
+      EXPECT_FALSE(path.isLimitStep(ends[0]));
+      EXPECT_TRUE(path.isLimitStep(ends[1]));
+      EXPECT_FALSE(path.isLimitStep(ends[2]));
+      expectWithinScaledLimits(path, v, a);
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, accelerationStepBeforeABlendKeepsItsLimits)  // NOLINT
+{
+  // Cruising at the velocity limit, the forward pass lands on s = 1, where only the acceleration factor changes, and
+  // goes on past it to the blend
+  const std::list<Eigen::VectorXd> waypoints{
+    Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(4, 0), Eigen::Vector2d(4, 1)
+  };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(waypoints, 0.1, { {}, { 1.0, 1.0 }, { 1.0, 0.5 }, { 1.0, 0.5 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, limitStepTimeReadsTheSideWithTheLowerAccelerationFactor)  // NOLINT
+{
+  // The waypoint at s = 1 joins two collinear lines, so a step lies on it, at the time getTime gives. The acceleration
+  // there has a value on each side, and the side with the lower acceleration factor holds the one within both sides'
+  // limits
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(3, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  struct Case
+  {
+    LimitScale into;
+    LimitScale out;
+    bool before{ false };
+  };
+  for (const Case& c : { Case{ { 0.3, 0.3 }, { 1.0, 1.0 }, true },     // slow into fast
+                         Case{ { 1.0, 0.3 }, { 0.3, 1.0 }, true },     // braking into a lower velocity limit
+                         Case{ { 1.0, 1.0 }, { 0.3, 0.3 }, false },    // fast into slow
+                         Case{ { 0.3, 1.0 }, { 1.0, 1.0 }, false } })  // velocity only
+  {
+    SCOPED_TRACE("factors " + std::to_string(c.into.velocity) + " " + std::to_string(c.into.acceleration) + " into " +
+                 std::to_string(c.out.velocity) + " " + std::to_string(c.out.acceleration));
+    const Trajectory trajectory(Path(waypoints, 0.1, { {}, c.into, c.out }), v, a);
+    ASSERT_TRUE(trajectory.isValid());
+    const double time = trajectory.getTime(1.0);
+    const PathData data = trajectory.getPathData(time);
+    const PathData side = trajectory.getPathData(c.before ? time - 1e-9 : time + 1e-9);
+    expectSameBits(data.path_acc, side.path_acc);
+    expectSameBits(data.path_pos, c.before ? std::nextafter(1.0, 0.0) : 1.0);
+    const double limit = std::min(c.into.acceleration, c.out.acceleration);
+    EXPECT_LE(trajectory.getAcceleration(data).cwiseAbs().maxCoeff(), limit);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, brakingForTheEndCrossesAFasterStep)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1.05, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(waypoints, 0.1, { {}, { 0.25, 0.25 }, { 1.0, 1.0 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, accelerationOnlyStepKeepsItsLimits)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> collinear{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(2, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(collinear, 0.1, { {}, { 1.0, 1.0 }, { 1.0, 0.25 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, closeLimitStepsStayWithinTheLimits)  // NOLINT
+{
+  // A step down and a step up 2e-6 apart, so that the first step's right-hand derivative is read on the second: only
+  // a valid trajectory within the limits is expected
+  const std::list<Eigen::VectorXd> waypoints{
+    Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(1.000002, 0), Eigen::Vector2d(2, 0)
+  };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(waypoints, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.5 }, { 1.0, 1.0 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, stepDownBetweenNearlyEqualLimitsKeepsItsLimits)  // NOLINT
+{
+  // The velocity factor steps down and the acceleration factor up at the blend's middle
+  const std::list<Eigen::VectorXd> corner{ Eigen::Vector2d(22 * 0.3, 0),
+                                           Eigen::Vector2d(23 * 0.3, 0.2),
+                                           Eigen::Vector2d(24 * 0.3, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(corner, 0.05, { {}, { 0.6, 0.6 }, { 0.2, 0.9 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, stepDownsAcrossManyMovesKeepTheirLimits)  // NOLINT
+{
+  // Factors that change at every waypoint, several of the steps down landing on the limit curve
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                              Eigen::Vector2d(0.20881919628574597, 0.10097625293170323),
+                                              Eigen::Vector2d(-0.1651598617761354, 0.4376545306164209),
+                                              Eigen::Vector2d(0.072069970706474251, 0.42287241637553935),
+                                              Eigen::Vector2d(-0.22778139605963449, 0.57132464684529261),
+                                              Eigen::Vector2d(-0.46736161500835405, 0.56460028779220617),
+                                              Eigen::Vector2d(-0.40178449138659239, 0.37979501160803575) };
+  const Eigen::Vector2d v(0.51162053811121289, 0.89249356083582543);
+  const Eigen::Vector2d a(0.57244688679105571, 0.97993883057393716);
+  const Path path(
+      waypoints, 0.1, { { 0.5, 0.7 }, { 0.35, 1 }, { 0.35, 0.2 }, { 0.5, 1 }, { 1, 0.35 }, { 0.2, 1 }, { 1, 0.7 } });
+  expectWithinScaledLimits(path, v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, stepDownOntoAFallingVelocityCurveKeepsItsLimits)  // NOLINT
+{
+  // The velocity factor steps down at blends' middles, where the velocity limit curve of six joints can fall, for a
+  // short stretch past the step, faster than braking can follow. Such a step is no switching point, and the next one
+  // lies on that stretch's end
+  struct Program
+  {
+    std::list<Eigen::VectorXd> waypoints;
+    std::vector<LimitScale> scales;
+    Eigen::VectorXd v;
+    Eigen::VectorXd a;
+  };
+  const std::vector<Program> programs{ { { Eigen::VectorXd::Zero(6),
+                                           (Eigen::VectorXd(6) << -0.33757324454940618,
+                                            -0.26094127710116527,
+                                            -0.15304120542244481,
+                                            0.28176332344763838,
+                                            -0.3476669989565524,
+                                            0.37538472376433546)
+                                               .finished(),
+                                           (Eigen::VectorXd(6) << -0.38819381594351421,
+                                            -0.16279692877738389,
+                                            0.1941800219993679,
+                                            0.28918345418607011,
+                                            -0.39803990065027234,
+                                            0.37895061481741055)
+                                               .finished(),
+                                           (Eigen::VectorXd(6) << -0.58401262813105304,
+                                            -0.13970343111546343,
+                                            0.22644285178418871,
+                                            0.067866563596123919,
+                                            -0.68090979478932945,
+                                            0.49911498281293715)
+                                               .finished() },
+                                         { { 0.2, 0.5 }, { 0.5, 0.5 }, { 0.2, 0.5 }, { 0.5, 0.5 } },
+                                         (Eigen::VectorXd(6) << 1.4348097431345339,
+                                          1.4349709547453477,
+                                          1.088647607209662,
+                                          0.51953660854749861,
+                                          0.52312242300804979,
+                                          1.008634696621487)
+                                             .finished(),
+                                         (Eigen::VectorXd(6) << 0.75677494928570921,
+                                          1.1557127387023591,
+                                          0.63198370694590544,
+                                          1.0979138994874078,
+                                          1.458055752747597,
+                                          1.1232130457665768)
+                                             .finished() },
+                                       { { Eigen::VectorXd::Zero(6),
+                                           (Eigen::VectorXd(6) << 0.37592936489120982,
+                                            0.32437017449849082,
+                                            0.11512494838261428,
+                                            0.15518220114554168,
+                                            -0.039287311391842161,
+                                            0.30012299620711408)
+                                               .finished(),
+                                           (Eigen::VectorXd(6) << 0.74739388851959632,
+                                            0.036092840592851949,
+                                            0.045687973251120895,
+                                            -0.22896941734121631,
+                                            -0.23980015627486764,
+                                            0.0053739503387076892)
+                                               .finished(),
+                                           (Eigen::VectorXd(6) << 0.49393545788011584,
+                                            0.40995972841436407,
+                                            -0.019486562399296567,
+                                            -0.40326136593794715,
+                                            -0.42167709738541315,
+                                            0.32068657352041957)
+                                               .finished(),
+                                           (Eigen::VectorXd(6) << 0.1069759315304098,
+                                            0.42682786471460404,
+                                            0.34959730581699999,
+                                            -0.58378575243644804,
+                                            -0.4087284646678952,
+                                            0.61093113490382078)
+                                               .finished() },
+                                         { { 1.0, 0.5 }, { 0.7, 0.5 }, { 0.7, 0.5 }, { 0.2, 0.5 }, { 0.2, 0.5 } },
+                                         (Eigen::VectorXd(6) << 1.3714183695118933,
+                                          1.4545372355028872,
+                                          1.2108093727135909,
+                                          0.52827592501980492,
+                                          0.51127556547764197,
+                                          1.1663405901124468)
+                                             .finished(),
+                                         (Eigen::VectorXd(6) << 0.79693839943021982,
+                                          0.61020547989350593,
+                                          1.0852510247581932,
+                                          0.51592160984227364,
+                                          0.94990210790253427,
+                                          1.4607235077095733)
+                                             .finished() } };
+  for (std::size_t i = 0; i < programs.size(); ++i)
+  {
+    SCOPED_TRACE("program " + std::to_string(i));
+    const Program& program = programs[i];
+    expectWithinScaledLimits(Path(program.waypoints, 0.1, program.scales), program.v, program.a);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, hitJustBeforeAStepUpStopsAtTheAccelerationCurve)  // NOLINT
+{
+  // At these time steps forward steps land on limit steps where the limit curve steps up. One that crosses the
+  // acceleration curve before the step, a sink there, within the bisection's accuracy of the step must stop there,
+  // though the velocity curve is the lower one after it
+  struct Program
+  {
+    std::list<Eigen::VectorXd> waypoints;
+    std::vector<LimitScale> scales;
+    Eigen::Vector2d v;
+    Eigen::Vector2d a;
+    double time_step;
+  };
+  const std::vector<Program> programs{ { { Eigen::Vector2d(0, 0),
+                                           Eigen::Vector2d(-0.10723645268324362, 0.31400419879913488),
+                                           Eigen::Vector2d(-0.031663471024337614, 0.032099308963360829),
+                                           Eigen::Vector2d(0.20698721368487519, -0.052461953615400597),
+                                           Eigen::Vector2d(-0.12989586075709372, 0.27136707495115586) },
+                                         { {}, { 0.35, 0.5 }, { 0.2, 0.5 }, { 0.2, 0.5 }, { 0.5, 0.5 } },
+                                         Eigen::Vector2d(1.415013589636021, 0.89399958928268264),
+                                         Eigen::Vector2d(0.79537138367707572, 0.53681354781484159),
+                                         0.0017802234180476593 },
+                                       { { Eigen::Vector2d(0, 0),
+                                           Eigen::Vector2d(0.36634977066612084, -0.0073578471743406043),
+                                           Eigen::Vector2d(0.16442702447765956, 0.20220262762064595),
+                                           Eigen::Vector2d(0.276185245772191, 0.5166309015124193) },
+                                         { {}, { 0.7, 0.5 }, { 0.2, 0.7 }, { 0.5, 0.7 } },
+                                         Eigen::Vector2d(1.2261199784350469, 0.90583350480684111),
+                                         Eigen::Vector2d(1.3438672860007213, 0.85682681850244768),
+                                         0.00026447161535617618 } };
+  for (std::size_t i = 0; i < programs.size(); ++i)
+  {
+    SCOPED_TRACE("program " + std::to_string(i));
+    const Program& program = programs[i];
+    expectWithinScaledLimits(Path(program.waypoints, 0.02, program.scales), program.v, program.a, program.time_step);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, randomlyScaledProgramsKeepTheirLimits)  // NOLINT
+{
+  // Random programs of 2 and 6 joints whose velocity and acceleration factors change independently at every waypoint
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<double> unit(-1.0, 1.0);
+  const std::vector<double> factors{ 0.2, 0.35, 0.5, 0.7, 1.0 };
+  std::uniform_int_distribution<std::size_t> pick(0, factors.size() - 1);
+  std::uniform_int_distribution<int> waypoint_count(3, 8);
+  for (int trial = 0; trial < 30; ++trial)
+  {
+    const Eigen::Index dof = (trial % 2 == 0) ? 2 : 6;
+    std::list<Eigen::VectorXd> waypoints;
+    std::vector<LimitScale> scales;
+    Eigen::VectorXd position = Eigen::VectorXd::Zero(dof);
+    const int count = waypoint_count(rng);
+    for (int i = 0; i < count; ++i)
+    {
+      waypoints.push_back(position);
+      scales.push_back({ factors[pick(rng)], factors[pick(rng)] });
+      position += 0.4 * Eigen::VectorXd::NullaryExpr(dof, [&] { return unit(rng); });
+    }
+    const Eigen::VectorXd v = Eigen::VectorXd::NullaryExpr(dof, [&] { return 1.0 + (0.5 * unit(rng)); });
+    const Eigen::VectorXd a = Eigen::VectorXd::NullaryExpr(dof, [&] { return 1.0 + (0.5 * unit(rng)); });
+
+    SCOPED_TRACE("trial " + std::to_string(trial));
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, coreEndVelocityUsesTheLastSegmentsLimit)  // NOLINT
+{
+  const std::list<Eigen::VectorXd> collinear{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0), Eigen::Vector2d(2, 0) };
+  const Eigen::Vector2d v(1, 1);
+  const Eigen::Vector2d a(1, 1);
+  const Path path(collinear, 0.1, { {}, { 1.0, 1.0 }, { 0.5, 0.5 } });
+  EXPECT_FALSE(Trajectory(path, v, a, 0.001, 0.0, 0.8).isValid());
+  const Trajectory moving(path, v, a, 0.001, 0.0, 0.5);
+  ASSERT_TRUE(moving.isValid());
+  EXPECT_NEAR(moving.getPathData(moving.getDuration()).path_vel, 0.5, 1e-12);
 }
 
 int main(int argc, char** argv)
