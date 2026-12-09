@@ -1,6 +1,6 @@
 /**
  * @file joint_state_outside_limits_error.cpp
- * @brief Errors raised by the simple planner for joint states outside the joint limits
+ * @brief Errors raised by the simple planner for joint states that do not fit the manipulator's joint limits
  *
  * @author Jelle Feringa
  * @date December 9, 2026
@@ -41,15 +41,6 @@ std::string describe(const std::string& state_description, const std::vector<Joi
     msg << " " << v.joint_name << " = " << v.value << " not in [" << v.lower_limit << ", " << v.upper_limit << "]";
   return msg.str();
 }
-
-std::string describe(const std::string& state_description,
-                     const std::vector<JointLimitViolation>& violations,
-                     double tolerance)
-{
-  std::ostringstream msg;
-  msg << describe(state_description, violations) << " (beyond the residue tolerance of " << tolerance << ")";
-  return msg.str();
-}
 }  // namespace
 
 JointStateOutsideLimitsError::JointStateOutsideLimitsError(const std::string& state_description,
@@ -63,14 +54,27 @@ JointStateOutsideLimitsError::~JointStateOutsideLimitsError() = default;
 const std::vector<JointLimitViolation>& JointStateOutsideLimitsError::getViolations() const { return violations_; }
 
 PlannedStateOutsideLimitsError::PlannedStateOutsideLimitsError(const std::string& state_description,
-                                                               std::vector<JointLimitViolation> violations,
-                                                               double tolerance)
-  : std::runtime_error(describe(state_description, violations, tolerance)), violations_(std::move(violations))
+                                                               std::vector<JointLimitViolation> violations)
+  : std::runtime_error(describe(state_description, violations)), violations_(std::move(violations))
 {
 }
 
 PlannedStateOutsideLimitsError::~PlannedStateOutsideLimitsError() = default;
 
 const std::vector<JointLimitViolation>& PlannedStateOutsideLimitsError::getViolations() const { return violations_; }
+
+JointNotInManipulatorError::JointNotInManipulatorError(std::string joint_name, std::string manipulator_name)
+  : std::runtime_error("SimpleMotionPlanner: joint '" + joint_name + "' is not part of manipulator '" +
+                       manipulator_name + "'")
+  , joint_name_(std::move(joint_name))
+  , manipulator_name_(std::move(manipulator_name))
+{
+}
+
+JointNotInManipulatorError::~JointNotInManipulatorError() = default;
+
+const std::string& JointNotInManipulatorError::getJointName() const { return joint_name_; }
+
+const std::string& JointNotInManipulatorError::getManipulatorName() const { return manipulator_name_; }
 
 }  // namespace tesseract::motion_planners
