@@ -817,9 +817,13 @@ static void expectSharedMatchesPerWaypoint(const tesseract::common::ManipulatorI
   // Equal plans prove nothing unless the obstacle puts samples and edges in contact
   const ContactCounts contacts = countContacts(*per_waypoint_profile, request.instructions, env);
   if (check.vertex_collision)
+  {
     EXPECT_GT(contacts.vertices, 0);
+  }
   if (check.edge_collision)
+  {
     EXPECT_GT(contacts.edges, 0);
+  }
   std::cout << "samples in contact: " << contacts.vertices << ", edges in contact: " << contacts.edges << '\n';
 
   DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
