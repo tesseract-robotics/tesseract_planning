@@ -36,8 +36,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::motion_planners
 {
-class DescartesVertexEvaluator;
-
 template <typename FloatType>
 class DescartesDefaultMoveProfile : public DescartesMoveProfile<FloatType>
 {
@@ -96,6 +94,11 @@ public:
                       const std::shared_ptr<const tesseract::environment::Environment>& env,
                       DescartesCollisionCache<FloatType>& collision_cache) const override;
 
+  /**
+   * @brief Create the evaluator the solver applies to every sample of the waypoint
+   * @details For a Cartesian waypoint it rejects states outside the manipulator's joint limits. A joint waypoint's
+   * state is taken as given.
+   */
   std::unique_ptr<descartes_light::StateEvaluator<FloatType>>
   createStateEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,
                        const tesseract::common::ManipulatorInfo& composite_manip_info,
@@ -105,11 +108,6 @@ public:
   bool operator!=(const DescartesDefaultMoveProfile<FloatType>& rhs) const;
 
 protected:
-  virtual std::unique_ptr<DescartesVertexEvaluator>
-  createVertexEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,
-                        const std::shared_ptr<const tesseract::kinematics::KinematicGroup>& manip,
-                        const std::shared_ptr<const tesseract::environment::Environment>& env) const;
-
   virtual PoseSamplerFn createPoseSampler(const tesseract::command_language::MoveInstructionPoly& move_instruction,
                                           const std::shared_ptr<const tesseract::kinematics::KinematicGroup>& manip,
                                           const std::shared_ptr<const tesseract::environment::Environment>& env) const;

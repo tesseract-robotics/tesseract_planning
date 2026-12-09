@@ -37,6 +37,19 @@ returns, never a reference to the cache (a Python profile must not store it on `
 `DescartesCollision` checks on a per-thread clone of its contact manager, so one instance can be shared by samplers
 that run on different threads. Its copy constructor and `clone()` now share those managers instead of cloning them.
 
+## Descartes Vertex Evaluator Replaced by a State Evaluator
+
+`DescartesVertexEvaluator` and `DescartesJointLimitsVertexEvaluator` are removed, with their header
+`descartes_vertex_evaluator.h`. Filter states with a `descartes_light::StateEvaluator<FloatType>` instead: the ladder
+graph solver applies it to every sample of a waypoint and prunes the rejected ones before it builds the edges. The joint
+limit check is now `DescartesJointLimitsStateEvaluator<FloatType>` in `descartes_joint_limits_state_evaluator.h`.
+
+`DescartesRobotSampler` loses its `is_valid` argument and keeps every IK solution that passes its collision check.
+Drop the argument from the constructor call. `DescartesDefaultMoveProfile::createVertexEvaluator` is removed;
+`createStateEvaluator` now returns a `DescartesJointLimitsStateEvaluator` for a Cartesian waypoint, and an evaluator that
+accepts every state for a joint waypoint, as before. A profile that overrode `createVertexEvaluator` overrides
+`createStateEvaluator` instead.
+
 ## Summary of Changes
 
 - All `tesseract_*` subdirectories renamed (dropping the prefix)
