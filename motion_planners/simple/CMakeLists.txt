@@ -1,6 +1,7 @@
 add_library(
   motion_planners_simple
   src/interpolation.cpp
+  src/joint_state_outside_limits_error.cpp
   src/simple_motion_planner.cpp
   src/profile/simple_planner_fixed_size_assign_no_ik_move_profile.cpp
   src/profile/simple_planner_fixed_size_assign_move_profile.cpp
