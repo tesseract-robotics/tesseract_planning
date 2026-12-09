@@ -68,6 +68,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/serialization.h>
 
 #include <tesseract/environment/environment.h>
+#include <tesseract/kinematics/joint_group.h>
 
 using namespace tesseract::task_composer;
 using namespace tesseract::command_language;
@@ -1194,6 +1195,42 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerMinLengthTaskTests)  // NO
     EXPECT_EQ(context->isSuccessful(), false);
     EXPECT_FALSE(context->task_infos->getAbortingNode().is_nil());
   }
+}
+
+/**
+ * @brief MinLengthTask must not hand a clamped start to the planner after it
+ * @details A program shorter than min_length is subdivided by the SimpleMotionPlanner. A start outside the joint limits
+ * must fail the task and name the joint, rather than come out clamped into the limits as a valid program.
+ */
+TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerMinLengthTaskStartOutsideLimitsTests)  // NOLINT
+{
+  // How far past the upper limit of the first joint the start is placed [rad]
+  constexpr double limit_overshoot{ 0.1 };
+
+  const std::vector<tesseract::common::JointId> joint_ids = env_->getGroupJointIds(manip_.manipulator);
+  const Eigen::MatrixX2d joint_limits = env_->getJointGroup(manip_.manipulator)->getLimits().joint_limits;
+  const Eigen::VectorXd goal = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(joint_ids.size()));
+  Eigen::VectorXd start = goal;
+  start(0) = joint_limits(0, 1) + limit_overshoot;
+
+  CompositeInstruction program("TEST_PROFILE", manip_);
+  program.push_back(
+      MoveInstruction(JointWaypoint(joint_ids, start), MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_));
+  program.push_back(
+      MoveInstruction(JointWaypoint(joint_ids, goal), MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_));
+
+  auto data = std::make_unique<TaskComposerDataStorage>();
+  data->setData("input_data", program);
+  data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env_));
+  data->setData("profiles", std::make_shared<tesseract::common::ProfileDictionary>());
+  auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+  MinLengthTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+  EXPECT_EQ(task.run(*context), 0);
+  auto node_info = context->task_infos->getInfo(task.getUUID());
+  ASSERT_TRUE(node_info.has_value());
+  EXPECT_EQ(node_info->return_value, 0);
+  EXPECT_NE(node_info->status_message.find(joint_ids.front().name()), std::string::npos) << node_info->status_message;
+  EXPECT_FALSE(context->data_storage->hasKey("output_data"));
 }
 
 TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerFormatPlanningInputTaskTests)  // NOLINT
