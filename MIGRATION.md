@@ -15,6 +15,35 @@ code should retain only runtime-dependent checks such as plugin lookup, graph to
 Code that previously constructed configurable nodes directly from YAML should use the corresponding factory so schema
 validation is not bypassed.
 
+## contactCheckProgram Delegates to checkTrajectory
+
+`tesseract::motion_planners::contactCheckProgram` flattens the program's move instructions into joint ids plus a
+`TrajArray` and calls `tesseract::environment::checkTrajectory` (StateSolver overload). Both signatures are unchanged.
+Results now follow `checkTrajectory`'s documented indexing, which differs from the previous implementation in these
+places:
+
+- **Discrete LVS, final state.** The program's final state is its own entry and step. For an N-waypoint program
+  checked with `ALL` or `ALL_EXCEPT_START`, `contacts.size()` is N (was N-1), and a contact at the final state is
+  recorded at step N-1 with substep 0 of 1, in `contacts[N-1]` (was folded into the last segment: step N-2, substep
+  index = last sub-state, in `contacts[N-2]`). For a two-waypoint program whose segment is not subdivided, the start
+  and end states are separate entries (was one entry, end state at step 0 substep 1 of 2); with `ALL_EXCEPT_START`
+  an empty entry is pushed for the skipped start. A non-subdivided step records the checked state as both the step's
+  `state0` and `state1` (was the segment's start and end).
+- **LVS substep count.** `ContactTrajectoryStepResults::total_substeps` (and the size of `substeps`) for a subdivided
+  segment is the number of sub-states the walk visits, `end_idx` (was the number of interpolated sub-states,
+  `subtraj.rows()`, one more; on the last discrete segment the old walk also visited the final sub-state). This
+  applies to discrete and continuous LVS; for continuous LVS on the last segment with `ALL_EXCEPT_END` or
+  `INTERMEDIATE_ONLY` it is one less again.
+
+The contacts themselves (pairs, distances, `cc_type`/`cc_time`) are unchanged for programs whose waypoints all name the
+same joints in the same order. Every waypoint must now name the same set of joints as the first: a waypoint naming a
+different set throws `tesseract::motion_planners::InconsistentJointIdsError`, and one whose position does not have one
+value per joint id throws `JointPositionSizeError` (both in `tesseract/motion_planners/contact_check_program_errors.h`,
+derived from `std::runtime_error`). A waypoint naming the same joints in another order is reordered to the first
+waypoint's order; previously the LVS paths silently paired the first waypoint's ids with the reordered values.
+The debug-level "collision detected at step" reports are now logged after the check, one per colliding substep, rather
+than as each contact is found.
+
 ## Descartes Collision Edge Evaluator Contact Managers
 
 `DescartesCollisionEdgeEvaluator` gets its per-thread contact managers from `tesseract::collision::PerThreadContactManager`.

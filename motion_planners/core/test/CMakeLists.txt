@@ -17,4 +17,5 @@ endmacro()
 
 add_gtest(motion_planners_core_planner_unit planner_unit.cpp)
 add_gtest(motion_planners_core_contact_check_program_unit contact_check_program_unit.cpp)
+add_gtest(motion_planners_core_contact_check_program_adapter_unit contact_check_program_adapter_unit.cpp)
 add_gtest(motion_planners_core_planner_utils_unit planner_utils_unit.cpp)
