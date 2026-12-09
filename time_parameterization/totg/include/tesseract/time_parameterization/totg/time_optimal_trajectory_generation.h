@@ -83,6 +83,12 @@ public:
   virtual void getTangent(double s, Eigen::VectorXd& tangent) const = 0;
   /** @brief Write the curvature at s into curvature, resizing it to the path's dimension */
   virtual void getCurvature(double s, Eigen::VectorXd& curvature) const = 0;
+  /** @brief Write the tangent and the curvature at s, equal to getTangent and getCurvature */
+  virtual void getTangentAndCurvature(double s, Eigen::VectorXd& tangent, Eigen::VectorXd& curvature) const
+  {
+    getTangent(s, tangent);
+    getCurvature(s, curvature);
+  }
   virtual std::list<double> getSwitchingPoints() const = 0;
   virtual std::unique_ptr<PathSegment> clone() const = 0;
 
@@ -124,6 +130,8 @@ public:
   void getTangent(double s, Eigen::VectorXd& tangent) const;
   /** @brief Write the curvature at s into curvature, resizing it to the path's dimension */
   void getCurvature(double s, Eigen::VectorXd& curvature) const;
+  /** @brief Write the tangent and the curvature at s, equal to getTangent and getCurvature, from one segment lookup */
+  void getTangentAndCurvature(double s, Eigen::VectorXd& tangent, Eigen::VectorXd& curvature) const;
   double getNextSwitchingPoint(double s, bool& discontinuity) const;
   const std::list<std::pair<double, bool>>& getSwitchingPoints() const&;
   /** @brief A copy, so that it outlives the temporary path */

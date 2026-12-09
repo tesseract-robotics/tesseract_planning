@@ -932,6 +932,32 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, outParameterAccessorsOverwriteStaleB
       << curvature.transpose();
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, tangentAndCurvatureTogetherMatchTheSeparateLookups)  // NOLINT
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Eigen::VectorXd start = Eigen::Vector3d(0.1, -2.0, 3.0);
+  const Eigen::VectorXd end = Eigen::Vector3d(1.7, 0.4, -0.3);
+  const Path line(std::list<Eigen::VectorXd>{ start, end }, 0.1);
+  const Path blended(cursor_waypoints, 0.1);
+  for (const Path* path : { &line, &blended })
+  {
+    // Of the wrong size and NaN at first, then holding the previous query's result
+    Eigen::VectorXd tangent = Eigen::VectorXd::Constant(7, nan);
+    Eigen::VectorXd curvature = Eigen::VectorXd::Constant(7, nan);
+    // The boundaries, and the points halfway between them, inside the lines and blends
+    std::vector<double> positions = pathBoundaries(*path);
+    std::sort(positions.begin(), positions.end());
+    for (std::size_t i = positions.size() - 1; i > 0; --i)
+      positions.push_back(0.5 * (positions[i - 1] + positions[i]));
+    for (double s : alternateEnds(withNeighbours(positions)))
+    {
+      path->getTangentAndCurvature(s, tangent, curvature);
+      expectSameBits(tangent, path->getTangent(s));
+      expectSameBits(curvature, path->getCurvature(s));
+    }
+  }
+}
+
 TEST_F(TimeOptimalTrajectoryGenerationUnit, trajectoryLookupsInAnyOrderMatchAFreshTrajectory)  // NOLINT
 {
   const Path path(cursor_waypoints, 0.1);

@@ -376,6 +376,15 @@ public:
     curvature = (-1.0 / radius) * (x * cos(angle) + y * sin(angle));
   }
 
+  void getTangentAndCurvature(double s, Eigen::VectorXd& tangent, Eigen::VectorXd& curvature) const override
+  {
+    const double angle = s / radius;
+    const double sin_angle = sin(angle);
+    const double cos_angle = cos(angle);
+    tangent = -x * sin_angle + y * cos_angle;
+    curvature = (-1.0 / radius) * (x * cos_angle + y * sin_angle);
+  }
+
   std::list<double> getSwitchingPoints() const override
   {
     std::list<double> switching_points;
@@ -562,6 +571,12 @@ void Path::getCurvature(double s, Eigen::VectorXd& curvature) const
 {
   const PathSegment* path_segment = getPathSegment(s);
   path_segment->getCurvature(s, curvature);
+}
+
+void Path::getTangentAndCurvature(double s, Eigen::VectorXd& tangent, Eigen::VectorXd& curvature) const
+{
+  const PathSegment* path_segment = getPathSegment(s);
+  path_segment->getTangentAndCurvature(s, tangent, curvature);
 }
 
 double Path::getNextSwitchingPoint(double s, bool& discontinuity) const
@@ -1022,8 +1037,7 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
 
 double Trajectory::getMinMaxPathAcceleration(double path_position, double path_velocity, bool max)
 {
-  path_.getTangent(path_position, tangent_buffer_);
-  path_.getCurvature(path_position, curvature_buffer_);
+  path_.getTangentAndCurvature(path_position, tangent_buffer_, curvature_buffer_);
   const Eigen::VectorXd& config_deriv = tangent_buffer_;
   const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   double factor = max ? 1.0 : -1.0;
@@ -1049,8 +1063,7 @@ double Trajectory::getMinMaxPhaseSlope(double path_position, double path_velocit
 double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 {
   double max_path_velocity = std::numeric_limits<double>::infinity();
-  path_.getTangent(path_pos, tangent_buffer_);
-  path_.getCurvature(path_pos, curvature_buffer_);
+  path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
   const Eigen::VectorXd& config_deriv = tangent_buffer_;
   const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   for (unsigned int i = 0; i < joint_num_; ++i)
@@ -1100,7 +1113,7 @@ double Trajectory::getAccelerationMaxPathVelocityDeriv(double path_pos)
 
 double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
 {
-  path_.getTangent(path_pos, tangent_buffer_);
+  path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
   const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   unsigned int active_constraint{ 0 };
@@ -1113,7 +1126,6 @@ double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
       active_constraint = i;
     }
   }
-  path_.getCurvature(path_pos, curvature_buffer_);
   return -(max_velocity_[active_constraint] * curvature_buffer_[active_constraint]) /
          (tangent[active_constraint] * std::abs(tangent[active_constraint]));
 }
