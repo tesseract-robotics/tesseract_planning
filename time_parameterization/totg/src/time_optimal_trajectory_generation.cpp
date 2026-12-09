@@ -631,6 +631,8 @@ Trajectory::Trajectory(const Path& path,
                         max_acceleration_.size());
     return;
   }
+  acceleration_over_tangent_.resize(dimension);
+  curvature_over_tangent_.resize(dimension);
 
   double after_acceleration = getMinMaxPathAcceleration(0.0, 0.0, true);
   while (valid_ && !integrateForward(trajectory_, after_acceleration) && valid_)
@@ -1062,35 +1064,37 @@ double Trajectory::getMinMaxPhaseSlope(double path_position, double path_velocit
 
 double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 {
-  double max_path_velocity = std::numeric_limits<double>::infinity();
   path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
   const Eigen::VectorXd& config_deriv = tangent_buffer_;
   const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
+  // The square root is monotonic, so the least bound is the root of the least radicand. std::min keeps its first
+  // argument, so a NaN radicand is skipped
+  double min_radicand = std::numeric_limits<double>::infinity();
+  Eigen::Index moving{ 0 };
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
     if (config_deriv[i] != 0.0)
     {
-      for (unsigned int j = i + 1; j < joint_num_; ++j)
-      {
-        if (config_deriv[j] != 0.0)
-        {
-          double a_ij = (config_deriv2[i] / config_deriv[i]) - (config_deriv2[j] / config_deriv[j]);
-          if (a_ij != 0.0)
-          {
-            max_path_velocity = std::min(max_path_velocity,
-                                         sqrt((max_acceleration_[i] / std::abs(config_deriv[i]) +
-                                               max_acceleration_[j] / std::abs(config_deriv[j])) /
-                                              std::abs(a_ij)));
-          }
-        }
-      }
+      acceleration_over_tangent_[moving] = max_acceleration_[i] / std::abs(config_deriv[i]);
+      curvature_over_tangent_[moving] = config_deriv2[i] / config_deriv[i];
+      ++moving;
     }
     else if (config_deriv2[i] != 0.0)
     {
-      max_path_velocity = std::min(max_path_velocity, sqrt(max_acceleration_[i] / std::abs(config_deriv2[i])));
+      min_radicand = std::min(min_radicand, max_acceleration_[i] / std::abs(config_deriv2[i]));
     }
   }
-  return max_path_velocity;
+  for (Eigen::Index i = 0; i < moving; ++i)
+  {
+    for (Eigen::Index j = i + 1; j < moving; ++j)
+    {
+      const double a_ij = curvature_over_tangent_[i] - curvature_over_tangent_[j];
+      if (a_ij != 0.0)
+        min_radicand =
+            std::min(min_radicand, (acceleration_over_tangent_[i] + acceleration_over_tangent_[j]) / std::abs(a_ij));
+    }
+  }
+  return sqrt(min_radicand);
 }
 
 double Trajectory::getVelocityMaxPathVelocity(double path_pos) const

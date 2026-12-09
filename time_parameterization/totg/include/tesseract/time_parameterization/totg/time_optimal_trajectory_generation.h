@@ -170,8 +170,8 @@ public:
   /**
    * @brief Generates a time-optimal trajectory
    * @param path Path that will be parameterized
-   * @param max_velocity Maximum velocity per joint, one per path dimension
-   * @param max_acceleration Maximum acceleration per joint, one per path dimension
+   * @param max_velocity Maximum velocity per joint, one per path dimension, none negative
+   * @param max_acceleration Maximum acceleration per joint, one per path dimension, none negative
    * @param time_step Time step used when integrating forward and backward
    * @details The trajectory is invalid if the time step is not positive, a limit's size is not the path's dimension,
    * the path velocity stalls at zero with zero acceleration, or the duration is not finite
@@ -291,6 +291,10 @@ private:
    */
   mutable Eigen::VectorXd tangent_buffer_;
   mutable Eigen::VectorXd curvature_buffer_;
+  /** @brief Per joint whose tangent is not zero, its acceleration limit over the tangent's magnitude */
+  mutable Eigen::VectorXd acceleration_over_tangent_;
+  /** @brief Per joint whose tangent is not zero, its curvature over its tangent */
+  mutable Eigen::VectorXd curvature_over_tangent_;
 };
 }  // namespace totg
 }  // namespace tesseract::time_parameterization
