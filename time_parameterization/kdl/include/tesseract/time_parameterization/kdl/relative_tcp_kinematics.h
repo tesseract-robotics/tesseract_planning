@@ -29,12 +29,12 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/fwd.h>
 #include <tesseract/common/types.h>
-#include <tesseract/kinematics/fwd.h>
-#include <tesseract/scene_graph/fwd.h>
+#include <tesseract/environment/fwd.h>
 
 namespace tesseract::time_parameterization
 {
@@ -45,6 +45,13 @@ public:
   using std::runtime_error::runtime_error;
 };
 
+/** @brief A joint of the group is not in the scene graph */
+class UnknownGroupJointError : public RelativeTCPKinematicsError
+{
+public:
+  using RelativeTCPKinematicsError::RelativeTCPKinematicsError;
+};
+
 /** @brief The scene graph has no kinematic chain between the working frame and the TCP frame */
 class TCPChainParseError : public RelativeTCPKinematicsError
 {
@@ -52,17 +59,14 @@ public:
   using RelativeTCPKinematicsError::RelativeTCPKinematicsError;
 };
 
-/**
- * @brief A joint on the chain between the working frame and the TCP frame is not a joint of the joint group, so the
- * motion of the TCP relative to the working frame is not determined by the joint group's state
- */
-class ChainJointNotInGroupError : public RelativeTCPKinematicsError
+/** @brief A joint is listed more than once in the joints of the group */
+class DuplicateGroupJointError : public RelativeTCPKinematicsError
 {
 public:
   using RelativeTCPKinematicsError::RelativeTCPKinematicsError;
 };
 
-/** @brief A joint vector does not have one entry per joint of the joint group */
+/** @brief A joint vector does not have one entry per joint of the group */
 class JointVectorSizeError : public RelativeTCPKinematicsError
 {
 public:
@@ -80,11 +84,20 @@ public:
  * @brief Pose, Jacobian and Jacobian derivative of a TCP relative to a working frame
  * @details The kinematic chain runs from the working frame to the TCP frame through the scene graph, going up to the
  * common ancestor (with reversed joints) and down to the TCP frame, followed by the fixed TCP offset. Both ends may be
- * moved by the joint group, e.g. a robot holding the tool while a positioner moves the part that carries the working
- * frame.
+ * moved by the group, e.g. a robot holding the tool while a positioner moves the part that carries the working frame.
  *
- * All joint vectors are in the joint group's joint order. Joints of the group that are not on the chain do not move
- * the TCP relative to the working frame, so their Jacobian columns are zero.
+ * A chain joint moves if and only if it is a joint of the group. Chain joints outside the group, including mimic
+ * joints, are held at their state value, matching JointGroup forward kinematics: their segment is the fixed transform
+ * between its links in the scene state. That covers a positioner or turntable outside the group parked where the state
+ * puts it, and floating, planar or any other joints the group does not drive. Held joints have zero velocity, so they
+ * add nothing to the Jacobian.
+ *
+ * Tesseract does not propagate mimic relations (the state solver and JointGroup ignore them), so a chain mimic joint
+ * whose leader is in the group is held at its state value, not moved with its leader. This keeps the timed TCP path
+ * equal to the path the planners and collision checks use.
+ *
+ * All joint vectors are in the group's joint order. Joints of the group that are not on the chain do not move the TCP
+ * relative to the working frame, so their Jacobian columns are zero.
  *
  * Twists, Jacobians and their derivatives are expressed in the working frame with the TCP as reference point, i.e. the
  * linear part is the velocity of the TCP point relative to the working frame.
@@ -98,17 +111,26 @@ public:
   using Vector6d = Eigen::Matrix<double, 6, 1>;
 
   /**
-   * @brief Build the chain from the working frame to the TCP and map its joints onto the joint group
-   * @param scene_graph The scene graph the joint group was created from
-   * @param joint_group The joint group whose joint vectors are passed to the calc functions
+   * @brief Build the chain from the working frame to the TCP and map its joints onto the joints of a group
+   * @details The scene graph and the scene state both come from the environment, so the joints held at their state
+   * values are those of the scene graph the chain is parsed from. A joint group the environment creates for the same
+   * joints (Environment::getJointGroup) is built from the same scene graph and current state, so its forward kinematics
+   * agrees with this chain.
+   *
+   * The scene graph and the state are read in two separate calls to the environment, so a concurrent writer to the
+   * environment can make them inconsistent; the caller must not modify the environment while this runs.
+   * @param env The environment providing the scene graph and the current state
+   * @param joint_ids The joints of the group, in the order of the joint vectors passed to the calc functions
    * @param working_frame The frame the TCP motion is measured and expressed in
    * @param tcp_frame The link the TCP is attached to
    * @param tcp_offset The TCP pose relative to the tcp_frame
-   * @throws TCPChainParseError If the scene graph has no chain between working_frame and tcp_frame
-   * @throws ChainJointNotInGroupError If a joint on the chain is not a joint of the joint group
+   * @throws DuplicateGroupJointError If a joint is listed more than once in joint_ids
+   * @throws UnknownGroupJointError If a joint of the group is not in the scene graph
+   * @throws TCPChainParseError If the scene graph has no chain between working_frame and tcp_frame, or the scene state
+   * has no transform for a link on the chain
    */
-  static RelativeTCPKinematics build(const tesseract::scene_graph::SceneGraph& scene_graph,
-                                     const tesseract::kinematics::JointGroup& joint_group,
+  static RelativeTCPKinematics build(const tesseract::environment::Environment& env,
+                                     const std::vector<tesseract::common::JointId>& joint_ids,
                                      const tesseract::common::LinkId& working_frame,
                                      const tesseract::common::LinkId& tcp_frame,
                                      const Eigen::Isometry3d& tcp_offset);
@@ -119,27 +141,27 @@ public:
   RelativeTCPKinematics(RelativeTCPKinematics&&) noexcept;
   RelativeTCPKinematics& operator=(RelativeTCPKinematics&&) noexcept;
 
-  /** @brief Number of joints of the joint group, the size of every joint vector */
+  /** @brief Number of joints of the group, the size of every joint vector */
   Eigen::Index numJoints() const;
 
   /**
    * @brief Pose of the TCP in the working frame
-   * @param q Joint positions in joint group order
+   * @param q Joint positions in group order
    * @throws JointVectorSizeError, KDLSolverError
    */
   Eigen::Isometry3d calcPose(const Eigen::Ref<const Eigen::VectorXd>& q);
 
   /**
    * @brief Jacobian of the TCP relative to the working frame, 6 x numJoints()
-   * @param q Joint positions in joint group order
+   * @param q Joint positions in group order
    * @throws JointVectorSizeError, KDLSolverError
    */
   Eigen::MatrixXd calcJacobian(const Eigen::Ref<const Eigen::VectorXd>& q);
 
   /**
    * @brief The product J_dot * q_dot of the derivative of the Jacobian and the joint velocities
-   * @param q Joint positions in joint group order
-   * @param q_dot Joint velocities in joint group order
+   * @param q Joint positions in group order
+   * @param q_dot Joint velocities in group order
    * @throws JointVectorSizeError, KDLSolverError
    */
   Vector6d calcJacobianDotQDot(const Eigen::Ref<const Eigen::VectorXd>& q,

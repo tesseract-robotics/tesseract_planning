@@ -36,8 +36,9 @@ namespace tesseract::time_parameterization
  * group may move as well (e.g. a part held by a positioner). The TCP poses of consecutive waypoints are computed in the
  * working frame and joined by straight lines (KDL::Path_Line): the path follows the chord between waypoints in the
  * working frame, not the joint-space interpolation between them, so waypoints should be dense where the relative TCP
- * path is curved. Every joint of the chain from the working frame to the TCP frame must belong to the manipulator's
- * joint group (see RelativeTCPKinematics).
+ * path is curved. Joints of the chain from the working frame to the TCP frame that are not in the manipulator's joint
+ * group, including mimic joints, hold their current environment values, matching the joint group's forward kinematics,
+ * e.g. a positioner parked while the arm works on the part it carries (see RelativeTCPKinematics).
  */
 class ConstantTCPSpeedParameterization : public TimeParameterization
 {

@@ -190,8 +190,10 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
 
   // The TCP speed is measured relative to the working frame, which the joint group may move as well (e.g. a part on a
   // positioner). Poses, twists and Jacobians below are all TCP relative to the working frame, in the working frame.
-  RelativeTCPKinematics kin = RelativeTCPKinematics::build(
-      *env.getSceneGraph(), *jg, manip_info.working_frame, manip_info.tcp_frame, tcp_offset);
+  // Chain joints outside the joint group, including mimic joints, hold their current environment values, as they do in
+  // the joint group.
+  RelativeTCPKinematics kin =
+      RelativeTCPKinematics::build(env, jg->getJointIds(), manip_info.working_frame, manip_info.tcp_frame, tcp_offset);
 
   try
   {
