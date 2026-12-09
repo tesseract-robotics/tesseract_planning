@@ -1,6 +1,6 @@
 /**
  * @file joint_state_outside_limits_error.h
- * @brief Errors raised by the simple planner for joint states outside the joint limits
+ * @brief Errors raised by the simple planner for joint states that do not fit the manipulator's joint limits
  *
  * @author Jelle Feringa
  * @date December 9, 2026
@@ -69,9 +69,9 @@ private:
 };
 
 /**
- * @brief A joint state produced by the planner lies further outside the joint limits than numerical residue explains
- * @details The input states are checked against the limits before planning, so this indicates a defect in the
- * interpolation, not invalid input.
+ * @brief A joint state produced by the planner lies outside the joint limits
+ * @details The input states are checked against the limits and clamped onto them before planning, so this indicates a
+ * defect in the interpolation or move profile, not invalid input.
  */
 class PlannedStateOutsideLimitsError : public std::runtime_error
 {
@@ -79,11 +79,8 @@ public:
   /**
    * @param state_description Which planned state is outside the limits, e.g. "Planned state (move instruction 3)"
    * @param violations The joints outside their limits, at least one
-   * @param tolerance The deviation beyond a limit that is accepted as numerical residue
    */
-  PlannedStateOutsideLimitsError(const std::string& state_description,
-                                 std::vector<JointLimitViolation> violations,
-                                 double tolerance);
+  PlannedStateOutsideLimitsError(const std::string& state_description, std::vector<JointLimitViolation> violations);
   ~PlannedStateOutsideLimitsError() override;
   PlannedStateOutsideLimitsError(const PlannedStateOutsideLimitsError&) = default;
   PlannedStateOutsideLimitsError& operator=(const PlannedStateOutsideLimitsError&) = default;
@@ -95,6 +92,36 @@ public:
 
 private:
   std::vector<JointLimitViolation> violations_;
+};
+
+/**
+ * @brief A joint state names a joint that is not part of the manipulator whose limits it is checked against
+ * @details E.g. a move instruction whose ManipulatorInfo names a different group than the program: the planner then
+ * produces states for that group, which the limits of the program's group do not cover.
+ */
+class JointNotInManipulatorError : public std::runtime_error
+{
+public:
+  /**
+   * @param joint_name The joint that is not part of the manipulator
+   * @param manipulator_name The manipulator group whose limits apply
+   */
+  JointNotInManipulatorError(std::string joint_name, std::string manipulator_name);
+  ~JointNotInManipulatorError() override;
+  JointNotInManipulatorError(const JointNotInManipulatorError&) = default;
+  JointNotInManipulatorError& operator=(const JointNotInManipulatorError&) = default;
+  JointNotInManipulatorError(JointNotInManipulatorError&&) = default;
+  JointNotInManipulatorError& operator=(JointNotInManipulatorError&&) = default;
+
+  /** @brief The joint that is not part of the manipulator */
+  const std::string& getJointName() const;
+
+  /** @brief The manipulator group whose limits apply */
+  const std::string& getManipulatorName() const;
+
+private:
+  std::string joint_name_;
+  std::string manipulator_name_;
 };
 
 }  // namespace tesseract::motion_planners

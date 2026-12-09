@@ -1205,13 +1205,13 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerMinLengthTaskTests)  // NO
 TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerMinLengthTaskStartOutsideLimitsTests)  // NOLINT
 {
   // How far past the upper limit of the first joint the start is placed [rad]
-  constexpr double limit_overshoot{ 0.1 };
+  constexpr double LIMIT_OVERSHOOT{ 0.1 };
 
   const std::vector<tesseract::common::JointId> joint_ids = env_->getGroupJointIds(manip_.manipulator);
   const Eigen::MatrixX2d joint_limits = env_->getJointGroup(manip_.manipulator)->getLimits().joint_limits;
   const Eigen::VectorXd goal = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(joint_ids.size()));
   Eigen::VectorXd start = goal;
-  start(0) = joint_limits(0, 1) + limit_overshoot;
+  start(0) = joint_limits(0, 1) + LIMIT_OVERSHOOT;
 
   CompositeInstruction program("TEST_PROFILE", manip_);
   program.push_back(
@@ -1227,7 +1227,9 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerMinLengthTaskStartOutsideL
   MinLengthTask task("abc", "input_data", "environment", "profiles", "output_data", true);
   EXPECT_EQ(task.run(*context), 0);
   auto node_info = context->task_infos->getInfo(task.getUUID());
-  ASSERT_TRUE(node_info.has_value());
+  if (!node_info.has_value())
+    throw std::runtime_error("failed");
+
   EXPECT_EQ(node_info->return_value, 0);
   EXPECT_NE(node_info->status_message.find(joint_ids.front().name()), std::string::npos) << node_info->status_message;
   EXPECT_FALSE(context->data_storage->hasKey("output_data"));
