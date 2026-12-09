@@ -37,10 +37,24 @@ places:
 
 The contacts themselves (pairs, distances, `cc_type`/`cc_time`) are unchanged for programs whose waypoints all name the
 same joints in the same order. Every waypoint must now name the same set of joints as the first: a waypoint naming a
-different set throws `tesseract::motion_planners::InconsistentJointIdsError`, and one whose position does not have one
-value per joint id throws `JointPositionSizeError` (both in `tesseract/motion_planners/contact_check_program_errors.h`,
-derived from `std::runtime_error`). A waypoint naming the same joints in another order is reordered to the first
-waypoint's order; previously the LVS paths silently paired the first waypoint's ids with the reordered values.
+different set throws `tesseract::motion_planners::InconsistentJointIdsError`, one naming a joint twice throws
+`DuplicateJointIdsError`, and one whose position does not have one value per joint id throws `JointPositionSizeError`
+(all in `tesseract/motion_planners/contact_check_program_errors.h`, derived from `std::runtime_error`). A waypoint
+naming the same joints in another order is reordered to the first waypoint's order.
+
+What a waypoint naming a different set of joints did before depends on the evaluator:
+
+- **Plain `DISCRETE` and `CONTINUOUS`** (not LVS) accepted it: each state was computed from that waypoint's own joint
+  ids, so a program could switch joint sets mid-trajectory. It now throws `InconsistentJointIdsError`. The check is one
+  `TrajArray`, which has one column per joint and so one joint set, and a continuous sweep between two states that
+  name different joints has no defined interpolation. Split such a program into one call per joint set.
+- **`LVS_DISCRETE` and `LVS_CONTINUOUS`** paired the first waypoint's ids with every waypoint's values, so a different
+  set (or the same set in another order) was checked silently with the wrong joint values. It now throws (or, for a
+  reordering, is reordered).
+
+`START_ONLY` and `END_ONLY` read only the first or last waypoint respectively, as before: the other waypoints need not
+be seeded or name the same joints. `END_ONLY` now takes its joint ids from the last waypoint (was the first
+waypoint's ids paired with the last waypoint's values, which also required the first waypoint to be readable).
 The debug-level "collision detected at step" reports are now logged after the check, one per colliding substep, rather
 than as each contact is found.
 

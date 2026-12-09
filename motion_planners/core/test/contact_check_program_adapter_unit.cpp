@@ -15,6 +15,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/collision/types.h>
 #include <tesseract/collision/continuous_contact_manager.h>
 #include <tesseract/collision/discrete_contact_manager.h>
+#include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/move_instruction.h>
 #include <tesseract/command_language/state_waypoint.h>
@@ -635,6 +636,159 @@ TEST_F(ContactCheckProgramAdapterTest, PositionSizeMismatchThrows)  // NOLINT
   catch (const tesseract::motion_planners::JointPositionSizeError& e)
   {
     EXPECT_EQ(e.waypointIndex(), static_cast<std::size_t>(traj.rows()));
+  }
+}
+
+// A waypoint naming the same joint twice cannot map its values onto one trajectory column per joint. Rejected whether
+// the duplicate is in the first waypoint (the reference set) or a later one.
+TEST_F(ContactCheckProgramAdapterTest, DuplicateJointIdsThrow)  // NOLINT
+{
+  std::vector<JointId> duplicate_ids = joint_ids;
+  duplicate_ids[1] = joint_ids[0];
+
+  CollisionCheckConfig config;
+  config.type = CollisionEvaluatorType::DISCRETE;
+  auto manager = env->getDiscreteContactManager();
+  const auto state_solver = env->getStateSolver();
+
+  {  // Duplicate in the first waypoint, later waypoints name the full set
+    CompositeInstruction program;
+    program.push_back(
+        MoveInstructionPoly(MoveInstruction(StateWaypoint(duplicate_ids, pose(-0.4)), MoveInstructionType::FREESPACE)));
+    program.push_back(
+        MoveInstructionPoly(MoveInstruction(StateWaypoint(joint_ids, pose(0.4)), MoveInstructionType::FREESPACE)));
+    std::vector<ContactResultMap> contacts;
+    try
+    {
+      contactCheckProgram(contacts, *manager, *state_solver, program, config);
+      ADD_FAILURE() << "Expected DuplicateJointIdsError";
+    }
+    catch (const tesseract::motion_planners::DuplicateJointIdsError& e)
+    {
+      EXPECT_EQ(e.waypointIndex(), 0U);
+    }
+  }
+
+  {  // Duplicate in a later waypoint
+    CompositeInstruction program = toProgram(traj);
+    program.push_back(
+        MoveInstructionPoly(MoveInstruction(StateWaypoint(duplicate_ids, pose(0.4)), MoveInstructionType::FREESPACE)));
+    std::vector<ContactResultMap> contacts;
+    try
+    {
+      contactCheckProgram(contacts, *manager, *state_solver, program, config);
+      ADD_FAILURE() << "Expected DuplicateJointIdsError";
+    }
+    catch (const tesseract::motion_planners::DuplicateJointIdsError& e)
+    {
+      EXPECT_EQ(e.waypointIndex(), static_cast<std::size_t>(traj.rows()));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// START_ONLY / END_ONLY read only the waypoint they check
+// ---------------------------------------------------------------------------------------------------------------------
+
+// START_ONLY checks the first waypoint alone. Waypoints it never reads (an unseeded CartesianWaypoint, a different
+// joint set) must not make it throw, and the result must equal checkTrajectory's on the full trajectory.
+TEST_F(ContactCheckProgramAdapterTest, StartOnlyReadsOnlyFirstWaypoint)  // NOLINT
+{
+  std::vector<JointId> other_ids = joint_ids;
+  other_ids.back() = JointId("joint_not_in_program");
+
+  CompositeInstruction program;
+  program.push_back(MoveInstructionPoly(MoveInstruction(
+      StateWaypoint(joint_ids, Eigen::VectorXd(traj3.row(0).transpose())), MoveInstructionType::FREESPACE)));
+  program.push_back(MoveInstructionPoly(
+      MoveInstruction(CartesianWaypoint(Eigen::Isometry3d::Identity()), MoveInstructionType::LINEAR)));
+  program.push_back(MoveInstructionPoly(MoveInstruction(
+      StateWaypoint(other_ids, Eigen::VectorXd(traj3.row(2).transpose())), MoveInstructionType::FREESPACE)));
+  ASSERT_EQ(program.size(), static_cast<std::size_t>(traj3.rows()));
+
+  const auto state_solver = env->getStateSolver();
+  for (const auto type : { CollisionEvaluatorType::DISCRETE,
+                           CollisionEvaluatorType::LVS_DISCRETE,
+                           CollisionEvaluatorType::CONTINUOUS,
+                           CollisionEvaluatorType::LVS_CONTINUOUS })
+  {
+    SCOPED_TRACE(std::to_string(static_cast<int>(type)));
+    CollisionCheckConfig config;
+    config.type = type;
+    config.check_program_mode = CollisionCheckProgramType::START_ONLY;
+    const bool continuous =
+        (type == CollisionEvaluatorType::CONTINUOUS || type == CollisionEvaluatorType::LVS_CONTINUOUS);
+
+    std::vector<ContactResultMap> kernel_contacts;
+    std::vector<ContactResultMap> adapter_contacts;
+    ContactTrajectoryResults kernel;
+    ContactTrajectoryResults adapter;
+    if (continuous)
+    {
+      auto manager = env->getContinuousContactManager();
+      kernel = checkTrajectory(kernel_contacts, *manager, *state_solver, joint_ids, traj3, config);
+      adapter = contactCheckProgram(adapter_contacts, *manager, *state_solver, program, config);
+    }
+    else
+    {
+      auto manager = env->getDiscreteContactManager();
+      kernel = checkTrajectory(kernel_contacts, *manager, *state_solver, joint_ids, traj3, config);
+      adapter = contactCheckProgram(adapter_contacts, *manager, *state_solver, program, config);
+    }
+    EXPECT_TRUE(adapter);  // traj3 starts in collision
+    expectSameContacts(adapter_contacts, kernel_contacts);
+    expectSameTrajectoryResults(adapter, kernel);
+  }
+}
+
+// END_ONLY checks the last waypoint alone, with that waypoint's own joint ids. Earlier waypoints it never reads (an
+// unseeded CartesianWaypoint first, a different joint set) must not make it throw.
+TEST_F(ContactCheckProgramAdapterTest, EndOnlyReadsOnlyLastWaypoint)  // NOLINT
+{
+  std::vector<JointId> other_ids = joint_ids;
+  other_ids.back() = JointId("joint_not_in_program");
+
+  CompositeInstruction program;
+  program.push_back(MoveInstructionPoly(
+      MoveInstruction(CartesianWaypoint(Eigen::Isometry3d::Identity()), MoveInstructionType::LINEAR)));
+  program.push_back(MoveInstructionPoly(MoveInstruction(
+      StateWaypoint(other_ids, Eigen::VectorXd(traj2.row(1).transpose())), MoveInstructionType::FREESPACE)));
+  program.push_back(MoveInstructionPoly(MoveInstruction(
+      StateWaypoint(joint_ids, Eigen::VectorXd(traj2.row(2).transpose())), MoveInstructionType::FREESPACE)));
+  ASSERT_EQ(program.size(), static_cast<std::size_t>(traj2.rows()));
+
+  const auto state_solver = env->getStateSolver();
+  for (const auto type : { CollisionEvaluatorType::DISCRETE,
+                           CollisionEvaluatorType::LVS_DISCRETE,
+                           CollisionEvaluatorType::CONTINUOUS,
+                           CollisionEvaluatorType::LVS_CONTINUOUS })
+  {
+    SCOPED_TRACE(std::to_string(static_cast<int>(type)));
+    CollisionCheckConfig config;
+    config.type = type;
+    config.check_program_mode = CollisionCheckProgramType::END_ONLY;
+    const bool continuous =
+        (type == CollisionEvaluatorType::CONTINUOUS || type == CollisionEvaluatorType::LVS_CONTINUOUS);
+
+    std::vector<ContactResultMap> kernel_contacts;
+    std::vector<ContactResultMap> adapter_contacts;
+    ContactTrajectoryResults kernel;
+    ContactTrajectoryResults adapter;
+    if (continuous)
+    {
+      auto manager = env->getContinuousContactManager();
+      kernel = checkTrajectory(kernel_contacts, *manager, *state_solver, joint_ids, traj2, config);
+      adapter = contactCheckProgram(adapter_contacts, *manager, *state_solver, program, config);
+    }
+    else
+    {
+      auto manager = env->getDiscreteContactManager();
+      kernel = checkTrajectory(kernel_contacts, *manager, *state_solver, joint_ids, traj2, config);
+      adapter = contactCheckProgram(adapter_contacts, *manager, *state_solver, program, config);
+    }
+    EXPECT_TRUE(adapter);  // traj2 ends in collision
+    expectSameContacts(adapter_contacts, kernel_contacts);
+    expectSameTrajectoryResults(adapter, kernel);
   }
 }
 
