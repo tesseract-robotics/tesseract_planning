@@ -162,7 +162,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, test2)  // NOLINT
 
   Trajectory trajectory(Path(waypoints, 100.0), max_velocities, max_accelerations, 10.0);
   EXPECT_TRUE(trajectory.isValid());
-  EXPECT_DOUBLE_EQ(1922.1436555559742, trajectory.getDuration());
+  EXPECT_DOUBLE_EQ(1922.1469276761666, trajectory.getDuration());
 
   // Test start matches
   PathData path_data = trajectory.getPathData(0);
@@ -204,7 +204,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, test3)  // NOLINT
 
   Trajectory trajectory(Path(waypoints, 100.0), max_velocities, max_accelerations);
   EXPECT_TRUE(trajectory.isValid());
-  EXPECT_DOUBLE_EQ(1919.5597913722672, trajectory.getDuration());
+  EXPECT_DOUBLE_EQ(1919.5597913723047, trajectory.getDuration());
 
   // Test start matches
   PathData path_data = trajectory.getPathData(0);
@@ -1849,6 +1849,38 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, velocitySwitchingPointNearAJoinStays
   const Eigen::Vector2d max_velocity(0.86575111890115708, 0.66015347993536211);
   const Eigen::Vector2d max_acceleration(1.3209732291170391, 0.98389769336924671);
   expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.1 } });
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassFollowsTheVelocityLimitCurve)  // NOLINT
+{
+  // Random waypoints whose velocity limit curve, on a blend, is one the minimum acceleration leaves upwards over a
+  // stretch shorter than the switching-point search's step. The search steps over the switching point at its end, and
+  // the backward pass from the next one runs into the curve where it can be followed: it follows the curve back to the
+  // missed switching point, so the joints keep both their velocity and their acceleration limits
+  Eigen::MatrixXd waypoints(3, 5);
+  waypoints << -2.2930734992603023e-05, -0.0016107799230831083, -0.00014265432329841788, 1.2322781876528621e-05,
+      0.0030838206421955985, 0.0047555439308913953, 0.0016062787816977292, -0.00017288736333279179,
+      -0.00015422720475029189, 0.0030464837355822913, -0.00022617891314977157, 0.0032965259014927201,
+      -0.0042005718306406762, -0.0023208713057997652, 0.0027229295563645731;
+  Eigen::VectorXd max_velocity(5);
+  max_velocity << 0.045888419194629368, 0.060937175896213322, 0.32512169210322872, 0.070142677495405467,
+      1.7674520026092115;
+  Eigen::VectorXd max_acceleration(5);
+  max_acceleration << 8.7795326671209892, 0.83528092692412692, 3.0906442186194156, 7.1410966350591236,
+      6.1026167236022086;
+  const Path path(asWaypoints(waypoints), 0.1);
+  const Trajectory trajectory(path, max_velocity, max_acceleration);
+  ASSERT_TRUE(trajectory.isValid());
+  EXPECT_LT(worstAccelerationInSteps(path, trajectory, max_acceleration, 0.001), 1.05);
+
+  const double probe = 1e-4;
+  double worst_velocity{ 0 };
+  for (int k = 0; k * probe < trajectory.getDuration(); ++k)
+  {
+    const Eigen::VectorXd velocity = trajectory.getVelocity(trajectory.getPathData(k * probe));
+    worst_velocity = std::max(worst_velocity, velocity.cwiseAbs().cwiseQuotient(max_velocity).maxCoeff());
+  }
+  EXPECT_LT(worst_velocity, 1.05);
 }
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, forwardPassResumesFromTheLimitCurve)  // NOLINT

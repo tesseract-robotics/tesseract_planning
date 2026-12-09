@@ -1187,17 +1187,28 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
       slope = (old_path_vel - path_vel) / (old_path_pos - path_pos);
 
       // A step that lands on the segment end takes the next acceleration below it too
+      double acceleration_pos = path_pos;
       if (prev_discontinuity != switching_points.rend() && path_pos <= prev_discontinuity->first)
       {
         path_vel = old_path_vel +
                    (prev_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
         path_pos = prev_discontinuity->first;
-        acceleration = getMinMaxPathAcceleration(
-            std::nextafter(path_pos, -std::numeric_limits<double>::infinity()), path_vel, false);
+        acceleration_pos = std::nextafter(path_pos, -std::numeric_limits<double>::infinity());
       }
-      else
+      acceleration = getMinMaxPathAcceleration(acceleration_pos, path_vel, false);
+
+      // A pass that runs into the velocity limit curve where the curve can be followed has passed a velocity switching
+      // point the search stepped over (Kunz and Stilman 2012, Section VIII-B). The time-optimal trajectory follows the
+      // curve back to that switching point, as the forward pass follows it (Section VI, step 3), and leaves it there,
+      // where the minimum acceleration takes the pass below the curve
+      const double max_path_vel = getVelocityMaxPathVelocity(path_pos);
+      if (path_vel > max_path_vel &&
+          getMinMaxPhaseSlope(path_pos, max_path_vel, false) <= getVelocityMaxPathVelocityDeriv(path_pos) &&
+          getMinMaxPhaseSlope(path_pos, max_path_vel, true) >= getVelocityMaxPathVelocityDeriv(path_pos))
       {
-        acceleration = getMinMaxPathAcceleration(path_pos, path_vel, false);
+        path_vel = max_path_vel;
+        slope = (old_path_vel - path_vel) / (old_path_pos - path_pos);
+        acceleration = getMinMaxPathAcceleration(acceleration_pos, path_vel, false);
       }
 
       // At rest with no deceleration the position never changes and nothing else ends the loop
