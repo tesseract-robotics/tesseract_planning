@@ -146,6 +146,10 @@ public:
   const std::list<std::pair<double, bool>>& getSwitchingPoints() const&;
   /** @brief A copy, so that it outlives the temporary path */
   std::list<std::pair<double, bool>> getSwitchingPoints() const&&;
+  /** @brief The positions where one segment ends and the next starts, ascending; neither 0 nor the path's length */
+  const std::vector<double>& getSegmentEnds() const&;
+  /** @brief A copy, so that it outlives the temporary path */
+  std::vector<double> getSegmentEnds() const&&;
   const std::vector<double>& getMapping() const;
 
 private:
@@ -153,6 +157,7 @@ private:
   double length_{ 0 };
   std::vector<double> mapping_;
   std::list<std::pair<double, bool>> switching_points_;
+  std::vector<double> segment_ends_;
   std::list<std::unique_ptr<PathSegment>> path_segments_;
   /** @brief The segment the last lookup found, where the next one starts */
   mutable std::list<std::unique_ptr<PathSegment>>::const_iterator cursor_;

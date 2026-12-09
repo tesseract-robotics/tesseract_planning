@@ -599,10 +599,19 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
     switching_points_.emplace_back(length_, true);
   }
   switching_points_.pop_back();
+  for (const auto& [switching_path_pos, discontinuity] : switching_points_)
+  {
+    if (discontinuity)
+      segment_ends_.push_back(switching_path_pos);
+  }
   cursor_ = path_segments_.begin();
 }
 
-Path::Path(const Path& path) : length_(path.length_), mapping_(path.mapping_), switching_points_(path.switching_points_)
+Path::Path(const Path& path)
+  : length_(path.length_)
+  , mapping_(path.mapping_)
+  , switching_points_(path.switching_points_)
+  , segment_ends_(path.segment_ends_)
 {
   for (const std::unique_ptr<PathSegment>& path_segment : path.path_segments_)
     path_segments_.emplace_back(path_segment->clone());
@@ -691,6 +700,10 @@ const std::list<std::pair<double, bool>>& Path::getSwitchingPoints() const& { re
 
 std::list<std::pair<double, bool>> Path::getSwitchingPoints() const&& { return switching_points_; }
 
+const std::vector<double>& Path::getSegmentEnds() const& { return segment_ends_; }
+
+std::vector<double> Path::getSegmentEnds() const&& { return segment_ends_; }
+
 Trajectory::Trajectory(const Path& path,
                        const Eigen::VectorXd& max_velocity,
                        const Eigen::VectorXd& max_acceleration,  // NOLINT
@@ -756,12 +769,7 @@ Trajectory::Trajectory(const Path& path,
     // from the nearest step that is not, before it or else after it, within the segment it lies in; a step that starts
     // on a segment end lies in the segment after it. With no such step in its segment, its path acceleration is zero
     const double min_step_duration = 1e-6 * time_step_;
-    std::vector<double> segment_ends;
-    for (const auto& switching_point : path_.getSwitchingPoints())
-    {
-      if (switching_point.second)
-        segment_ends.push_back(switching_point.first);
-    }
+    const std::vector<double>& segment_ends = path_.getSegmentEnds();
     const auto starts_on_segment_end = [&segment_ends](double path_pos) {
       return std::binary_search(segment_ends.begin(), segment_ends.end(), path_pos);
     };
@@ -978,18 +986,17 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
   // segment end past the search's start counts, so a search that resumes from it advances. A lookup at the segment end
   // reads the segment after it, so the accelerations are read EPS inside each side, as at the discontinuities the
   // acceleration search finds
-  for (const auto& [switching_path_pos, discontinuity] : path_.getSwitchingPoints())
+  const std::vector<double>& segment_ends = path_.getSegmentEnds();
+  const auto segment_end =
+      std::upper_bound(segment_ends.begin(), segment_ends.end(), std::max(start_path_pos, before_path_pos));
+  if (segment_end != segment_ends.end() && *segment_end <= after_path_pos)
   {
-    if (switching_path_pos > after_path_pos)
-      break;
-    if (discontinuity && switching_path_pos > start_path_pos && before_path_pos < switching_path_pos)
-    {
-      const double switching_path_vel = getVelocityMaxPathVelocity(switching_path_pos);
-      before_acceleration = getMinMaxPathAcceleration(switching_path_pos - EPS, switching_path_vel, false);
-      after_acceleration = getMinMaxPathAcceleration(switching_path_pos + EPS, switching_path_vel, true);
-      next_switching_point = TrajectoryStep(switching_path_pos, switching_path_vel);
-      return false;
-    }
+    const double switching_path_pos = *segment_end;
+    const double switching_path_vel = getVelocityMaxPathVelocity(switching_path_pos);
+    before_acceleration = getMinMaxPathAcceleration(switching_path_pos - EPS, switching_path_vel, false);
+    after_acceleration = getMinMaxPathAcceleration(switching_path_pos + EPS, switching_path_vel, true);
+    next_switching_point = TrajectoryStep(switching_path_pos, switching_path_vel);
+    return false;
   }
 
   before_acceleration = getMinMaxPathAcceleration(before_path_pos, getVelocityMaxPathVelocity(before_path_pos), false);
@@ -1310,10 +1317,10 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
     // its last step the backward step may meet the forward one's line within EPS. The meeting point must still lie on
     // the backward step, or past the start of the pass, which the join then takes. The forward step's line holds only
     // in the segment the step lies in, as the feasible acceleration jumps at a segment end
-    const auto ends_segment_between = [&switching_points](double from, double to) {
-      return std::any_of(switching_points.begin(), switching_points.end(), [from, to](const auto& point) {
-        return point.second && from <= point.first && point.first < to;
-      });
+    const std::vector<double>& segment_ends = path_.getSegmentEnds();
+    const auto ends_segment_between = [&segment_ends](double from, double to) {
+      const auto segment_end = std::lower_bound(segment_ends.begin(), segment_ends.end(), from);
+      return segment_end != segment_ends.end() && *segment_end < to;
     };
     if (!coincident && std::next(start2) == start_trajectory.end() && start2->path_pos_ < intersection_path_pos &&
         intersection_path_pos <= start2->path_pos_ + EPS && path_pos <= intersection_path_pos &&

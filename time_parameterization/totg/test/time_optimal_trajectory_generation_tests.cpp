@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -1172,6 +1173,41 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, pathNeedsWaypointsOfOneSize)  // NOL
 static_assert(std::is_same_v<decltype(std::declval<Path>().getSwitchingPoints()), std::list<std::pair<double, bool>>>);
 static_assert(std::is_same_v<decltype(std::declval<const Path&>().getSwitchingPoints()),
                              const std::list<std::pair<double, bool>>&>);
+static_assert(std::is_same_v<decltype(std::declval<Path>().getSegmentEnds()), std::vector<double>>);
+static_assert(std::is_same_v<decltype(std::declval<const Path&>().getSegmentEnds()), const std::vector<double>&>);
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, segmentEndsAreTheDiscontinuities)  // NOLINT
+{
+  // Corners in three dimensions, whose blends add switching points inside them, and a collinear waypoint
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector3d(0, 0, 0),   Eigen::Vector3d(1, 0, 0),
+                                              Eigen::Vector3d(1, 1, 0.5), Eigen::Vector3d(1, 2, 1),
+                                              Eigen::Vector3d(0, 2, 2),   Eigen::Vector3d(0.5, 1, 1) };
+  for (double max_deviation : { 0.0, 0.1 })
+  {
+    const Path path(waypoints, max_deviation);
+    std::vector<double> discontinuities;
+    for (const auto& [s, discontinuity] : path.getSwitchingPoints())
+    {
+      if (discontinuity)
+        discontinuities.push_back(s);
+    }
+    const std::vector<double>& segment_ends = path.getSegmentEnds();
+    EXPECT_EQ(segment_ends, discontinuities) << max_deviation;
+    ASSERT_FALSE(segment_ends.empty()) << max_deviation;
+    EXPECT_GT(segment_ends.front(), 0.0) << max_deviation;
+    EXPECT_LT(segment_ends.back(), path.getLength()) << max_deviation;
+    EXPECT_EQ(std::adjacent_find(segment_ends.begin(), segment_ends.end(), std::greater_equal<>()), segment_ends.end())
+        << max_deviation;
+    if (max_deviation > 0.0)
+    {
+      EXPECT_GT(path.getSwitchingPoints().size(), segment_ends.size());
+    }
+
+    const Path copy(path);  // NOLINT(performance-unnecessary-copy-initialization)
+    EXPECT_EQ(copy.getSegmentEnds(), segment_ends) << max_deviation;
+    EXPECT_EQ(Path(waypoints, max_deviation).getSegmentEnds(), segment_ends) << max_deviation;
+  }
+}
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, getTimeInvertsGetPathData)  // NOLINT
 {
