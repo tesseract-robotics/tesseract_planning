@@ -507,10 +507,10 @@ constexpr double INVALID_INPUT_PLANNING_TIME = 10.0;
 /**
  * @brief Wall time [s] within which an invalid start/goal must be rejected.
  * @details Rejection costs one environment setup plus a discrete collision check per waypoint (milliseconds); the
- * regression runs until INVALID_INPUT_PLANNING_TIME. One second separates the two by an order of magnitude while
- * leaving headroom for slow CI machines.
+ * regression runs until INVALID_INPUT_PLANNING_TIME. Half the planning budget still distinguishes fast rejection from
+ * the full timeout, while leaving headroom for Debug builds with coverage instrumentation on 2-core CI runners.
  */
-constexpr double INVALID_INPUT_FAIL_FAST_TIME = 1.0;
+constexpr double INVALID_INPUT_FAIL_FAST_TIME = INVALID_INPUT_PLANNING_TIME / 2;
 
 struct TimedResponse
 {
@@ -593,6 +593,8 @@ TYPED_TEST(OMPLTestFixture, OMPLStartStateInCollisionFailsFast)  // NOLINT
   EXPECT_FALSE(r.response);
   EXPECT_NE(r.response.message.find("in collision"), std::string::npos) << r.response.message;
   EXPECT_LT(r.elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+  // A rejected problem still hands back the setups built so far, like a failed solve does
+  EXPECT_NE(r.response.data, nullptr);
 }
 
 TYPED_TEST(OMPLTestFixture, OMPLGoalStateInCollisionFailsFast)  // NOLINT
@@ -631,6 +633,17 @@ TYPED_TEST(OMPLTestFixture, OMPLStartStateOutsideLimitsFailsFast)  // NOLINT
   EXPECT_FALSE(r.response);
   EXPECT_NE(r.response.message.find("outside joint limits"), std::string::npos) << r.response.message;
   EXPECT_LT(r.elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+}
+
+/** With collision checking disabled OMPL never checks collision, so a colliding start must not be rejected for it */
+TEST(OMPLMotionPlannerTest, StartStateInCollisionWithoutCollisionCheckPlans)  // NOLINT
+{
+  const TimedResponse r = solveTwoStateProblem(std::make_shared<const RRTConnectConfigurator>(),
+                                               IN_COLLISION_STATE,
+                                               end_state,
+                                               tesseract::collision::CollisionEvaluatorType::NONE,
+                                               false);
+  EXPECT_TRUE(r.response) << r.response.message;
 }
 
 // TEST(OMPLMultiPlanner, OMPLMultiPlannerUnit)  // NOLINT

@@ -389,6 +389,7 @@ PlannerResponse OMPLMotionPlanner::solve(const PlannerRequest& request) const
         TESSERACT_LOG_ERROR("OMPLMotionPlanner failed to generate problem: {}", e.what());
         response.successful = false;
         response.message = std::string(ERROR_INVALID_INPUT) + e.what();
+        response.data = std::make_shared<CachedSimpleSetups>(cached_simple_setups);
         return response;
       }
       cached_simple_setups.push_back(simple_setup);
