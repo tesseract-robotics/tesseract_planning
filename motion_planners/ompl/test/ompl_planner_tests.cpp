@@ -39,9 +39,11 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <ompl/geometric/planners/prm/SPARS.h>
 #include <ompl/base/spaces/RealVectorStateSpace.h>
 #include <ompl/base/ScopedState.h>
+#include <ompl/geometric/SimpleSetup.h>
 
 #include <ompl/util/RandomNumbers.h>
 
+#include <chrono>
 #include <functional>
 #include <cmath>
 #include <gtest/gtest.h>
@@ -491,6 +493,146 @@ TYPED_TEST(OMPLTestFixture, OMPLFreespaceCartesianStartPlannerUnit)  // NOLINT
   EXPECT_TRUE(wp1.getTransform().isApprox(check_start, 1e-3));
 }
 
+namespace
+{
+/** @brief Joint state that puts the arm through the box added by addBox */
+const std::vector<double> IN_COLLISION_STATE = { 0, 0.7, 0.0, 0, 0.0, 0, 0.0 };
+
+/** @brief Joint state with joint_a1 beyond its +2.9668 rad upper limit (lbr_iiwa_14_r820.urdf) */
+const std::vector<double> OUTSIDE_LIMITS_STATE = { 3.5, 0.5, 0.0, -1.3348, 0.0, 1.4959, 0.0 };
+
+/** @brief Planning budget [s] a planner that does not reject invalid input would exhaust */
+constexpr double INVALID_INPUT_PLANNING_TIME = 10.0;
+
+/**
+ * @brief Wall time [s] within which an invalid start/goal must be rejected.
+ * @details Rejection costs one environment setup plus a discrete collision check per waypoint (milliseconds); the
+ * regression runs until INVALID_INPUT_PLANNING_TIME. One second separates the two by an order of magnitude while
+ * leaving headroom for slow CI machines.
+ */
+constexpr double INVALID_INPUT_FAIL_FAST_TIME = 1.0;
+
+struct TimedResponse
+{
+  PlannerResponse response;
+  double elapsed{ 0 };
+};
+
+/** @brief Whether the program is seeded by the simple planner, which clamps joint states into the limits */
+enum class Seeding
+{
+  INTERPOLATED,
+  RAW
+};
+
+/** @brief Plan a single freespace segment between two joint states and time the solve call */
+TimedResponse solveTwoStateProblem(const std::shared_ptr<const OMPLPlannerConfigurator>& configurator,
+                                   const std::vector<double>& swp,
+                                   const std::vector<double>& ewp,
+                                   tesseract::collision::CollisionEvaluatorType collision_type,
+                                   bool optimize,
+                                   Seeding seeding = Seeding::INTERPOLATED)
+{
+  auto locator = std::make_shared<tesseract::common::GeneralResourceLocator>();
+  Environment::Ptr env = std::make_shared<Environment>();
+  std::filesystem::path urdf_path(
+      locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.urdf")->getFilePath());
+  std::filesystem::path srdf_path(
+      locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.srdf")->getFilePath());
+  EXPECT_TRUE(env->init(urdf_path, srdf_path, locator));
+  addBox(*env);
+
+  tesseract::common::ManipulatorInfo manip;
+  manip.manipulator = "manipulator";
+  manip.working_frame = "base_link";
+  manip.tcp_frame = "tool0";
+
+  auto joint_group = env->getJointGroup(manip.manipulator);
+  JointWaypoint wp1{ joint_group->getJointIds(),
+                     Eigen::Map<const Eigen::VectorXd>(swp.data(), static_cast<long>(swp.size())) };
+  JointWaypoint wp2{ joint_group->getJointIds(),
+                     Eigen::Map<const Eigen::VectorXd>(ewp.data(), static_cast<long>(ewp.size())) };
+
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip);
+  program.push_back(MoveInstruction(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+  program.push_back(MoveInstruction(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+
+  auto move_profile = std::make_shared<OMPLRealVectorMoveProfile>();
+  move_profile->contact_manager_config.default_margin = 0.025;
+  move_profile->collision_check_config.longest_valid_segment_length = 0.1;
+  move_profile->collision_check_config.type = collision_type;
+  move_profile->solver_config.planning_time = INVALID_INPUT_PLANNING_TIME;
+  move_profile->solver_config.optimize = optimize;
+  move_profile->solver_config.max_solutions = 2;
+  move_profile->solver_config.simplify = false;
+  move_profile->solver_config.planners = { configurator, configurator };
+
+  auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  profiles->addProfile(OMPL_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+
+  PlannerRequest request;
+  request.instructions =
+      (seeding == Seeding::INTERPOLATED) ? generateInterpolatedProgram(program, env, 3.14, 1.0, 3.14, 10) : program;
+  request.env = env;
+  request.profiles = profiles;
+
+  OMPLMotionPlanner ompl_planner(OMPL_DEFAULT_NAMESPACE);
+  TimedResponse timed;
+  const auto t0 = std::chrono::steady_clock::now();
+  timed.response = ompl_planner.solve(request);
+  timed.elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  return timed;
+}
+}  // namespace
+
+TYPED_TEST(OMPLTestFixture, OMPLStartStateInCollisionFailsFast)  // NOLINT
+{
+  const TimedResponse r = solveTwoStateProblem(
+      this->configurator, IN_COLLISION_STATE, end_state, tesseract::collision::CollisionEvaluatorType::DISCRETE, true);
+  EXPECT_FALSE(r.response);
+  EXPECT_NE(r.response.message.find("in collision"), std::string::npos) << r.response.message;
+  EXPECT_LT(r.elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+}
+
+TYPED_TEST(OMPLTestFixture, OMPLGoalStateInCollisionFailsFast)  // NOLINT
+{
+  const TimedResponse r = solveTwoStateProblem(this->configurator,
+                                               start_state,
+                                               IN_COLLISION_STATE,
+                                               tesseract::collision::CollisionEvaluatorType::DISCRETE,
+                                               true);
+  EXPECT_FALSE(r.response);
+  EXPECT_NE(r.response.message.find("in collision"), std::string::npos) << r.response.message;
+  EXPECT_LT(r.elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+}
+
+TYPED_TEST(OMPLTestFixture, OMPLStartStateInCollisionContinuousFailsFast)  // NOLINT
+{
+  const TimedResponse r = solveTwoStateProblem(this->configurator,
+                                               IN_COLLISION_STATE,
+                                               end_state,
+                                               tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS,
+                                               true);
+  EXPECT_FALSE(r.response);
+  EXPECT_NE(r.response.message.find("in collision"), std::string::npos) << r.response.message;
+  EXPECT_LT(r.elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+}
+
+TYPED_TEST(OMPLTestFixture, OMPLStartStateOutsideLimitsFailsFast)  // NOLINT
+{
+  // Unseeded: the simple planner would clamp the start into the limits before OMPL sees it
+  const TimedResponse r = solveTwoStateProblem(this->configurator,
+                                               OUTSIDE_LIMITS_STATE,
+                                               end_state,
+                                               tesseract::collision::CollisionEvaluatorType::DISCRETE,
+                                               true,
+                                               Seeding::RAW);
+  EXPECT_FALSE(r.response);
+  EXPECT_NE(r.response.message.find("outside joint limits"), std::string::npos) << r.response.message;
+  EXPECT_LT(r.elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+}
+
 // TEST(OMPLMultiPlanner, OMPLMultiPlannerUnit)  // NOLINT
 //{
 //  EXPECT_EQ(ompl::RNG::getSeed(), SEED) << "Randomization seed does not match expected: " << ompl::RNG::getSeed()
@@ -580,6 +722,78 @@ public:
   bool isValid(const ompl::base::State* /*state*/) const override { return false; }
 };
 }  // namespace
+
+/**
+ * A cached SimpleSetup (request.data, the replanning path) bypasses the profile's start/goal checks, so the planner
+ * itself must reject a start state OMPL will never accept instead of retrying until planning_time.
+ */
+TEST(OMPLMotionPlannerTest, CachedSetupWithInvalidStartFailsFast)  // NOLINT
+{
+  auto locator = std::make_shared<tesseract::common::GeneralResourceLocator>();
+  auto env = std::make_shared<Environment>();
+  std::filesystem::path urdf_path(
+      locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.urdf")->getFilePath());
+  std::filesystem::path srdf_path(
+      locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.srdf")->getFilePath());
+  ASSERT_TRUE(env->init(urdf_path, srdf_path, locator));
+
+  tesseract::common::ManipulatorInfo manip;
+  manip.manipulator = "manipulator";
+  manip.working_frame = "base_link";
+  manip.tcp_frame = "tool0";
+
+  auto joint_group = env->getJointGroup(manip.manipulator);
+  const auto dof = static_cast<unsigned>(joint_group->numJoints());
+  const std::vector<tesseract::common::JointId> joint_ids = joint_group->getJointIds();
+  const Eigen::MatrixX2d limits = joint_group->getLimits().joint_limits;
+
+  JointWaypoint wp1{ joint_ids,
+                     Eigen::Map<const Eigen::VectorXd>(start_state.data(), static_cast<long>(start_state.size())) };
+  JointWaypoint wp2{ joint_ids,
+                     Eigen::Map<const Eigen::VectorXd>(end_state.data(), static_cast<long>(end_state.size())) };
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip);
+  program.push_back(MoveInstruction(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+  program.push_back(MoveInstruction(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+
+  auto move_profile = std::make_shared<OMPLRealVectorMoveProfile>();
+  move_profile->collision_check_config.type = tesseract::collision::CollisionEvaluatorType::DISCRETE;
+  move_profile->solver_config.planning_time = INVALID_INPUT_PLANNING_TIME;
+  move_profile->solver_config.optimize = true;
+  auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  profiles->addProfile(OMPL_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+
+  // Hand-built setup whose every state is invalid, standing in for a cached problem that went stale
+  auto rss = std::make_shared<ompl::base::RealVectorStateSpace>();
+  for (unsigned i = 0; i < dof; ++i)
+    rss->addDimension(joint_ids[i].name(), limits(i, 0), limits(i, 1));
+  auto simple_setup = std::make_shared<ompl::geometric::SimpleSetup>(rss);
+  simple_setup->setStateValidityChecker(
+      std::make_shared<AlwaysInvalidStateValidator>(simple_setup->getSpaceInformation()));
+  ompl::base::ScopedState<> s1(rss), s2(rss);
+  for (unsigned i = 0; i < dof; ++i)
+  {
+    s1[i] = start_state[i];
+    s2[i] = end_state[i];
+  }
+  simple_setup->setStartAndGoalStates(s1, s2);
+
+  PlannerRequest request;
+  request.instructions = program;
+  request.env = env;
+  request.profiles = profiles;
+  request.data = std::make_shared<std::vector<std::shared_ptr<ompl::geometric::SimpleSetup>>>(
+      std::vector<std::shared_ptr<ompl::geometric::SimpleSetup>>{ simple_setup });
+
+  OMPLMotionPlanner ompl_planner(OMPL_DEFAULT_NAMESPACE);
+  const auto t0 = std::chrono::steady_clock::now();
+  const PlannerResponse response = ompl_planner.solve(request);
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+  EXPECT_FALSE(response);
+  EXPECT_NE(response.message.find("Invalid start"), std::string::npos) << response.message;
+  EXPECT_LT(elapsed, INVALID_INPUT_FAIL_FAST_TIME);
+}
 
 TEST(ContinuousMotionValidatorTest, StateValidatorBreakAtFirstInvalidState)  // NOLINT
 {

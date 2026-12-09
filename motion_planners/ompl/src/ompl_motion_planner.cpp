@@ -32,6 +32,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <ompl/util/Console.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <optional>
+
 #include <tesseract/motion_planners/planner_utils.h>
 
 #include <tesseract/motion_planners/ompl/ompl_motion_planner.h>
@@ -112,12 +114,61 @@ bool OMPLMotionPlanner::terminate()
   return false;
 }
 
+/**
+ * @brief Check that the problem has a start and a goal state the planners will accept.
+ * @details ParallelPlan discards each planner's PlannerStatus (solveOne only tests it for success) and returns
+ * PlannerStatus(hasSolution, hasApproximateSolution), so a planner rejecting its input (INVALID_START, INVALID_GOAL)
+ * is indistinguishable from a TIMEOUT and the optimize loop would re-run it until planning_time. The same acceptance
+ * test as ompl::base::PlannerInputStates (satisfiesBounds && isValid) is therefore applied up front.
+ * @return The rejection status, or std::nullopt if at least one start and one goal state are usable (goal types
+ * other than GoalState/GoalStates cannot be enumerated and are left to the planners)
+ */
+std::optional<ompl::base::PlannerStatus> checkPlannerInputs(const ompl::geometric::SimpleSetup& simple_setup)
+{
+  const ompl::base::SpaceInformationPtr& si = simple_setup.getSpaceInformation();
+  const ompl::base::ProblemDefinitionPtr& pdef = simple_setup.getProblemDefinition();
+  auto usable = [&si](const ompl::base::State* state) { return si->satisfiesBounds(state) && si->isValid(state); };
+
+  bool has_usable_start{ false };
+  for (unsigned i = 0; i < pdef->getStartStateCount() && !has_usable_start; ++i)
+    has_usable_start = usable(pdef->getStartState(i));
+
+  if (!has_usable_start)
+    return ompl::base::PlannerStatus::INVALID_START;
+
+  const ompl::base::GoalPtr& goal = pdef->getGoal();
+  if (goal == nullptr)
+    return ompl::base::PlannerStatus::UNRECOGNIZED_GOAL_TYPE;
+
+  if (goal->getType() == ompl::base::GoalType::GOAL_STATE)
+  {
+    if (!usable(goal->as<ompl::base::GoalState>()->getState()))
+      return ompl::base::PlannerStatus::INVALID_GOAL;
+  }
+  else if (goal->getType() == ompl::base::GoalType::GOAL_STATES)
+  {
+    const auto* goal_states = goal->as<ompl::base::GoalStates>();
+    bool has_usable_goal{ false };
+    for (std::size_t i = 0; i < goal_states->getStateCount() && !has_usable_goal; ++i)
+      has_usable_goal = usable(goal_states->getState(static_cast<unsigned>(i)));
+
+    if (!has_usable_goal)
+      return ompl::base::PlannerStatus::INVALID_GOAL;
+  }
+
+  return std::nullopt;
+}
+
 std::pair<bool, std::string> parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
                                           const OMPLSolverConfig& solver_config,
                                           const unsigned num_output_states)
 {
   std::string reason;
   simple_setup.setup();
+
+  if (const std::optional<ompl::base::PlannerStatus> rejection = checkPlannerInputs(simple_setup))
+    return std::make_pair(false, std::string(ERROR_INVALID_INPUT) + rejection->asString());
+
   auto parallel_plan = std::make_shared<ompl::tools::ParallelPlan>(simple_setup.getProblemDefinition());
 
   for (const auto& planner : solver_config.planners)
@@ -328,8 +379,18 @@ PlannerResponse OMPLMotionPlanner::solve(const PlannerRequest& request) const
 
     if (cached_simple_setups.empty() || segment > cached_simple_setups.size())
     {
-      simple_setup =
-          cur_move_profile->createSimpleSetup(start_move_instruction, end_move_instruction, composite_mi, request.env);
+      try
+      {
+        simple_setup = cur_move_profile->createSimpleSetup(
+            start_move_instruction, end_move_instruction, composite_mi, request.env);
+      }
+      catch (const std::exception& e)
+      {
+        TESSERACT_LOG_ERROR("OMPLMotionPlanner failed to generate problem: {}", e.what());
+        response.successful = false;
+        response.message = std::string(ERROR_INVALID_INPUT) + e.what();
+        return response;
+      }
       cached_simple_setups.push_back(simple_setup);
     }
     else

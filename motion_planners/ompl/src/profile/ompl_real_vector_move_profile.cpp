@@ -63,8 +63,61 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/profile_plugin_factory.h>
 #include <tesseract/common/joint_state.h>
 
+#include <sstream>
+
 namespace tesseract::motion_planners
 {
+namespace
+{
+/**
+ * @brief Reject a joint start/goal state that OMPL can never use, clamping it into the limits otherwise.
+ * @details OMPL's planners silently drop start/goal states that violate the state space bounds (the joint limits) or
+ * fail validity, then keep retrying until planning_time is exhausted and report a timeout. With continuous collision
+ * checking the state validator does not check collision at all, so a colliding state is only caught by motions out of
+ * it, which all fail. Either way the problem is infeasible, so it is rejected here with the cause.
+ * @param state Joint state, clamped into the limits when within tolerance of them
+ * @param state_name "Start" or "Goal", used in the error message
+ * @throws std::runtime_error if the state is outside the joint limits or in collision
+ */
+void validateJointState(Eigen::VectorXd& state,
+                        const tesseract::kinematics::JointGroup& manip,
+                        tesseract::collision::DiscreteContactManager& contact_checker,
+                        const std::string& state_name)
+{
+  const Eigen::MatrixX2d& joint_limits = manip.getLimits().joint_limits;
+  if (!tesseract::common::satisfiesLimits<double>(state, joint_limits))
+  {
+    std::ostringstream msg;
+    msg << "In OMPLRealVectorMoveProfile: " << state_name << " state is outside joint limits:";
+    const std::vector<tesseract::common::JointId>& joint_ids = manip.getJointIds();
+    for (Eigen::Index i = 0; i < state.size(); ++i)
+    {
+      if (state(i) < joint_limits(i, 0) || state(i) > joint_limits(i, 1))
+        msg << " " << joint_ids[static_cast<std::size_t>(i)].name() << " = " << state(i) << " not in ["
+            << joint_limits(i, 0) << ", " << joint_limits(i, 1) << "]";
+    }
+    throw std::runtime_error(msg.str());
+  }
+  tesseract::common::enforceLimits<double>(state, joint_limits);
+
+  // Collision checking happens in the motion validators instead of the isValid function to avoid unnecessary
+  // collision checks, so the provided start and end positions are checked here with a discrete contact manager.
+  tesseract::collision::ContactResultMap contact_map;
+  if (checkStateInCollision(contact_map, contact_checker, manip, state))
+  {
+    std::ostringstream msg;
+    msg << "In OMPLRealVectorMoveProfile: " << state_name << " state is in collision:";
+    for (const auto& contact_vec : contact_map)
+    {
+      const auto [link1, link2] = contact_vec.first.orderedNameView();
+      for (const auto& contact : contact_vec.second)
+        msg << " (" << link1 << ", " << link2 << ", distance " << contact.distance << ")";
+    }
+    throw std::runtime_error(msg.str());
+  }
+}
+}  // namespace
+
 OMPLRealVectorMoveProfile::OMPLRealVectorMoveProfile()
 {
   solver_config.planners = { std::make_shared<const RRTConnectConfigurator>(),
@@ -333,33 +386,9 @@ void OMPLRealVectorMoveProfile::applyGoalStates(ompl::geometric::SimpleSetup& si
                                                 tesseract::collision::DiscreteContactManager& contact_checker)
 {
   const auto dof = manip.numJoints();
-  tesseract::common::KinematicLimits limits = manip.getLimits();
 
-  // Check limits
   Eigen::VectorXd solution = joint_waypoint;
-  if (tesseract::common::satisfiesLimits<double>(solution, limits.joint_limits))
-  {
-    tesseract::common::enforceLimits<double>(solution, limits.joint_limits);
-  }
-  else
-  {
-    TESSERACT_LOG_DEBUG("In OMPLRealVectorMoveProfile: Goal state has invalid bounds");
-  }
-
-  // Get discrete contact manager for testing provided start and end position
-  // This is required because collision checking happens in motion validators now
-  // instead of the isValid function to avoid unnecessary collision checks.
-  tesseract::collision::ContactResultMap contact_map;
-  if (checkStateInCollision(contact_map, contact_checker, manip, solution))
-  {
-    TESSERACT_LOG_ERROR("In OMPLRealVectorMoveProfile: Goal state is in collision");
-    for (const auto& contact_vec : contact_map)
-    {
-      const auto [link1, link2] = contact_vec.first.orderedNameView();
-      for (const auto& contact : contact_vec.second)
-        TESSERACT_LOG_ERROR("Links: {}, {}  Distance: {}", link1.c_str(), link2.c_str(), contact.distance);
-    }
-  }
+  validateJointState(solution, manip, contact_checker, "Goal");
 
   ompl::base::ScopedState<> goal_state(simple_setup.getStateSpace());
   for (unsigned i = 0; i < dof; ++i)
@@ -459,32 +488,9 @@ void OMPLRealVectorMoveProfile::applyStartStates(ompl::geometric::SimpleSetup& s
                                                  tesseract::collision::DiscreteContactManager& contact_checker)
 {
   const auto dof = manip.numJoints();
-  tesseract::common::KinematicLimits limits = manip.getLimits();
 
   Eigen::VectorXd solution = joint_waypoint;
-  if (tesseract::common::satisfiesLimits<double>(solution, limits.joint_limits))
-  {
-    tesseract::common::enforceLimits<double>(solution, limits.joint_limits);
-  }
-  else
-  {
-    TESSERACT_LOG_DEBUG("In OMPLRealVectorMoveProfile: Start state is outside limits");
-  }
-
-  // Get discrete contact manager for testing provided start and end position
-  // This is required because collision checking happens in motion validators now
-  // instead of the isValid function to avoid unnecessary collision checks.
-  tesseract::collision::ContactResultMap contact_map;
-  if (checkStateInCollision(contact_map, contact_checker, manip, solution))
-  {
-    TESSERACT_LOG_ERROR("In OMPLPlannerFreespaceConfig: Start state is in collision");
-    for (const auto& contact_vec : contact_map)
-    {
-      const auto [link1, link2] = contact_vec.first.orderedNameView();
-      for (const auto& contact : contact_vec.second)
-        TESSERACT_LOG_ERROR("Links: {}, {}  Distance: {}", link1.c_str(), link2.c_str(), contact.distance);
-    }
-  }
+  validateJointState(solution, manip, contact_checker, "Start");
 
   ompl::base::ScopedState<> start_state(simple_setup.getStateSpace());
   for (unsigned i = 0; i < dof; ++i)
