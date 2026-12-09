@@ -178,7 +178,7 @@ void checkInputJointStates(const tesseract::command_language::CompositeInstructi
  * @throws PlannedStateOutsideLimitsError if a joint lies further than INTERPOLATION_RESIDUE_TOLERANCE outside its
  * limits
  */
-void enforcePlannedLimits(Eigen::Ref<Eigen::VectorXd> position,
+void enforcePlannedLimits(Eigen::VectorXd& position,
                           const std::vector<tesseract::common::JointId>& joint_ids,
                           const tesseract::kinematics::JointGroup& manip,
                           std::size_t index)
