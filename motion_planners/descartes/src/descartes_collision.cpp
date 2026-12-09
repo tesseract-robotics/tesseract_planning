@@ -42,7 +42,6 @@ DescartesCollision::DescartesCollision(const tesseract::environment::Environment
                                        bool debug)
   : manip_(std::move(manip))
   , active_link_ids_(manip_->getActiveLinkIds())
-  , max_collision_margin_(0)
   , collision_check_config_(std::move(collision_check_config))
   , debug_(debug)
 {

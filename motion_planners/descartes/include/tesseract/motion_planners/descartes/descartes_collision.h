@@ -112,7 +112,7 @@ private:
    */
   std::shared_ptr<const tesseract::collision::PerThreadDiscreteContactManager> contact_managers_;
   /** @brief The largest collision margin of the configured contact manager, the distance reported when clear */
-  double max_collision_margin_;
+  double max_collision_margin_{ 0 };
   tesseract::collision::CollisionCheckConfig collision_check_config_;
   bool debug_; /**< @brief Enable debug information to be printed to the terminal */
 };
