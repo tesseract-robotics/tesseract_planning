@@ -31,8 +31,13 @@ namespace tesseract::time_parameterization
  * @brief Time parameterization based on trapazodal profile leveraging KDL
  * @details This was migrated from scan_n_plan_workshop but believe further improvements are needed.
  * - Does this approach ensure it does not violate the kinematic limits?
- * - What base frame should be used for calculation?
- *   - I believe we should leverage the composite base frame and transform
+ *
+ * The TCP speed is the speed of the TCP relative to the composite's manipulator info working frame, which the joint
+ * group may move as well (e.g. a part held by a positioner). The TCP poses of consecutive waypoints are computed in the
+ * working frame and joined by straight lines (KDL::Path_Line): the path follows the chord between waypoints in the
+ * working frame, not the joint-space interpolation between them, so waypoints should be dense where the relative TCP
+ * path is curved. Every joint of the chain from the working frame to the TCP frame must belong to the manipulator's
+ * joint group (see RelativeTCPKinematics).
  */
 class ConstantTCPSpeedParameterization : public TimeParameterization
 {
