@@ -48,7 +48,52 @@ limit check is now `DescartesJointLimitsStateEvaluator<FloatType>` in `descartes
 Drop the argument from the constructor call. `DescartesDefaultMoveProfile::createVertexEvaluator` is removed;
 `createStateEvaluator` now returns a `DescartesJointLimitsStateEvaluator` for a Cartesian waypoint, and an evaluator that
 accepts every state for a joint waypoint, as before. A profile that overrode `createVertexEvaluator` overrides
-`createStateEvaluator` instead.
+`createStateEvaluator` instead. Mark the old override `override`: the compiler then rejects it. Without the keyword, an
+old override that you change only enough to compile (for example to return your own evaluator type) is a new virtual
+function that the profile never calls, and your filter silently stops being applied.
+
+An override of `createStateEvaluator`, in C++ or Python, replaces the default evaluator: the default profile's joint
+limit check is gone unless the override keeps it. To add a check, call the base method and combine its result with
+yours:
+
+```cpp
+class MyStateEvaluator : public descartes_light::StateEvaluatorD
+{
+public:
+  explicit MyStateEvaluator(std::unique_ptr<descartes_light::StateEvaluatorD> base) : base_(std::move(base)) {}
+
+  std::pair<bool, double> evaluate(const descartes_light::State<double>& state) const override
+  {
+    const auto [valid, cost] = base_->evaluate(state);  // joint limits
+    if (!valid)
+      return { false, 0.0 };
+    const auto [my_valid, my_cost] = myCheck(state);  // must not throw: the solver calls this in an OpenMP loop
+    return { my_valid, cost + my_cost };
+  }
+
+private:
+  std::unique_ptr<descartes_light::StateEvaluatorD> base_;
+};
+
+std::unique_ptr<descartes_light::StateEvaluatorD>
+MyMoveProfile::createStateEvaluator(const MoveInstructionPoly& move_instruction,
+                                    const ManipulatorInfo& composite_manip_info,
+                                    const std::shared_ptr<const Environment>& env) const
+{
+  return std::make_unique<MyStateEvaluator>(
+      DescartesDefaultMoveProfileD::createStateEvaluator(move_instruction, composite_manip_info, env));
+}
+```
+
+A state evaluator must not throw: the solver evaluates states inside an OpenMP loop, so an exception terminates the
+process instead of failing the request. `DescartesJointLimitsStateEvaluator::evaluate` is `noexcept`; a subclass that
+overrides it must be `noexcept` too. It rejects a state with the wrong number of joints instead of throwing.
+
+`DescartesMotionPlanner` fails the request before it builds the graph when `createStateEvaluator` returns a
+`DescartesJointLimitsStateEvaluator` whose `numJoints()` differs from the manipulator's. The check sees only the
+returned object itself: a wrapper around a `DescartesJointLimitsStateEvaluator`, like `MyStateEvaluator` above, is not
+checked. If the wrapped limits have the wrong joint count, the wrapper rejects every state, and the failure shows up as
+failed edges in the build error instead of a joint-count message.
 
 ## Summary of Changes
 

@@ -54,7 +54,16 @@ public:
    */
   explicit DescartesJointLimitsStateEvaluator(const Eigen::Ref<const Eigen::MatrixX2d>& limits);
 
-  std::pair<bool, FloatType> evaluate(const descartes_light::State<FloatType>& state) const override;
+  /**
+   * @brief Check a state against the limits
+   * @details A state whose joint count differs from the limits' is rejected. The solver calls this inside an OpenMP
+   * loop, where an exception would terminate the process, so a mismatch is not thrown: DescartesMotionPlanner compares
+   * numJoints() with the manipulator before it builds the graph and fails the request instead.
+   */
+  std::pair<bool, FloatType> evaluate(const descartes_light::State<FloatType>& state) const noexcept override;
+
+  /** @brief The number of joints the limits cover */
+  Eigen::Index numJoints() const noexcept;
 
 protected:
   Eigen::Matrix<FloatType, Eigen::Dynamic, 2> limits_;

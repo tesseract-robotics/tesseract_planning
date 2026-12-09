@@ -24,6 +24,7 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <algorithm>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <set>
@@ -43,6 +44,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/environment/environment.h>
 #include <tesseract/environment/commands/add_link_command.h>
+#include <tesseract/environment/commands/change_joint_position_limits_command.h>
 #include <tesseract/geometry/impl/box.h>
 #include <tesseract/scene_graph/joint.h>
 #include <tesseract/scene_graph/link.h>
@@ -1055,6 +1057,52 @@ TEST(DescartesJointLimitsStateEvaluator, RejectsStatesOutsideLimits)  // NOLINT
   EXPECT_FALSE(evaluator_f.evaluate(descartes_light::State<float>(Eigen::Vector2f(1.1F, 0.0F))).first);
 }
 
+TEST(DescartesJointLimitsStateEvaluator, RejectsStateWithWrongJointCount)  // NOLINT
+{
+  // The solver calls evaluate inside an OpenMP loop, where an exception would terminate the process
+  Eigen::MatrixX2d limits(2, 2);
+  limits << -1.0, 1.0, -2.0, 0.5;
+  const DescartesJointLimitsStateEvaluatorD evaluator(limits);
+  EXPECT_EQ(evaluator.numJoints(), 2);
+
+  std::pair<bool, double> result{ true, 0.0 };
+  EXPECT_NO_THROW(result = evaluator.evaluate(descartes_light::State<double>(Eigen::Vector3d::Zero())));  // NOLINT
+  EXPECT_EQ(result, std::make_pair(false, 0.0));
+}
+
+/** @brief The default move profile, with a joint limit state evaluator that checks one joint too few */
+class ShortLimitsMoveProfile : public DescartesDefaultMoveProfileD
+{
+public:
+  std::unique_ptr<descartes_light::StateEvaluator<double>>
+  createStateEvaluator(const MoveInstructionPoly& /*move_instruction*/,
+                       const tesseract::common::ManipulatorInfo& composite_manip_info,
+                       const std::shared_ptr<const Environment>& env) const override
+  {
+    const Eigen::MatrixX2d limits = env->getJointGroup(composite_manip_info.manipulator)->getLimits().joint_limits;
+    return std::make_unique<DescartesJointLimitsStateEvaluatorD>(limits.topRows(limits.rows() - 1));
+  }
+};
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerFailsOnStateEvaluatorJointCountMismatch)  // NOLINT
+{
+  // A joint limit evaluator sized for another manipulator fails the request before the solver runs
+  auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", std::make_shared<ShortLimitsMoveProfile>());
+
+  PlannerRequest request;
+  request.instructions = createRasterProgram(manip, env_);
+  request.env = env_;
+  request.profiles = profiles;
+
+  DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
+  const PlannerResponse response = planner.solve(request);
+  EXPECT_FALSE(response.successful);
+  EXPECT_NE(response.message.find("[0]"), std::string::npos) << response.message;
+  EXPECT_NE(response.message.find("checks 5 joints"), std::string::npos) << response.message;
+  EXPECT_NE(response.message.find("has 6"), std::string::npos) << response.message;
+}
+
 TEST_F(TesseractPlanningDescartesUnit, DescartesRobotSamplerReturnsEveryIKSolution)  // NOLINT
 {
   // Without collision checking the sampler filters nothing: it returns exactly the kinematic group's IK solutions
@@ -1111,105 +1159,80 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesDefaultMoveProfileStateEvaluator
   EXPECT_EQ(joint_evaluator->evaluate(descartes_light::State<double>(outside)), std::make_pair(true, 0.0));
 }
 
-/** @brief Drops the samples of a wrapped sampler that a state evaluator rejects, as the robot sampler used to */
-class FilteringSampler : public descartes_light::WaypointSampler<double>
+/**
+ * @brief Joint 4 lower or upper limit moved just past its 0 rad IK branch, inside the IK solver's limit tolerance
+ * @details KinematicGroup keeps an IK solution within satisfiesLimits' default 1e-6 rad of a limit, so the 0 rad wrist
+ * branch reaches the sampler and only the joint limit filter rejects it. 5e-7 rad is half that tolerance.
+ */
+static constexpr double WRIST_BAND_OFFSET = 5e-7;
+
+/** @brief Joint 4 limit magnitude of the IRB2400 [rad] */
+static constexpr double JOINT_4_LIMIT = 3.49;
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerStateEvaluatorRejectsWristBranchPastJointLimit)  // NOLINT
 {
-public:
-  FilteringSampler(std::unique_ptr<descartes_light::WaypointSampler<double>> sampler,
-                   std::unique_ptr<descartes_light::StateEvaluator<double>> evaluator)
-    : sampler_(std::move(sampler)), evaluator_(std::move(evaluator))
+  // With joint 4 limited to [5e-7, 3.49] or [-3.49, -5e-7], the IK solver still returns the 0 rad wrist branch of every
+  // raster pose. Only the state evaluator rejects it, so the plan must take the +-pi branch on the allowed side. The
+  // planner clamps a solution within 1e-6 rad of a limit, which would hide a 0 rad state as 5e-7 rad: the branch check,
+  // not the limit check, is what fails when the evaluator is bypassed. Target poses are fixed: a sampled tool z lets
+  // the solver pick joint 6 among cost ties, and either wrist branch is then reachable.
+  for (const bool lower_side : { true, false })
   {
-  }
+    std::shared_ptr<Environment> env = env_->clone();
+    if (lower_side)
+      env->applyCommand(
+          std::make_shared<ChangeJointPositionLimitsCommand>("joint_4", WRIST_BAND_OFFSET, JOINT_4_LIMIT));
+    else
+      env->applyCommand(
+          std::make_shared<ChangeJointPositionLimitsCommand>("joint_4", -JOINT_4_LIMIT, -WRIST_BAND_OFFSET));
+    const auto joint_group = env->getJointGroup(manip.manipulator);
+    const std::vector<tesseract::common::JointId>& joint_ids = joint_group->getJointIds();
+    const auto joint_4_it = std::find(joint_ids.begin(), joint_ids.end(), tesseract::common::JointId("joint_4"));
+    ASSERT_NE(joint_4_it, joint_ids.end());
+    const auto joint_4_index = static_cast<Eigen::Index>(std::distance(joint_ids.begin(), joint_4_it));
+    const Eigen::MatrixX2d limits = joint_group->getLimits().joint_limits;
+    // Exact check, unlike satisfiesLimits, which accepts values within an absolute and relative tolerance of a limit
+    const DescartesJointLimitsStateEvaluatorD limits_evaluator(limits);
 
-  std::vector<descartes_light::StateSample<double>> sample() const override
-  {
-    std::vector<descartes_light::StateSample<double>> samples = sampler_->sample();
-    samples.erase(std::remove_if(samples.begin(),
-                                 samples.end(),
-                                 [this](const auto& sample) { return !evaluator_->evaluate(*sample.state).first; }),
-                  samples.end());
-    return samples;
-  }
-
-  void print(std::ostream& os) const override { sampler_->print(os); }
-
-private:
-  std::unique_ptr<descartes_light::WaypointSampler<double>> sampler_;
-  std::unique_ptr<descartes_light::StateEvaluator<double>> evaluator_;
-};
-
-/** @brief The default move profile, applying its state evaluator inside the sampler instead of in the solver */
-class SamplerFilteringMoveProfile : public DescartesDefaultMoveProfileD
-{
-public:
-  std::unique_ptr<descartes_light::WaypointSampler<double>>
-  createWaypointSampler(const MoveInstructionPoly& move_instruction,
-                        const tesseract::common::ManipulatorInfo& composite_manip_info,
-                        const std::shared_ptr<const Environment>& env,
-                        DescartesCollisionCacheD& collision_cache) const override
-  {
-    return std::make_unique<FilteringSampler>(
-        DescartesDefaultMoveProfileD::createWaypointSampler(
-            move_instruction, composite_manip_info, env, collision_cache),
-        DescartesDefaultMoveProfileD::createStateEvaluator(move_instruction, composite_manip_info, env));
-  }
-
-  std::unique_ptr<descartes_light::StateEvaluator<double>>
-  createStateEvaluator(const MoveInstructionPoly& /*move_instruction*/,
-                       const tesseract::common::ManipulatorInfo& /*composite_manip_info*/,
-                       const std::shared_ptr<const Environment>& /*env*/) const override
-  {
-    return std::make_unique<descartes_light::StateEvaluator<double>>();
-  }
-};
-
-TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerStateEvaluatorMatchesSamplerFiltering)  // NOLINT
-{
-  // Pruning states in the solver must give the plan that filtering them in the sampler gave
-  for (const bool use_redundant_joint_solutions : { false, true })
-  {
-    for (const bool allow_collision : { false, true })
+    for (const bool use_redundant_joint_solutions : { false, true })
     {
-      auto solver_profile = std::make_shared<DescartesLadderGraphSolverProfileD>();
-      solver_profile->num_threads = 1;
-
-      auto solver_profile_filtering = std::make_shared<DescartesDefaultMoveProfileD>();
-      auto sampler_profile_filtering = std::make_shared<SamplerFilteringMoveProfile>();
-      for (DescartesDefaultMoveProfileD* profile :
-           { static_cast<DescartesDefaultMoveProfileD*>(solver_profile_filtering.get()),
-             static_cast<DescartesDefaultMoveProfileD*>(sampler_profile_filtering.get()) })
+      for (const bool allow_collision : { false, true })
       {
-        configureCollisionProfile(*profile);
-        profile->use_redundant_joint_solutions = use_redundant_joint_solutions;
-        profile->allow_collision = allow_collision;
+        SCOPED_TRACE(::testing::Message() << "lower side " << lower_side << ", redundant "
+                                          << use_redundant_joint_solutions << ", allow collision " << allow_collision);
+        auto move_profile = std::make_shared<DescartesDefaultMoveProfileD>();
+        move_profile->target_pose_fixed = true;
+        move_profile->use_redundant_joint_solutions = use_redundant_joint_solutions;
+        move_profile->allow_collision = allow_collision;
+        move_profile->enable_edge_collision = true;
+        move_profile->vertex_contact_manager_config = ContactManagerConfig{ 0.05 };
+        auto solver_profile = std::make_shared<DescartesLadderGraphSolverProfileD>();
+        solver_profile->num_threads = 1;
+
+        auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+        profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+        profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
+
+        PlannerRequest request;
+        request.instructions = createRasterProgram(manip, env);
+        request.env = env;
+        request.profiles = profiles;
+
+        DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
+        const PlannerResponse response = planner.solve(request);
+        ASSERT_TRUE(response.successful) << response.message;
+
+        const std::vector<Eigen::VectorXd> plan = getJointPositions(response.results);
+        ASSERT_FALSE(plan.empty());
+        for (std::size_t i = 0; i < plan.size(); ++i)
+        {
+          EXPECT_TRUE(limits_evaluator.evaluate(descartes_light::State<double>(plan[i])).first)
+              << "waypoint " << i << ": " << plan[i].transpose();
+          // The rejected branch is at 0 rad, the allowed one at +-pi: pi/2 separates them
+          const double joint_4 = plan[i](joint_4_index);
+          EXPECT_GT(lower_side ? joint_4 : -joint_4, M_PI_2) << "waypoint " << i << ": " << plan[i].transpose();
+        }
       }
-
-      auto solver_profiles = std::make_shared<tesseract::common::ProfileDictionary>();
-      solver_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile_filtering);
-      solver_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
-      auto sampler_profiles = std::make_shared<tesseract::common::ProfileDictionary>();
-      sampler_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", sampler_profile_filtering);
-      sampler_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
-
-      PlannerRequest request;
-      request.instructions = createRasterProgram(manip, env_);
-      request.env = env_;
-
-      DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
-      request.profiles = sampler_profiles;
-      const PlannerResponse expected_response = planner.solve(request);
-      ASSERT_TRUE(expected_response.successful) << expected_response.message;
-      request.profiles = solver_profiles;
-      const PlannerResponse actual_response = planner.solve(request);
-      ASSERT_TRUE(actual_response.successful) << actual_response.message;
-
-      const std::vector<Eigen::VectorXd> expected = getJointPositions(expected_response.results);
-      const std::vector<Eigen::VectorXd> actual = getJointPositions(actual_response.results);
-      ASSERT_EQ(actual.size(), expected.size());
-      for (std::size_t j = 0; j < expected.size(); ++j)
-        EXPECT_TRUE(actual[j].isApprox(expected[j], 1e-5))
-            << "waypoint " << j << ", redundant " << use_redundant_joint_solutions << ", allow collision "
-            << allow_collision;
     }
   }
 }

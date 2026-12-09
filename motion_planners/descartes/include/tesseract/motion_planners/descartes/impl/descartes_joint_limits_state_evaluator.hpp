@@ -24,12 +24,6 @@
 #ifndef TESSERACT_MOTION_PLANNERS_DESCARTES_IMPL_JOINT_LIMITS_STATE_EVALUATOR_HPP
 #define TESSERACT_MOTION_PLANNERS_DESCARTES_IMPL_JOINT_LIMITS_STATE_EVALUATOR_HPP
 
-#include <tesseract/common/macros.h>
-TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
-#include <stdexcept>
-#include <string>
-TESSERACT_COMMON_IGNORE_WARNINGS_POP
-
 #include <tesseract/motion_planners/descartes/descartes_joint_limits_state_evaluator.h>
 
 namespace tesseract::motion_planners
@@ -43,15 +37,20 @@ DescartesJointLimitsStateEvaluator<FloatType>::DescartesJointLimitsStateEvaluato
 
 template <typename FloatType>
 std::pair<bool, FloatType>
-DescartesJointLimitsStateEvaluator<FloatType>::evaluate(const descartes_light::State<FloatType>& state) const
+DescartesJointLimitsStateEvaluator<FloatType>::evaluate(const descartes_light::State<FloatType>& state) const noexcept
 {
   if (state.values.rows() != limits_.rows())
-    throw std::runtime_error("DescartesJointLimitsStateEvaluator: state has " + std::to_string(state.values.rows()) +
-                             " joints, limits have " + std::to_string(limits_.rows()));
+    return { false, static_cast<FloatType>(0.0) };
 
   const bool within_limits =
       (state.values.array() >= limits_.col(0).array()).all() && (state.values.array() <= limits_.col(1).array()).all();
   return { within_limits, static_cast<FloatType>(0.0) };
+}
+
+template <typename FloatType>
+Eigen::Index DescartesJointLimitsStateEvaluator<FloatType>::numJoints() const noexcept
+{
+  return limits_.rows();
 }
 
 }  // namespace tesseract::motion_planners
