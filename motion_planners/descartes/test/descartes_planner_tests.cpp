@@ -1237,6 +1237,45 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerStateEvaluatorRejectsWris
   }
 }
 
+TEST_F(TesseractPlanningDescartesUnit, DescartesRedundantSolutionsKeepJointPastLimit)  // NOLINT
+{
+  // An IK solution within satisfiesLimits' tolerance past joint 4's limit is a valid KinematicGroup solution, and the
+  // state evaluator rejects it. Its redundant siblings, which the sampler adds by moving redundancy capable joints by
+  // 2 pi, must keep joint 4's value so the evaluator rejects them too. If the expansion clamps joint 4 onto its limit,
+  // a sibling passes and the planner takes the rejected wrist branch. The solution is the upper side raster's middle
+  // waypoint that the Linux and Intel macOS IK solvers returned, built directly so the case does not hinge on the
+  // platform's floating point.
+  std::shared_ptr<Environment> env = env_->clone();
+  env->applyCommand(std::make_shared<ChangeJointPositionLimitsCommand>("joint_4", -JOINT_4_LIMIT, -WRIST_BAND_OFFSET));
+  auto kin_group = env->getKinematicGroup(manip.manipulator, manip.manipulator_ik_solver);
+  const std::vector<tesseract::common::JointId>& joint_ids = kin_group->getJointIds();
+  const auto joint_4_it = std::find(joint_ids.begin(), joint_ids.end(), tesseract::common::JointId("joint_4"));
+  ASSERT_NE(joint_4_it, joint_ids.end());
+  const auto joint_4_index = static_cast<Eigen::Index>(std::distance(joint_ids.begin(), joint_4_it));
+  const Eigen::MatrixX2d limits = kin_group->getLimits().joint_limits;
+
+  Eigen::VectorXd sol(6);
+  sol << 0.0, 0.094015065084858129, 0.68106036250493107, 0.0, 0.79572089921000444, 0.0;
+  ASSERT_EQ(sol.size(), limits.rows());
+  sol(joint_4_index) = limits(joint_4_index, 1) + WRIST_BAND_OFFSET;
+  ASSERT_GT(sol(joint_4_index), limits(joint_4_index, 1));
+  ASSERT_TRUE(tesseract::common::satisfiesLimits<double>(sol, limits));
+
+  const DescartesJointLimitsStateEvaluatorD limits_evaluator(limits);
+  EXPECT_FALSE(limits_evaluator.evaluate(descartes_light::State<double>(sol)).first);
+
+  std::vector<Eigen::VectorXd> redundant_solutions;
+  getRedundantSolutions<double>(redundant_solutions, sol, limits, kin_group->getRedundancyCapableJointIndices());
+  ASSERT_FALSE(redundant_solutions.empty());
+  for (std::size_t i = 0; i < redundant_solutions.size(); ++i)
+  {
+    const Eigen::VectorXd& redundant = redundant_solutions[i];
+    EXPECT_EQ(redundant(joint_4_index), sol(joint_4_index)) << "sibling " << i << ": " << redundant.transpose();
+    EXPECT_FALSE(limits_evaluator.evaluate(descartes_light::State<double>(redundant)).first)
+        << "sibling " << i << ": " << redundant.transpose();
+  }
+}
+
 int main(int argc, char** argv)
 {
   testing::InitGoogleTest(&argc, argv);
