@@ -33,6 +33,22 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::motion_planners
 {
+namespace detail
+{
+/** @brief Format joint ids as "[a, b, c]" for error messages */
+inline std::string formatJointIds(const std::vector<tesseract::common::JointId>& ids)
+{
+  std::string s = "[";
+  for (std::size_t i = 0; i < ids.size(); ++i)
+  {
+    if (i > 0)
+      s += ", ";
+    s += ids[i].name();
+  }
+  return s + "]";
+}
+}  // namespace detail
+
 /**
  * @brief A waypoint's joint ids are not the same set as the program's first waypoint.
  *
@@ -51,8 +67,8 @@ public:
                             const std::vector<tesseract::common::JointId>& expected,
                             const std::vector<tesseract::common::JointId>& found)
     : std::runtime_error("contactCheckProgram: waypoint " + std::to_string(waypoint_index) + " has joint ids " +
-                         format(found) + " but the program's first waypoint has " + format(expected) +
-                         "; every waypoint must name the same set of joints")
+                         detail::formatJointIds(found) + " but the program's first waypoint has " +
+                         detail::formatJointIds(expected) + "; every waypoint must name the same set of joints")
     , waypoint_index_(waypoint_index)
   {
   }
@@ -62,18 +78,36 @@ public:
 
 private:
   std::size_t waypoint_index_;
+};
 
-  static std::string format(const std::vector<tesseract::common::JointId>& ids)
+/**
+ * @brief A waypoint names the same joint more than once.
+ *
+ * Each joint id is one column of the trajectory contactCheckProgram checks, so a repeated id has no single column for
+ * its values.
+ */
+class DuplicateJointIdsError : public std::runtime_error
+{
+public:
+  /**
+   * @param waypoint_index Index of the offending waypoint among the program's move instructions
+   * @param ids Joint ids of the offending waypoint
+   * @param duplicate The first joint id that appears more than once
+   */
+  DuplicateJointIdsError(std::size_t waypoint_index,
+                         const std::vector<tesseract::common::JointId>& ids,
+                         const tesseract::common::JointId& duplicate)
+    : std::runtime_error("contactCheckProgram: waypoint " + std::to_string(waypoint_index) + " has joint ids " +
+                         detail::formatJointIds(ids) + " naming " + duplicate.name() + " more than once")
+    , waypoint_index_(waypoint_index)
   {
-    std::string s = "[";
-    for (std::size_t i = 0; i < ids.size(); ++i)
-    {
-      if (i > 0)
-        s += ", ";
-      s += ids[i].name();
-    }
-    return s + "]";
   }
+
+  /** @brief Index of the offending waypoint among the program's move instructions */
+  std::size_t waypointIndex() const noexcept { return waypoint_index_; }
+
+private:
+  std::size_t waypoint_index_;
 };
 
 /**

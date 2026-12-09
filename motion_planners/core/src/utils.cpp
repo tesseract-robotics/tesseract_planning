@@ -28,6 +28,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -311,50 +312,101 @@ struct FlattenedProgram
   tesseract::common::TrajArray traj;
 };
 
+const tesseract::command_language::WaypointPoly&
+waypointAt(const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>>& mi,
+           std::size_t i)
+{
+  return mi[i].get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
+}
+
+/** @throws DuplicateJointIdsError if @p ids names a joint more than once */
+void checkNoDuplicateJointIds(std::size_t waypoint_index, const std::vector<tesseract::common::JointId>& ids)
+{
+  for (auto it = ids.begin(); it != ids.end(); ++it)
+  {
+    if (std::find(std::next(it), ids.end(), *it) != ids.end())
+      throw DuplicateJointIdsError(waypoint_index, ids, *it);
+  }
+}
+
+/**
+ * @brief Write waypoint @p waypoint_index's values into the same row of @p flat.traj, in @p flat.joint_ids order.
+ *
+ * @p flat.joint_ids must already be free of duplicates. The waypoint must name exactly that set of joints, in any
+ * order: same size, no duplicates and every reference id present, which together make it a permutation.
+ *
+ * @throws JointPositionSizeError if the waypoint does not hold one value per joint id
+ * @throws DuplicateJointIdsError if the waypoint names a joint more than once
+ * @throws InconsistentJointIdsError if the waypoint names a different set of joints than @p flat.joint_ids
+ */
+void writeWaypointRow(FlattenedProgram& flat,
+                      std::size_t waypoint_index,
+                      const tesseract::command_language::WaypointPoly& wp)
+{
+  const std::vector<tesseract::common::JointId>& ids = getJointIds(wp);
+  const Eigen::VectorXd& position = getJointPosition(wp);
+  if (position.size() != static_cast<Eigen::Index>(ids.size()))
+    throw JointPositionSizeError(waypoint_index, ids.size(), static_cast<std::size_t>(position.size()));
+
+  const auto row = static_cast<Eigen::Index>(waypoint_index);
+  if (ids == flat.joint_ids)
+  {
+    flat.traj.row(row) = position.transpose();
+    return;
+  }
+
+  checkNoDuplicateJointIds(waypoint_index, ids);
+  if (ids.size() != flat.joint_ids.size())
+    throw InconsistentJointIdsError(waypoint_index, flat.joint_ids, ids);
+
+  for (std::size_t j = 0; j < flat.joint_ids.size(); ++j)
+  {
+    const auto it = std::find(ids.begin(), ids.end(), flat.joint_ids[j]);
+    if (it == ids.end())
+      throw InconsistentJointIdsError(waypoint_index, flat.joint_ids, ids);
+    flat.traj(row, static_cast<Eigen::Index>(j)) = position(static_cast<Eigen::Index>(std::distance(ids.begin(), it)));
+  }
+}
+
 /**
  * @brief Flatten a program's move instructions into one joint trajectory.
  *
- * Every waypoint must name the same set of joints as the first. A waypoint naming them in another order has its
- * values reordered to the first waypoint's order.
+ * The trajectory has one row per move instruction, so step indices match the program's. START_ONLY and END_ONLY
+ * check one state, so only the first (START_ONLY) or last (END_ONLY) waypoint is read and gives the joint ids; the
+ * other rows are NaN because checkTrajectory does not read them in those modes, and other waypoints need not be
+ * seeded or name the same joints. Every other mode reads every waypoint: each must name the same set of joints as the
+ * first, and a waypoint naming them in another order has its values reordered to the first waypoint's order.
  *
  * @param mi The program's move instructions, at least one
- * @throws InconsistentJointIdsError if a waypoint names a different set of joints than the first
- * @throws JointPositionSizeError if a waypoint does not hold one value per joint id
+ * @param mode The check_program_mode the trajectory will be checked with
+ * @throws DuplicateJointIdsError if a read waypoint names a joint more than once
+ * @throws InconsistentJointIdsError if a read waypoint names a different set of joints than the first
+ * @throws JointPositionSizeError if a read waypoint does not hold one value per joint id
  */
 FlattenedProgram
-flattenProgram(const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>>& mi)
+flattenProgram(const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>>& mi,
+               tesseract::collision::CollisionCheckProgramType mode)
 {
+  const bool start_only = (mode == tesseract::collision::CollisionCheckProgramType::START_ONLY);
+  const bool end_only = (mode == tesseract::collision::CollisionCheckProgramType::END_ONLY);
+  const std::size_t reference = end_only ? mi.size() - 1 : 0;
+
   FlattenedProgram flat;
-  flat.joint_ids = getJointIds(mi.front().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
+  flat.joint_ids = getJointIds(waypointAt(mi, reference));
+  checkNoDuplicateJointIds(reference, flat.joint_ids);
+  const auto num_rows = static_cast<Eigen::Index>(mi.size());
   const auto num_joints = static_cast<Eigen::Index>(flat.joint_ids.size());
-  flat.traj.resize(static_cast<Eigen::Index>(mi.size()), num_joints);
 
-  for (std::size_t i = 0; i < mi.size(); ++i)
+  if (start_only || end_only)
   {
-    const auto& wp = mi[i].get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
-    const std::vector<tesseract::common::JointId>& ids = getJointIds(wp);
-    const Eigen::VectorXd& position = getJointPosition(wp);
-    if (position.size() != static_cast<Eigen::Index>(ids.size()))
-      throw JointPositionSizeError(i, ids.size(), static_cast<std::size_t>(position.size()));
-
-    const auto row = static_cast<Eigen::Index>(i);
-    if (ids == flat.joint_ids)
-    {
-      flat.traj.row(row) = position.transpose();
-      continue;
-    }
-
-    if (ids.size() != flat.joint_ids.size())
-      throw InconsistentJointIdsError(i, flat.joint_ids, ids);
-
-    for (Eigen::Index j = 0; j < num_joints; ++j)
-    {
-      const auto it = std::find(ids.begin(), ids.end(), flat.joint_ids[static_cast<std::size_t>(j)]);
-      if (it == ids.end())
-        throw InconsistentJointIdsError(i, flat.joint_ids, ids);
-      flat.traj(row, j) = position(static_cast<Eigen::Index>(std::distance(ids.begin(), it)));
-    }
+    flat.traj.setConstant(num_rows, num_joints, std::numeric_limits<double>::quiet_NaN());
+    writeWaypointRow(flat, reference, waypointAt(mi, reference));
+    return flat;
   }
+
+  flat.traj.resize(num_rows, num_joints);
+  for (std::size_t i = 0; i < mi.size(); ++i)
+    writeWaypointRow(flat, i, waypointAt(mi, i));
   return flat;
 }
 
@@ -429,7 +481,7 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
     throw std::runtime_error("contactCheckProgram was given continuous contact manager with a trajectory that only has "
                              "one state.");
 
-  const FlattenedProgram flat = flattenProgram(mi);
+  const FlattenedProgram flat = flattenProgram(mi, config.check_program_mode);
   tesseract::collision::ContactTrajectoryResults results =
       tesseract::environment::checkTrajectory(contacts, manager, state_solver, flat.joint_ids, flat.traj, config);
   logContactReports(results, config, ContactReportKind::CONTINUOUS);
@@ -452,9 +504,9 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
       program.flatten(tesseract::command_language::moveFilter);
 
   if (mi.empty())
-    throw std::runtime_error("contactCheckProgram was given continuous contact manager with empty trajectory.");
+    throw std::runtime_error("contactCheckProgram was given discrete contact manager with empty trajectory.");
 
-  const FlattenedProgram flat = flattenProgram(mi);
+  const FlattenedProgram flat = flattenProgram(mi, config.check_program_mode);
   tesseract::collision::ContactTrajectoryResults results =
       tesseract::environment::checkTrajectory(contacts, manager, state_solver, flat.joint_ids, flat.traj, config);
   logContactReports(results, config, ContactReportKind::DISCRETE);
