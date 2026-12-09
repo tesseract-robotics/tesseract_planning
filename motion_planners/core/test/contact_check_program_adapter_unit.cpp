@@ -566,6 +566,7 @@ TEST_F(ContactCheckProgramAdapterTest, ReorderedJointIdsMatchOrdered)  // NOLINT
 {
   const std::vector<std::size_t> perm{ 6, 0, 5, 1, 4, 2, 3 };
   std::vector<JointId> permuted_ids;
+  permuted_ids.reserve(perm.size());
   for (const std::size_t k : perm)
     permuted_ids.push_back(joint_ids[k]);
 
