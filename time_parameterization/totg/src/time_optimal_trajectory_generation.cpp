@@ -1039,7 +1039,7 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
 
 double Trajectory::getMinMaxPathAcceleration(double path_position, double path_velocity, bool max)
 {
-  path_.getTangentAndCurvature(path_position, tangent_buffer_, curvature_buffer_);
+  readPath(path_position, true);
   const Eigen::VectorXd& config_deriv = tangent_buffer_;
   const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   double factor = max ? 1.0 : -1.0;
@@ -1064,7 +1064,7 @@ double Trajectory::getMinMaxPhaseSlope(double path_position, double path_velocit
 
 double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 {
-  path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
+  readPath(path_pos, true);
   const Eigen::VectorXd& config_deriv = tangent_buffer_;
   const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   // The square root is monotonic, so the least bound is the root of the least radicand. std::min keeps its first
@@ -1099,7 +1099,7 @@ double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 
 double Trajectory::getVelocityMaxPathVelocity(double path_pos) const
 {
-  path_.getTangent(path_pos, tangent_buffer_);
+  readPath(path_pos, false);
   const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
@@ -1117,7 +1117,7 @@ double Trajectory::getAccelerationMaxPathVelocityDeriv(double path_pos)
 
 double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
 {
-  path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
+  readPath(path_pos, true);
   const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   unsigned int active_constraint{ 0 };
@@ -1132,6 +1132,22 @@ double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
   }
   return -(max_velocity_[active_constraint] * curvature_buffer_[active_constraint]) /
          (tangent[active_constraint] * std::abs(tangent[active_constraint]));
+}
+
+void Trajectory::readPath(double path_pos, bool curvature) const
+{
+  // The same bits, not only an equal value, so that a reuse gives exactly what a new read would: -0.0 equals 0.0
+  const bool same_pos = path_pos == read_path_pos_ && std::signbit(path_pos) == std::signbit(read_path_pos_);
+  if (same_pos && (read_curvature_ || !curvature))
+    return;
+  if (same_pos)
+    path_.getCurvature(path_pos, curvature_buffer_);
+  else if (curvature)
+    path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
+  else
+    path_.getTangent(path_pos, tangent_buffer_);
+  read_path_pos_ = path_pos;
+  read_curvature_ = curvature;
 }
 
 bool Trajectory::isValid() const { return valid_; }

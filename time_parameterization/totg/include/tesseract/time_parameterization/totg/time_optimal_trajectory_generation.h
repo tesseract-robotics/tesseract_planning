@@ -253,6 +253,11 @@ private:
   double getVelocityMaxPathVelocity(double path_pos) const;
   double getAccelerationMaxPathVelocityDeriv(double path_pos);
   double getVelocityMaxPathVelocityDeriv(double path_pos);
+  /**
+   * @brief Write the tangent at path_pos into tangent_buffer_, and the curvature into curvature_buffer_ if curvature is
+   * set, computing only what a last read at the same position left out
+   */
+  void readPath(double path_pos, bool curvature) const;
 
   std::list<TrajectoryStep>::const_iterator getTrajectorySegment(double time) const;
   std::list<TrajectoryStep>::const_iterator getTrajectorySegmentFromDist(double pos) const;
@@ -287,10 +292,15 @@ private:
 
   /**
    * @brief The limit evaluations' tangent and curvature, reused so that an evaluation allocates nothing
-   * @details Every limit evaluation overwrites both, so the evaluations are not reentrant
+   * @details Only readPath writes them, and every limit evaluation reads through it, so the evaluations are not
+   * reentrant
    */
   mutable Eigen::VectorXd tangent_buffer_;
   mutable Eigen::VectorXd curvature_buffer_;
+  /** @brief The position of the last read, NaN before the first */
+  mutable double read_path_pos_{ std::numeric_limits<double>::quiet_NaN() };
+  /** @brief Whether curvature_buffer_ holds the curvature at read_path_pos_ */
+  mutable bool read_curvature_{ false };
   /** @brief Per joint whose tangent is not zero, its acceleration limit over the tangent's magnitude */
   mutable Eigen::VectorXd acceleration_over_tangent_;
   /** @brief Per joint whose tangent is not zero, its curvature over its tangent */
