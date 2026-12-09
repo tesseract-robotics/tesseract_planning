@@ -26,6 +26,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 
 #include <tesseract/common/resource_locator.h>
 #include <tesseract/common/profile_dictionary.h>
@@ -260,10 +261,179 @@ void addTurntable(tesseract::environment::Environment& env)
     throw std::runtime_error("Failed to add the turntable joint group");
 }
 
+/** @brief Floating joint of the "fixture" link added by addFloatingFrames(), a child of base_link */
+const std::string FIXTURE_JOINT{ "fixture_joint" };
+
+/** @brief Floating joint of the "tool_tip" link added by addFloatingFrames(), a child of tool0 */
+const std::string TOOL_TIP_JOINT{ "tool_tip_joint" };
+
+/** @brief Add a link on a floating joint, with an identity joint origin */
+void addFloatingLink(tesseract::environment::Environment& env,
+                     const std::string& link_name,
+                     const std::string& joint_name,
+                     const std::string& parent_link)
+{
+  tesseract::scene_graph::Link link(link_name);
+  tesseract::scene_graph::Joint joint(joint_name);
+  joint.type = tesseract::scene_graph::JointType::FLOATING;
+  joint.parent_link_id = tesseract::common::LinkId(parent_link);
+  joint.child_link_id = tesseract::common::LinkId(link_name);
+  if (!env.applyCommand(std::make_shared<tesseract::environment::AddLinkCommand>(link, joint)))
+    throw std::runtime_error("Failed to add the floating link '" + link_name + "'");
+}
+
+/**
+ * @brief Add a "fixture" link on a floating joint under base_link and a "tool_tip" link on a floating joint under
+ * tool0, and set both floating joints to non-identity transforms. The chain from the fixture to the tool tip runs up
+ * through the reversed fixture joint and down through the tool tip joint.
+ */
+void addFloatingFrames(tesseract::environment::Environment& env)
+{
+  addFloatingLink(env, "fixture", FIXTURE_JOINT, "base_link");
+  addFloatingLink(env, "tool_tip", TOOL_TIP_JOINT, "tool0");
+
+  Eigen::Isometry3d fixture_pose = Eigen::Isometry3d::Identity();
+  fixture_pose.translation() = Eigen::Vector3d(1.1, -0.4, 0.2);
+  fixture_pose.linear() = Eigen::AngleAxisd(0.6, Eigen::Vector3d(0.2, -1.0, 0.5).normalized()).toRotationMatrix();
+
+  Eigen::Isometry3d tool_tip_pose = Eigen::Isometry3d::Identity();
+  tool_tip_pose.translation() = Eigen::Vector3d(-0.02, 0.07, 0.15);
+  tool_tip_pose.linear() = Eigen::AngleAxisd(-0.3, Eigen::Vector3d(1.0, 0.4, -0.2).normalized()).toRotationMatrix();
+
+  env.setState(tesseract::common::JointIdTransformMap{
+      { tesseract::common::JointId(FIXTURE_JOINT), fixture_pose },
+      { tesseract::common::JointId(TOOL_TIP_JOINT), tool_tip_pose },
+  });
+}
+
+/** @brief A link on a revolute or prismatic joint that mimics another joint: value = multiplier * leader + offset */
+struct MimicLink
+{
+  std::string link;
+  std::string joint;
+  std::string parent_link;
+  tesseract::scene_graph::JointType type;
+  Eigen::Vector3d axis;
+  Eigen::Vector3d origin;
+  std::string leader;
+  double multiplier;
+  double offset;
+};
+
+void addMimicLink(tesseract::environment::Environment& env, const MimicLink& spec)
+{
+  tesseract::scene_graph::Link link(spec.link);
+  tesseract::scene_graph::Joint joint(spec.joint);
+  joint.type = spec.type;
+  joint.axis = spec.axis.normalized();
+  joint.parent_link_id = tesseract::common::LinkId(spec.parent_link);
+  joint.child_link_id = tesseract::common::LinkId(spec.link);
+  joint.parent_to_joint_origin_transform.translation() = spec.origin;
+  joint.limits = std::make_shared<tesseract::scene_graph::JointLimits>(-M_PI, M_PI, 0.0, 1.0, 1.0, 1.0);
+  joint.mimic = std::make_shared<tesseract::scene_graph::JointMimic>(
+      spec.offset, spec.multiplier, tesseract::common::JointId(spec.leader));
+  if (!env.applyCommand(std::make_shared<tesseract::environment::AddLinkCommand>(link, joint)))
+    throw std::runtime_error("Failed to add the mimic link '" + spec.link + "'");
+}
+
+/** @brief Revolute "finger" joint under tool0 that mimics joint_6 [rad/rad, rad] */
+const MimicLink FINGER{ "finger",
+                        "finger_joint",
+                        "tool0",
+                        tesseract::scene_graph::JointType::REVOLUTE,
+                        Eigen::Vector3d(0.3, 1.0, -0.2),
+                        Eigen::Vector3d(0.0, 0.0, 0.1),
+                        "joint_6",
+                        -0.7,
+                        0.25 };
+
+/** @brief Prismatic "finger_tip" joint under the finger that mimics the finger joint [m/rad, m] */
+const MimicLink FINGER_TIP{ "finger_tip",
+                            "finger_tip_joint",
+                            "finger",
+                            tesseract::scene_graph::JointType::PRISMATIC,
+                            Eigen::Vector3d(0.2, -0.1, 1.0),
+                            Eigen::Vector3d(0.02, 0.0, 0.05),
+                            "finger_joint",
+                            0.5,
+                            -0.03 };
+
+/** @brief State value of the finger joint added by addMimicFingers() [rad] */
+constexpr double FINGER_STATE = 0.9;
+
+/** @brief State value of the finger tip joint added by addMimicFingers() [m] */
+constexpr double FINGER_TIP_STATE = 0.04;
+
+/**
+ * @brief Add the finger, which mimics joint_6, and the finger tip, which mimics the finger, so the finger tip follows
+ * joint_6 through two mimic relations. The state puts both mimic joints at values the mimic relations contradict.
+ */
+void addMimicFingers(tesseract::environment::Environment& env)
+{
+  addMimicLink(env, FINGER);
+  addMimicLink(env, FINGER_TIP);
+  env.setState({ { tesseract::common::JointId(FINGER.joint), FINGER_STATE },
+                 { tesseract::common::JointId(FINGER_TIP.joint), FINGER_TIP_STATE } });
+}
+
+/** @brief Twist of the TCP relative to the working frame for joint positions and velocities in group order */
+using TwistFunction = std::function<Eigen::Matrix<double, 6, 1>(const Eigen::VectorXd&, const Eigen::VectorXd&)>;
+
+/**
+ * @brief Check that the TCP moves relative to the working frame at max_vel at every waypoint in the cruise phase of the
+ * profile, with the twist along the waypoint velocity
+ */
+void checkCruisingSpeed(const CompositeInstruction& program,
+                        const TwistFunction& twist_at,
+                        double max_vel,
+                        double max_acc)
+{
+  const double t_final = stateAt(program, program.size() - 1).getTime();
+  std::size_t num_cruising = 0;
+  for (std::size_t i = 0; i < program.size(); ++i)
+  {
+    const auto& swp = stateAt(program, i);
+    if (!isCruising(swp.getTime(), t_final, max_vel, max_acc))
+      continue;
+
+    ++num_cruising;
+    SCOPED_TRACE("waypoint " + std::to_string(i));
+    const Eigen::Matrix<double, 6, 1> twist = twist_at(swp.getPosition(), swp.getVelocity());
+    EXPECT_NEAR(twist.head<3>().norm(), max_vel, FD_TOL);
+  }
+  EXPECT_GT(num_cruising, 0);
+}
+
+/** @brief checkCruisingSpeed with a central difference of the joint group's forward kinematics */
+void checkCruisingSpeed(const CompositeInstruction& program,
+                        const tesseract::kinematics::JointGroup& jg,
+                        const tesseract::common::ManipulatorInfo& manip,
+                        double max_vel,
+                        double max_acc)
+{
+  checkCruisingSpeed(
+      program,
+      [&](const Eigen::VectorXd& q, const Eigen::VectorXd& q_dot) {
+        return finiteDifferenceTwist(jg, q, q_dot, manip.working_frame, manip.tcp_frame, Eigen::Isometry3d::Identity());
+      },
+      max_vel,
+      max_acc);
+}
+
+/**
+ * @brief Whether the joint group can compute the Jacobian of the TCP frame. Its state solver only has Jacobians for
+ * links that a group joint moves, so not for a TCP frame that is static in the group while the working frame moves.
+ */
+enum class GroupJacobian
+{
+  AVAILABLE,
+  TCP_FRAME_STATIC
+};
+
 /**
  * @brief Check RelativeTCPKinematics against the joint group: the pose against forward kinematics, the Jacobian
- * against the joint group's Jacobian between two links and against central differences of the pose, and J_dot * q_dot
- * against a central difference of the Jacobian along q_dot
+ * against the joint group's Jacobian between two links (if available) and against central differences of the pose,
+ * and J_dot * q_dot against a central difference of the Jacobian along q_dot
  */
 void checkRelativeTCPKinematics(const tesseract::environment::Environment& env,
                                 const tesseract::kinematics::JointGroup& jg,
@@ -271,10 +441,10 @@ void checkRelativeTCPKinematics(const tesseract::environment::Environment& env,
                                 const tesseract::common::LinkId& tcp_frame,
                                 const Eigen::Isometry3d& tcp_offset,
                                 const Eigen::VectorXd& q,
-                                const Eigen::VectorXd& q_dot)
+                                const Eigen::VectorXd& q_dot,
+                                GroupJacobian group_jacobian = GroupJacobian::AVAILABLE)
 {
-  RelativeTCPKinematics kin =
-      RelativeTCPKinematics::build(*env.getSceneGraph(), jg, working_frame, tcp_frame, tcp_offset);
+  RelativeTCPKinematics kin = RelativeTCPKinematics::build(env, jg.getJointIds(), working_frame, tcp_frame, tcp_offset);
   ASSERT_EQ(kin.numJoints(), jg.numJoints());
 
   const Eigen::Isometry3d expected_pose = relativeTCPPose(jg, q, working_frame, tcp_frame, tcp_offset);
@@ -284,8 +454,11 @@ void checkRelativeTCPKinematics(const tesseract::environment::Environment& env,
   ASSERT_EQ(jac.rows(), 6);
   ASSERT_EQ(jac.cols(), jg.numJoints());
 
-  const Eigen::MatrixXd tesseract_jac = jg.calcJacobian(q, working_frame, tcp_frame, tcp_offset.translation());
-  EXPECT_TRUE(jac.isApprox(tesseract_jac, JACOBIAN_TOL)) << "chain:\n" << jac << "\njoint group:\n" << tesseract_jac;
+  if (group_jacobian == GroupJacobian::AVAILABLE)
+  {
+    const Eigen::MatrixXd tesseract_jac = jg.calcJacobian(q, working_frame, tcp_frame, tcp_offset.translation());
+    EXPECT_TRUE(jac.isApprox(tesseract_jac, JACOBIAN_TOL)) << "chain:\n" << jac << "\njoint group:\n" << tesseract_jac;
+  }
 
   for (Eigen::Index i = 0; i < jg.numJoints(); ++i)
   {
@@ -710,28 +883,187 @@ TEST(RelativeTCPKinematics, GroupJointOffChain)  // NOLINT
   checkRelativeTCPKinematics(*env, *jg, "base_link", "tool0", skewedTCPOffset(), q, allJointsVelocity(jg->numJoints()));
 
   RelativeTCPKinematics kin =
-      RelativeTCPKinematics::build(*env->getSceneGraph(), *jg, "base_link", "tool0", Eigen::Isometry3d::Identity());
+      RelativeTCPKinematics::build(*env, jg->getJointIds(), "base_link", "tool0", Eigen::Isometry3d::Identity());
   const Eigen::MatrixXd jac = kin.calcJacobian(q);
   EXPECT_TRUE(jac.col(jointIndex(*jg, "positioner_joint_1")).isZero());
   EXPECT_TRUE(jac.col(jointIndex(*jg, "positioner_joint_2")).isZero());
 }
 
+TEST(RelativeTCPKinematics, ParkedPositioner)  // NOLINT
+{
+  // Only the arm is in the group. The positioner joints on the chain hold their environment values, away from zero.
+  auto env = createPositionerEnvironment();
+  env->setState({ { tesseract::common::JointId("positioner_joint_1"), 0.3 },
+                  { tesseract::common::JointId("positioner_joint_2"), -0.2 } });
+  auto jg = env->getJointGroup("manipulator");
+  ASSERT_EQ(jg->numJoints(), 6);
+  const Eigen::VectorXd q = irb2400Configuration(*jg);
+  checkRelativeTCPKinematics(
+      *env, *jg, "positioner_tool0", "tool0", skewedTCPOffset(), q, allJointsVelocity(jg->numJoints()));
+}
+
+TEST(RelativeTCPKinematics, ParkedArm)  // NOLINT
+{
+  // Only the positioner is in the group. The arm joints run forward down the chain to the TCP and hold their
+  // environment values, while the reversed positioner joints move.
+  auto env = createPositionerEnvironment();
+  const auto arm = env->getJointGroup("manipulator");
+  env->setState(arm->getJointIds(), irb2400Configuration(*arm));
+  auto jg = env->getJointGroup("positioner");
+  ASSERT_EQ(jg->numJoints(), 2);
+  Eigen::VectorXd q(2);
+  q[jointIndex(*jg, "positioner_joint_1")] = 0.2;
+  q[jointIndex(*jg, "positioner_joint_2")] = -0.3;
+  checkRelativeTCPKinematics(*env,
+                             *jg,
+                             "positioner_tool0",
+                             "tool0",
+                             skewedTCPOffset(),
+                             q,
+                             allJointsVelocity(jg->numJoints()),
+                             GroupJacobian::TCP_FRAME_STATIC);
+}
+
+TEST(ConstantTCPSpeedParameterizationWorkingFrame, ParkedPositioner)  // NOLINT
+{
+  // The arm moves while the positioner carrying the working frame is parked at its environment values
+  auto env = createPositionerEnvironment();
+  env->setState({ { tesseract::common::JointId("positioner_joint_1"), 0.3 },
+                  { tesseract::common::JointId("positioner_joint_2"), -0.2 } });
+
+  const std::string name{ "ConstantTCPSpeedParameterizationWorkingFrame" };
+  const tesseract::common::ManipulatorInfo manip("manipulator", "positioner_tool0", "tool0");
+  auto jg = env->getJointGroup(manip.manipulator);
+  CompositeInstruction program = createJointSweep(*jg, irb2400Configuration(*jg), "joint_1", 0.0, 1.0, 10);
+  program.setManipulatorInfo(manip);
+
+  const double max_vel = 0.1;
+  const double max_acc = 0.5;
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name, DEFAULT_PROFILE_KEY, createProfile(max_vel, 1.0, max_acc, 5.0));
+
+  ConstantTCPSpeedParameterization time_parameterization(name);
+  ASSERT_TRUE(time_parameterization.compute(program, *env, profiles));
+  ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+  checkCruisingSpeed(program, *jg, manip, max_vel, max_acc);
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, ParkedTurntable)  // NOLINT
+{
+  // The working frame is on the turntable, which is not in the arm group and holds its environment value
+  addTurntable(*env_);
+  env_->setState({ { tesseract::common::JointId("table_joint"), 0.7 } });
+  auto jg = env_->getJointGroup(manip_.manipulator);
+  const Eigen::VectorXd q = irb2400Configuration(*jg);
+  checkRelativeTCPKinematics(*env_, *jg, "table", "tool0", skewedTCPOffset(), q, allJointsVelocity(jg->numJoints()));
+
+  tesseract::common::ManipulatorInfo manip = manip_;
+  manip.working_frame = "table";
+  CompositeInstruction program = createJointSweep(*jg, q, "joint_1", 0.0, 1.0, 10);
+  program.setManipulatorInfo(manip);
+
+  const double max_vel = 0.1;
+  const double max_acc = 0.5;
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(max_vel, 1.0, max_acc, 5.0));
+
+  ConstantTCPSpeedParameterization time_parameterization(name_);
+  ASSERT_TRUE(time_parameterization.compute(program, *env_, profiles));
+  ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+  checkCruisingSpeed(program, *jg, manip, max_vel, max_acc);
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, RelativeTCPKinematicsFloatingJoints)  // NOLINT
+{
+  // Floating joints at both ends of the chain, set to non-identity transforms in the environment state
+  addFloatingFrames(*env_);
+  auto jg = env_->getJointGroup(manip_.manipulator);
+  const Eigen::VectorXd q = irb2400Configuration(*jg);
+  checkRelativeTCPKinematics(
+      *env_, *jg, "fixture", "tool_tip", skewedTCPOffset(), q, allJointsVelocity(jg->numJoints()));
+}
+
+/**
+ * @brief Expect a mimic joint's state value to differ from the value its mimic relation gives at the leader value, so
+ * that holding the joint and moving it with its leader put the TCP in different places
+ */
+void expectStateContradictsMimic(double state_value, const MimicLink& spec, double leader_value)
+{
+  // Far above JACOBIAN_TOL, so a pose or Jacobian computed with the mimic relation applied fails the comparisons [rad,
+  // m]
+  constexpr double MIN_CONTRADICTION = 0.01;
+  EXPECT_GT(std::abs(state_value - ((spec.multiplier * leader_value) + spec.offset)), MIN_CONTRADICTION);
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, RelativeTCPKinematicsMimicJointsHeld)  // NOLINT
+{
+  // The finger tip follows joint_6, a joint of the group, through two mimic relations. Tesseract does not propagate
+  // mimic relations, so the joint group holds both mimic joints at their state values and is the oracle: the pose,
+  // Jacobian and J_dot * q_dot must match its forward kinematics, its Jacobian and central differences of both.
+  addMimicFingers(*env_);
+  auto arm = env_->getJointGroup(manip_.manipulator);
+  const Eigen::VectorXd q = irb2400Configuration(*arm);
+  const Eigen::VectorXd q_dot = allJointsVelocity(arm->numJoints());
+  expectStateContradictsMimic(FINGER_STATE, FINGER, q[jointIndex(*arm, "joint_6")]);
+  expectStateContradictsMimic(FINGER_TIP_STATE, FINGER_TIP, FINGER_STATE);
+  {
+    SCOPED_TRACE("base_link to finger_tip");
+    checkRelativeTCPKinematics(*env_, *arm, "base_link", FINGER_TIP.link, skewedTCPOffset(), q, q_dot);
+  }
+  {
+    // Reversed: the mimic joints run up the chain from the working frame
+    SCOPED_TRACE("finger_tip to base_link");
+    checkRelativeTCPKinematics(
+        *env_, *arm, FINGER_TIP.link, "base_link", skewedTCPOffset(), q, q_dot, GroupJacobian::TCP_FRAME_STATIC);
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, MimicJointsHeldOnChain)  // NOLINT
+{
+  // Sweep joint_6, which the finger tip mimic joints follow in the scene graph, and check the TCP speed against the
+  // joint group, which holds the mimic joints at their state values
+  addMimicFingers(*env_);
+  auto jg = env_->getJointGroup(manip_.manipulator);
+
+  tesseract::common::ManipulatorInfo manip = manip_;
+  manip.tcp_frame = FINGER_TIP.link;
+  CompositeInstruction program = createJointSweep(*jg, irb2400Configuration(*jg), "joint_6", -0.3, 0.9, 10);
+  program.setManipulatorInfo(manip);
+
+  // The held finger tip circles the joint_6 axis at about 0.09 m. The rotational limits put the equivalent radius
+  // (max_vel / rot_vel = max_acc / rot_acc = 0.01 m) well inside that, so the translational limits bind.
+  const double max_vel = 0.1;
+  const double max_acc = 0.5;
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(max_vel, 10.0, max_acc, 50.0));
+
+  ConstantTCPSpeedParameterization time_parameterization(name_);
+  ASSERT_TRUE(time_parameterization.compute(program, *env_, profiles));
+  ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+  checkCruisingSpeed(program, *jg, manip, max_vel, max_acc);
+}
+
 TEST_F(ConstantTCPSpeedParameterizationUnit, RelativeTCPKinematicsErrors)  // NOLINT
 {
-  addTurntable(*env_);
   auto arm = env_->getJointGroup(manip_.manipulator);
-  const auto& scene_graph = *env_->getSceneGraph();
+  const std::vector<tesseract::common::JointId>& ids = arm->getJointIds();
   const Eigen::Isometry3d identity = Eigen::Isometry3d::Identity();
 
-  // The table joint lies between the table and the TCP but is not a joint of the arm group
-  EXPECT_THROW(RelativeTCPKinematics::build(scene_graph, *arm, "table", "tool0", identity),  // NOLINT
-               ChainJointNotInGroupError);
-  EXPECT_THROW(RelativeTCPKinematics::build(scene_graph, *arm, "not_a_link", "tool0", identity),  // NOLINT
+  EXPECT_THROW(RelativeTCPKinematics::build(*env_, { "not_a_joint" }, "base_link", "tool0", identity),  // NOLINT
+               UnknownGroupJointError);
+  EXPECT_THROW(RelativeTCPKinematics::build(  // NOLINT
+                   *env_,
+                   { "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6", "joint_2" },
+                   "base_link",
+                   "tool0",
+                   identity),
+               DuplicateGroupJointError);
+  EXPECT_THROW(RelativeTCPKinematics::build(*env_, ids, "not_a_link", "tool0", identity),  // NOLINT
                TCPChainParseError);
-  EXPECT_THROW(RelativeTCPKinematics::build(scene_graph, *arm, "", "tool0", identity),  // NOLINT
+  EXPECT_THROW(RelativeTCPKinematics::build(*env_, ids, "", "tool0", identity),  // NOLINT
                TCPChainParseError);
 
-  RelativeTCPKinematics kin = RelativeTCPKinematics::build(scene_graph, *arm, "base_link", "tool0", identity);
+  RelativeTCPKinematics kin = RelativeTCPKinematics::build(*env_, ids, "base_link", "tool0", identity);
   const Eigen::VectorXd too_short = Eigen::VectorXd::Zero(arm->numJoints() - 1);
   const Eigen::VectorXd q = Eigen::VectorXd::Zero(arm->numJoints());
   EXPECT_THROW(kin.calcPose(too_short), JointVectorSizeError);                // NOLINT
@@ -739,15 +1071,15 @@ TEST_F(ConstantTCPSpeedParameterizationUnit, RelativeTCPKinematicsErrors)  // NO
   EXPECT_THROW(kin.calcJacobianDotQDot(q, too_short), JointVectorSizeError);  // NOLINT
   EXPECT_THROW(kin.calcJacobianDotQDot(too_short, q), JointVectorSizeError);  // NOLINT
 
-  // The parameterization does not silently fall back to another frame
+  // The parameterization raises the error rather than measuring the speed in another frame
   CompositeInstruction program = createStraightTrajectory();
   tesseract::common::ManipulatorInfo manip = manip_;
-  manip.working_frame = "table";
+  manip.working_frame = "not_a_link";
   program.setManipulatorInfo(manip);
   tesseract::common::ProfileDictionary profiles;
   profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(0.5, 0.5, 0.5, 0.5));
   ConstantTCPSpeedParameterization time_parameterization(name_);
-  EXPECT_THROW(time_parameterization.compute(program, *env_, profiles), ChainJointNotInGroupError);  // NOLINT
+  EXPECT_THROW(time_parameterization.compute(program, *env_, profiles), TCPChainParseError);  // NOLINT
 }
 
 TEST(TimeAtDistance, Trapezoidal)  // NOLINT
