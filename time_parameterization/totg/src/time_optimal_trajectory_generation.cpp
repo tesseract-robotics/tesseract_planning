@@ -39,6 +39,8 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
@@ -405,7 +407,21 @@ private:
 Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
 {
   if (path.size() < 2)
-    return;
+    throw std::invalid_argument("A TOTG path needs at least two waypoints, got " + std::to_string(path.size()));
+  // Every segment subtracts whole waypoints, so each needs the first one's size. A waypoint that is not finite gives a
+  // path length that is not finite, whose end the integration never reaches
+  const Eigen::Index size = path.front().size();
+  std::size_t index{ 0 };
+  for (const Eigen::VectorXd& waypoint : path)
+  {
+    if (waypoint.size() != size)
+      throw std::invalid_argument("A TOTG path needs waypoints of one size, waypoint " + std::to_string(index) +
+                                  " has size " + std::to_string(waypoint.size()) + ", waypoint 0 has size " +
+                                  std::to_string(size));
+    if (!waypoint.allFinite())
+      throw std::invalid_argument("A TOTG path needs finite waypoints, waypoint " + std::to_string(index) + " is not");
+    ++index;
+  }
   auto path_iterator1 = path.begin();
   auto path_iterator2 = path_iterator1;
   ++path_iterator2;
@@ -414,6 +430,16 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
   mapping_.reserve(path.size());
   mapping_.push_back(0);
   double l{ 0 };
+  // No zero-length segment has a direction, so none is stored. A line that no blend follows is kept at any positive
+  // length, so a goal a hair away is still reached; one that a blend follows only when longer than 1e-6
+  const auto add_segment = [this, &l](std::unique_ptr<PathSegment> segment) {
+    const double length = segment->getLength();
+    if (length != 0.0)
+    {
+      l += length;
+      path_segments_.push_back(std::move(segment));
+    }
+  };
   while (path_iterator2 != path.end())
   {
     path_iterator3 = path_iterator2;
@@ -426,20 +452,21 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
                                                                  max_deviation);
       Eigen::VectorXd end_config = blend_segment->getConfig(0.0);
       if ((end_config - start_config).norm() > 0.000001)
-      {
-        path_segments_.push_back(std::make_unique<LinearPathSegment>(start_config, end_config));
-        l += path_segments_.back()->getLength();
-      }
-      start_config = blend_segment->getConfig(blend_segment->getLength());
+        add_segment(std::make_unique<LinearPathSegment>(start_config, end_config));
+      const double blend_length = blend_segment->getLength();
+      start_config = blend_segment->getConfig(blend_length);
+      // A blend whose arithmetic overflows can have a finite length and ends that are not finite. Every other segment
+      // end is a waypoint or a blend end
+      if (!end_config.allFinite() || !start_config.allFinite())
+        throw std::invalid_argument("A TOTG path needs blends with finite ends, the blend at waypoint " +
+                                    std::to_string(mapping_.size()) + " has an end that is not");
 
-      mapping_.push_back(l + (blend_segment->getLength() / 2.0));
-      l += blend_segment->getLength();
-      path_segments_.push_back(std::move(blend_segment));
+      mapping_.push_back(l + (blend_length / 2.0));
+      add_segment(std::move(blend_segment));
     }
     else
     {
-      path_segments_.push_back(std::make_unique<LinearPathSegment>(start_config, *path_iterator2));
-      l += path_segments_.back()->getLength();
+      add_segment(std::make_unique<LinearPathSegment>(start_config, *path_iterator2));
       mapping_.push_back(l);
       start_config = *path_iterator2;
     }
@@ -447,6 +474,11 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
     ++path_iterator2;
   }
   assert(mapping_.size() == path.size());
+  if (path_segments_.empty())
+    throw std::invalid_argument("A TOTG path needs waypoints that do not all coincide");
+  // Finite waypoints far enough apart still overflow a line's length, and finite lengths their sum
+  if (!std::isfinite(l))
+    throw std::invalid_argument("A TOTG path needs a finite length, got " + std::to_string(l));
 
   // Create list of switching point candidates, calculate total path length and
   // absolute positions of path segments
@@ -547,7 +579,7 @@ Trajectory::Trajectory(const Path& path,
     return;
   }
 
-  // The limits are read for every dimension of the path
+  // The limits are read for every dimension of the path, which has a segment
   const Eigen::Index dimension = path_.getConfig(0.0).size();
   if (max_velocity_.size() != dimension || max_acceleration_.size() != dimension)
   {

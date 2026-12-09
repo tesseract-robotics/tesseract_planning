@@ -36,6 +36,9 @@
  *   POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <gtest/gtest.h>
 #include <tesseract/time_parameterization/totg/time_optimal_trajectory_generation.h>
 #include <tesseract/time_parameterization/totg/time_optimal_trajectory_generation_profiles.h>
@@ -731,6 +734,144 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, limitSizesMustMatchThePathDimension)
       const Trajectory trajectory(path, Eigen::VectorXd::Ones(velocity_size), Eigen::VectorXd::Ones(acceleration_size));
       EXPECT_FALSE(trajectory.isValid()) << velocity_size << " " << acceleration_size;
       EXPECT_EQ(trajectory.getDuration(), 0.0);
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, repeatedLastWaypointAddsNoSegment)  // NOLINT
+{
+  const Eigen::Vector2d max_velocity(1, 1);
+  const Eigen::Vector2d max_acceleration(1, 1);
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 0.5), Eigen::Vector2d(2, 0.5) };
+  std::list<Eigen::VectorXd> repeated = waypoints;
+  repeated.push_back(waypoints.back());
+
+  for (double max_deviation : { 0.0, 0.1 })
+  {
+    // The path is the one without the repeat, and the repeat maps to its end
+    const Path reference(waypoints, max_deviation);
+    const Path path(repeated, max_deviation);
+    const double length = path.getLength();
+    EXPECT_EQ(length, reference.getLength()) << max_deviation;
+    EXPECT_TRUE(path.getConfig(length) == waypoints.back()) << max_deviation;
+    EXPECT_TRUE(path.getTangent(length) == reference.getTangent(length)) << max_deviation;
+    EXPECT_TRUE(path.getCurvature(length) == reference.getCurvature(length)) << max_deviation;
+    std::vector<double> mapping = reference.getMapping();
+    mapping.push_back(length);
+    EXPECT_EQ(path.getMapping(), mapping) << max_deviation;
+    EXPECT_EQ(path.getSwitchingPoints(), reference.getSwitchingPoints()) << max_deviation;
+  }
+
+  const Trajectory reference(Path(waypoints, 0.1), max_velocity, max_acceleration);
+  const Trajectory trajectory(Path(repeated, 0.1), max_velocity, max_acceleration);
+  ASSERT_TRUE(reference.isValid());
+  ASSERT_TRUE(trajectory.isValid());
+  EXPECT_EQ(trajectory.getDuration(), reference.getDuration());
+
+  // A last waypoint a hair away from the one before still ends the path
+  std::list<Eigen::VectorXd> hair = waypoints;
+  hair.emplace_back(waypoints.back() + Eigen::Vector2d(1e-12, 0));
+  for (double max_deviation : { 0.0, 0.1 })
+  {
+    const Path path(hair, max_deviation);
+    EXPECT_GT(path.getLength(), Path(waypoints, max_deviation).getLength()) << max_deviation;
+    EXPECT_LT((path.getConfig(path.getLength()) - hair.back()).norm(), 1e-14) << max_deviation;
+    EXPECT_TRUE(path.getTangent(path.getLength()).allFinite()) << max_deviation;
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathNeedsTwoWaypoints)  // NOLINT
+{
+  EXPECT_THROW(Path(std::list<Eigen::VectorXd>{}, 0.1), std::invalid_argument);                         // NOLINT
+  EXPECT_THROW(Path(std::list<Eigen::VectorXd>{ Eigen::Vector2d(0, 0) }, 0.1), std::invalid_argument);  // NOLINT
+
+  // Waypoints that all coincide leave no segment
+  for (double max_deviation : { 0.0, 0.1 })
+  {
+    for (std::size_t count : { std::size_t{ 2 }, std::size_t{ 3 } })
+    {
+      EXPECT_THROW(Path(std::list<Eigen::VectorXd>(count, Eigen::Vector2d(1, 0.5)), max_deviation),  // NOLINT
+                   std::invalid_argument);
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathNeedsFiniteWaypoints)  // NOLINT
+{
+  const double inf = std::numeric_limits<double>::infinity();
+  for (double bad : { std::numeric_limits<double>::quiet_NaN(), inf, -inf })
+  {
+    for (std::size_t index : { std::size_t{ 0 }, std::size_t{ 1 }, std::size_t{ 2 } })
+    {
+      std::vector<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 1), Eigen::Vector2d(2, 1) };
+      waypoints[index][0] = bad;
+      EXPECT_THROW(Path(std::list<Eigen::VectorXd>(waypoints.begin(), waypoints.end()), 0.1),  // NOLINT
+                   std::invalid_argument)
+          << bad << " at " << index;
+    }
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathNeedsAFiniteLength)  // NOLINT
+{
+  // Finite waypoints whose differences overflow: in a line, and in a norm
+  const std::vector<std::pair<std::list<Eigen::VectorXd>, double>> paths{
+    { { Eigen::Vector2d(-1e308, 0), Eigen::Vector2d(1e308, 0) }, 0.0 },
+    { { Eigen::Vector2d(0, 0), Eigen::Vector2d(1e200, 1e200) }, 0.0 },
+  };
+  for (std::size_t i = 0; i < paths.size(); ++i)
+  {
+    EXPECT_THROW(Path(paths[i].first, paths[i].second), std::invalid_argument) << i;  // NOLINT
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathNeedsFiniteSegmentEnds)  // NOLINT
+{
+  // Finite waypoints whose sums overflow in a blend's midpoints give blends of finite length whose ends are not
+  // finite: at the first corner, and at two inner corners in the second joint
+  const std::vector<std::list<Eigen::VectorXd>> paths{
+    { Eigen::Vector2d(1e308, 0),
+      Eigen::Vector2d(1e308, 1),
+      Eigen::Vector2d(0, 2),
+      Eigen::Vector2d(0, 3),
+      Eigen::Vector2d(1, 3) },
+    { Eigen::Vector2d(0, 0),
+      Eigen::Vector2d(1, 0),
+      Eigen::Vector2d(1, 1e308),
+      Eigen::Vector2d(2, 1e308),
+      Eigen::Vector2d(3, 0),
+      Eigen::Vector2d(4, 0) },
+  };
+  // Every Path check throws std::invalid_argument, so the message tells this check from the length check
+  for (std::size_t i = 0; i < paths.size(); ++i)
+  {
+    std::string message;
+    try
+    {
+      Path(paths[i], 0.1);
+    }
+    catch (const std::invalid_argument& e)
+    {
+      message = e.what();
+    }
+    EXPECT_NE(message.find("blends with finite ends"), std::string::npos) << i << ": got '" << message << "'";
+  }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, pathNeedsWaypointsOfOneSize)  // NOLINT
+{
+  for (std::size_t index : { std::size_t{ 1 }, std::size_t{ 2 } })
+  {
+    for (Eigen::Index size : { 1, 3 })
+    {
+      std::vector<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0), Eigen::Vector2d(1, 1), Eigen::Vector2d(2, 1) };
+      waypoints[index] = Eigen::VectorXd::Constant(size, 1.0);
+      for (double max_deviation : { 0.0, 0.1 })
+      {
+        EXPECT_THROW(Path(std::list<Eigen::VectorXd>(waypoints.begin(), waypoints.end()), max_deviation),  // NOLINT
+                     std::invalid_argument)
+            << size << " at " << index << ", " << max_deviation;
+      }
     }
   }
 }
