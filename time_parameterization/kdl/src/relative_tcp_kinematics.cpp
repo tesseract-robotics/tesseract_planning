@@ -21,8 +21,11 @@
 #include <tesseract/time_parameterization/kdl/relative_tcp_kinematics.h>
 
 // Tesseract SDK
-#include <tesseract/kinematics/joint_group.h>
+#include <tesseract/environment/environment.h>
 #include <tesseract/kinematics/kdl/kdl_utils.h>
+#include <tesseract/scene_graph/graph.h>
+#include <tesseract/scene_graph/joint.h>
+#include <tesseract/scene_graph/scene_state.h>
 
 // KDL SDK
 #include <tesseract/common/macros.h>
@@ -39,6 +42,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 // Standard
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -62,7 +66,7 @@ struct RelativeTCPKinematics::Implementation
   // The KDL solvers keep a reference to the chain, so the chain must be declared first and never move
   KDL::Chain chain;
 
-  /** @brief Index into the joint group's joint vector of each chain joint, in chain order */
+  /** @brief Index into the group's joint vector of each moving chain joint, in chain order */
   std::vector<Eigen::Index> chain_to_group;
   Eigen::Index num_joints;
 
@@ -78,10 +82,10 @@ struct RelativeTCPKinematics::Implementation
   {
     if (vec.size() != num_joints)
       throw JointVectorSizeError("RelativeTCPKinematics: " + std::string(what) + " has " + std::to_string(vec.size()) +
-                                 " entries, the joint group has " + std::to_string(num_joints) + " joints");
+                                 " entries, the group has " + std::to_string(num_joints) + " joints");
   }
 
-  /** @brief Copy the chain joints out of a joint group vector, in chain order */
+  /** @brief Copy the moving chain joints out of a group joint vector, in chain order */
   void gather(const Eigen::Ref<const Eigen::VectorXd>& group_vec, Eigen::VectorXd& chain_vec) const
   {
     for (std::size_t j = 0; j < chain_to_group.size(); ++j)
@@ -89,12 +93,58 @@ struct RelativeTCPKinematics::Implementation
   }
 };
 
-RelativeTCPKinematics RelativeTCPKinematics::build(const tesseract::scene_graph::SceneGraph& scene_graph,
-                                                   const tesseract::kinematics::JointGroup& joint_group,
+namespace
+{
+/** @brief Index of a joint in the group's joint order, if it is a joint of the group */
+std::optional<Eigen::Index> groupIndex(const std::vector<tesseract::common::JointId>& group_joint_ids,
+                                       const tesseract::common::JointId& joint_id)
+{
+  const auto it = std::find(group_joint_ids.begin(), group_joint_ids.end(), joint_id);
+  if (it == group_joint_ids.end())
+    return std::nullopt;
+  return static_cast<Eigen::Index>(std::distance(group_joint_ids.begin(), it));
+}
+
+/**
+ * @brief Transform from one link to another in the scene state
+ * @throws TCPChainParseError If the scene state has no transform for either link
+ */
+KDL::Frame stateTransform(const tesseract::scene_graph::SceneState& scene_state,
+                          const tesseract::common::LinkId& from,
+                          const tesseract::common::LinkId& to)
+{
+  const auto from_it = scene_state.link_transforms.find(from);
+  const auto to_it = scene_state.link_transforms.find(to);
+  if (from_it == scene_state.link_transforms.end() || to_it == scene_state.link_transforms.end())
+    throw TCPChainParseError("RelativeTCPKinematics: the scene state has no transform between links '" + from.name() +
+                             "' and '" + to.name() + "' of the chain");
+
+  KDL::Frame frame;
+  tesseract::kinematics::EigenToKDL(from_it->second.inverse() * to_it->second, frame);
+  return frame;
+}
+}  // namespace
+
+RelativeTCPKinematics RelativeTCPKinematics::build(const tesseract::environment::Environment& env,
+                                                   const std::vector<tesseract::common::JointId>& joint_ids,
                                                    const tesseract::common::LinkId& working_frame,
                                                    const tesseract::common::LinkId& tcp_frame,
                                                    const Eigen::Isometry3d& tcp_offset)
 {
+  const std::shared_ptr<const tesseract::scene_graph::SceneGraph> scene_graph_ptr = env.getSceneGraph();
+  const tesseract::scene_graph::SceneGraph& scene_graph = *scene_graph_ptr;
+  const tesseract::scene_graph::SceneState scene_state = env.getState();
+  for (auto it = joint_ids.begin(); it != joint_ids.end(); ++it)
+  {
+    const tesseract::common::JointId& joint_id = *it;
+    if (std::find(std::next(it), joint_ids.end(), joint_id) != joint_ids.end())
+      throw DuplicateGroupJointError("RelativeTCPKinematics: joint '" + joint_id.name() +
+                                     "' is listed more than once in the joints of the group");
+    if (scene_graph.getJoint(joint_id) == nullptr)
+      throw UnknownGroupJointError("RelativeTCPKinematics: joint '" + joint_id.name() +
+                                   "' of the group is not in the scene graph");
+  }
+
   // KDL::Tree::getChain walks up from the working frame to the common ancestor with reversed joints and then down to
   // the TCP frame, so the chain describes the TCP relative to the working frame even if both move
   tesseract::kinematics::KDLChainData data;
@@ -102,29 +152,50 @@ RelativeTCPKinematics RelativeTCPKinematics::build(const tesseract::scene_graph:
     throw TCPChainParseError("RelativeTCPKinematics: no kinematic chain from working frame '" + working_frame.name() +
                              "' to TCP frame '" + tcp_frame.name() + "'");
 
+  // Every segment, reversed or not, keeps the name of its joint and is named after the link at its tip, so it runs
+  // from the previous segment's link (the working frame for the first) to its own. A joint moves if and only if it is
+  // a joint of the group. Every other segment (fixed, floating, mimic or any joint outside the group) is held where the
+  // scene state puts it, as the joint group's forward kinematics does: it becomes the fixed state transform between its
+  // links. Tesseract does not propagate mimic relations, so a mimic joint is held even if its leader is in the group.
+  KDL::Chain chain;
+  std::vector<Eigen::Index> chain_to_group;
+  tesseract::common::LinkId segment_base = working_frame;
+  for (unsigned int i = 0; i < data.robot_chain.getNrOfSegments(); ++i)
+  {
+    const KDL::Segment& segment = data.robot_chain.getSegment(i);
+    const tesseract::common::LinkId segment_tip(segment.getName());
+    const tesseract::common::JointId joint_id(segment.getJoint().getName());
+    if (scene_graph.getJoint(joint_id) == nullptr)
+      throw TCPChainParseError("RelativeTCPKinematics: chain joint '" + joint_id.name() +
+                               "' is not in the scene graph");
+
+    const std::optional<Eigen::Index> group_index =
+        segment.getJoint().getType() != KDL::Joint::None ? groupIndex(joint_ids, joint_id) : std::nullopt;
+    if (group_index)
+    {
+      chain.addSegment(segment);
+      chain_to_group.push_back(*group_index);
+    }
+    else
+    {
+      chain.addSegment(KDL::Segment(segment.getName(),
+                                    KDL::Joint(joint_id.name(), KDL::Joint::None),
+                                    stateTransform(scene_state, segment_base, segment_tip)));
+    }
+    segment_base = segment_tip;
+  }
+  if (segment_base != tcp_frame)
+    throw TCPChainParseError("RelativeTCPKinematics: the chain from working frame '" + working_frame.name() +
+                             "' ends at link '" + segment_base.name() + "' instead of TCP frame '" + tcp_frame.name() +
+                             "'");
+
   // Carry the chain on to the TCP so the Jacobian and its derivative both refer to the TCP point
   KDL::Frame kdl_tcp_offset;
   tesseract::kinematics::EigenToKDL(tcp_offset, kdl_tcp_offset);
-  data.robot_chain.addSegment(KDL::Segment(KDL::Joint(KDL::Joint::None), kdl_tcp_offset));
+  chain.addSegment(KDL::Segment(KDL::Joint(KDL::Joint::None), kdl_tcp_offset));
 
-  // Reversed segments keep the name of their joint, so chain joints are matched to the group by joint id
-  const std::vector<tesseract::common::JointId>& group_joint_ids = joint_group.getJointIds();
-  std::vector<Eigen::Index> chain_to_group;
-  chain_to_group.reserve(data.joint_ids.size());
-  for (const auto& joint_id : data.joint_ids)
-  {
-    const auto it = std::find(group_joint_ids.begin(), group_joint_ids.end(), joint_id);
-    if (it == group_joint_ids.end())
-      throw ChainJointNotInGroupError("RelativeTCPKinematics: joint '" + joint_id.name() +
-                                      "' on the chain from working frame '" + working_frame.name() +
-                                      "' to TCP frame '" + tcp_frame.name() + "' is not in joint group '" +
-                                      joint_group.getName() + "'");
-
-    chain_to_group.push_back(static_cast<Eigen::Index>(std::distance(group_joint_ids.begin(), it)));
-  }
-
-  return RelativeTCPKinematics(std::make_unique<Implementation>(
-      std::move(data.robot_chain), std::move(chain_to_group), joint_group.numJoints()));
+  return RelativeTCPKinematics(
+      std::make_unique<Implementation>(chain, std::move(chain_to_group), static_cast<Eigen::Index>(joint_ids.size())));
 }
 
 RelativeTCPKinematics::RelativeTCPKinematics(std::unique_ptr<Implementation> impl) : impl_(std::move(impl)) {}
