@@ -1164,6 +1164,9 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
   const std::list<std::pair<double, bool>>& switching_points = path_.getSwitchingPoints();
   auto prev_discontinuity = switching_points.rbegin();
 
+  // The velocity limit curve at path_pos, set by each backward step, the only code that moves path_pos
+  double max_path_vel{ 0 };
+
   while (start1 != start_trajectory.begin() || path_pos >= 0.0)
   {
     // Take a backward step while the forward step starts below the backward one's lower end, else go to the forward
@@ -1172,6 +1175,47 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
     // every step once the forward steps run out
     if (trajectory.empty() || start1->path_pos_ < path_pos || start1 == start_trajectory.begin())
     {
+      // The step before met no forward step. Integrated exactly, a backward pass reaches the limit curve only at a
+      // source, where a switching point was missed and the algorithm fails (Kunz and Stilman 2012, Section VI, step 5),
+      // or where the velocity limit curve is singular and the pass follows it (see below). It crosses a sink only by
+      // integration error, as the forward pass crosses a source (Section VIII-A), and goes on. The crossing is found by
+      // bisection on the step, to the forward pass's accuracy. It is a source where the maximum acceleration leads
+      // below the curve or, on the acceleration limit curve, along it, as in the forward pass's test there
+      if (!trajectory.empty() && (path_vel > max_path_vel || path_vel > getAccelerationMaxPathVelocity(path_pos)))
+      {
+        double above_pos = path_pos;
+        double above_vel = path_vel;
+        double below_pos = trajectory.front().path_pos_;
+        double below_vel = trajectory.front().path_vel_;
+        while (below_pos - above_pos > EPS)
+        {
+          const double midpoint = 0.5 * (above_pos + below_pos);
+          const double midpoint_vel = 0.5 * (above_vel + below_vel);
+          if (midpoint_vel > getAccelerationMaxPathVelocity(midpoint) ||
+              midpoint_vel > getVelocityMaxPathVelocity(midpoint))
+          {
+            above_pos = midpoint;
+            above_vel = midpoint_vel;
+          }
+          else
+          {
+            below_pos = midpoint;
+            below_vel = midpoint_vel;
+          }
+        }
+        const double below_slope = getMinMaxPhaseSlope(below_pos, below_vel, true);
+        const bool source = getAccelerationMaxPathVelocity(above_pos) < getVelocityMaxPathVelocity(above_pos) ?
+                                below_slope <= getAccelerationMaxPathVelocityDeriv(below_pos) :
+                                below_slope < getVelocityMaxPathVelocityDeriv(below_pos);
+        if (source)
+        {
+          valid_ = false;
+          TESSERACT_LOG_ERROR("Error while integrating backward: hit the limit curve");
+          end_trajectory_ = trajectory;
+          return;
+        }
+      }
+
       trajectory.emplace_front(path_pos, path_vel);
       const double old_path_pos = path_pos;
       const double old_path_vel = path_vel;
@@ -1201,7 +1245,7 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
       // point the search stepped over (Kunz and Stilman 2012, Section VIII-B). The time-optimal trajectory follows the
       // curve back to that switching point, as the forward pass follows it (Section VI, step 3), and leaves it there,
       // where the minimum acceleration takes the pass below the curve
-      const double max_path_vel = getVelocityMaxPathVelocity(path_pos);
+      max_path_vel = getVelocityMaxPathVelocity(path_pos);
       if (path_vel > max_path_vel &&
           getMinMaxPhaseSlope(path_pos, max_path_vel, false) <= getVelocityMaxPathVelocityDeriv(path_pos) &&
           getMinMaxPhaseSlope(path_pos, max_path_vel, true) >= getVelocityMaxPathVelocityDeriv(path_pos))

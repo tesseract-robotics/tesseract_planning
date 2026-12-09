@@ -1970,6 +1970,50 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, firstStepOverTheLimitCurveAtASourceF
   EXPECT_FALSE(Trajectory(path, Eigen::Vector2d(0.001, 0.001), Eigen::Vector2d(1, 1)).isValid());
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassThatHitsTheLimitCurveAtASourceFails)  // NOLINT
+{
+  // Random waypoints whose backward pass, from the switching point the search returns, runs into the acceleration
+  // limit curve where the curve is a trajectory source, before it meets the forward pass: a switching point between
+  // the two was missed, and the trajectory is invalid. The input is feasible: the missed switching point lies within
+  // the accuracy of the forward pass's bisection behind that pass's end, where the switching-point search does not
+  // look. A search that finds it makes this trajectory valid and inverts this expectation
+  Eigen::MatrixXd waypoints(4, 5);
+  waypoints << 0, 0, 0, 0, 0, -0.0029639032011002254, 0.0020510370352774566, 0.0040300671971524541,
+      -0.0047612677431051187, -0.0027529781771944328, -0.0064835641554197871, 0.0020019997423147903,
+      0.0050798773240696331, -0.0049034439926963838, -0.0017106959533189957, -0.0020077305535573823,
+      0.0021996012235917426, 0.0072974469408069332, -0.0046547169496960411, -0.0017139030193928557;
+  Eigen::VectorXd max_velocity(5);
+  max_velocity << 0.32985713279237505, 0.29405525886767059, 0.075388175313541708, 0.26641256490296494,
+      0.18976748030495383;
+  Eigen::VectorXd max_acceleration(5);
+  max_acceleration << 0.26920491935111585, 0.56066610853673182, 0.13433097819345818, 8.5582362964121792,
+      1.4551318953581036;
+  const Path path(asWaypoints(waypoints), 0.01);
+  const Trajectory trajectory(path, max_velocity, max_acceleration);
+  EXPECT_FALSE(trajectory.isValid());
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassCrossingTheLimitCurveAtASinkGoesOn)  // NOLINT
+{
+  // Random waypoints whose backward pass lands just above the acceleration limit curve, by its integration error,
+  // where the curve is a trajectory sink: no trajectory from a switching point runs into the curve there, so the
+  // pass goes on, and meets the forward pass within the limits
+  Eigen::MatrixXd waypoints(9, 4);
+  waypoints << 0, 0, 0, 0, 0.00021360180641786131, 0.0020049608824262346, -0.0033956394303823025,
+      0.00060421046708290522, 0.0033003072925792344, 0.0030951467284016055, -0.0047881278999039609,
+      -0.002837905823508713, 0.0069010683355854308, 0.0030926779942240076, -0.0048115258812023365,
+      0.0019724193347868181, 0.0088615784969273657, 0.0044703974534552327, -0.0064690330895658009,
+      0.0051778666158200214, 0.0084355623885808296, 0.00072613676141350782, -0.0054865157906773083,
+      0.0037423966214623801, 0.0095788523747208226, -0.00019003990483944634, -0.0089398543953846839,
+      -0.0012375541790336933, 0.0091698481728077277, -0.00019535502857755656, -0.010713895767783034,
+      -0.0047202590059606435, 0.0090909838985725362, -0.00035220412907587179, -0.0086063413498631454,
+      -0.0059350609551244073;
+  const Eigen::Vector4d max_velocity(0.34059937303557847, 0.2055463716735314, 1.2925572530012255, 0.38050396317706509);
+  const Eigen::Vector4d max_acceleration(
+      0.44328089824454459, 1.0310807118357996, 1.1691159653097756, 0.35654289255310595);
+  expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.001 } });
+}
+
 int main(int argc, char** argv)
 {
   testing::InitGoogleTest(&argc, argv);
