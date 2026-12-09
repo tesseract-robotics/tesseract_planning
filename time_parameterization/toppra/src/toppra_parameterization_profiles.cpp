@@ -52,6 +52,16 @@ bool ToppraCompositeProfile::operator==(const ToppraCompositeProfile& rhs) const
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_rotational_acceleration, rhs.max_rotational_acceleration, max_diff);
   equal &= (cartesian_acceleration_polygon_sides == rhs.cartesian_acceleration_polygon_sides);
+  equal &= (limit_torque == rhs.limit_torque);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(torque_limits, rhs.torque_limits, max_diff);
+  equal &=
+      tesseract::common::almostEqualRelativeAndAbs(max_torque_scaling_factor, rhs.max_torque_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(coulomb_friction, rhs.coulomb_friction, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(viscous_friction, rhs.viscous_friction, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(payload_mass, rhs.payload_mass, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(payload_center_of_mass, rhs.payload_center_of_mass, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      payload_inertia.reshaped(), rhs.payload_inertia.reshaped(), max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_path_deviation, rhs.max_path_deviation, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(max_grid_step, rhs.max_grid_step, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(min_angle_change, rhs.min_angle_change, max_diff);

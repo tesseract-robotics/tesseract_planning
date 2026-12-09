@@ -23,6 +23,18 @@ void serialize(Archive& ar, ToppraCompositeProfile& obj)
   ar(cereal::make_nvp("max_translational_acceleration", obj.max_translational_acceleration));
   ar(cereal::make_nvp("max_rotational_acceleration", obj.max_rotational_acceleration));
   ar(cereal::make_nvp("cartesian_acceleration_polygon_sides", obj.cartesian_acceleration_polygon_sides));
+  ar(cereal::make_nvp("limit_torque", obj.limit_torque));
+  ar(cereal::make_nvp("torque_limits", obj.torque_limits));
+  ar(cereal::make_nvp("max_torque_scaling_factor", obj.max_torque_scaling_factor));
+  ar(cereal::make_nvp("coulomb_friction", obj.coulomb_friction));
+  ar(cereal::make_nvp("viscous_friction", obj.viscous_friction));
+  ar(cereal::make_nvp("payload_mass", obj.payload_mass));
+  ar(cereal::make_nvp("payload_center_of_mass", obj.payload_center_of_mass));
+  // Stored as its nine coefficients, column by column; one function serves saving and loading
+  Eigen::VectorXd payload_inertia = obj.payload_inertia.reshaped();
+  ar(cereal::make_nvp("payload_inertia", payload_inertia));
+  if (payload_inertia.size() == 9)
+    obj.payload_inertia = payload_inertia.reshaped(3, 3);
   ar(cereal::make_nvp("max_path_deviation", obj.max_path_deviation));
   ar(cereal::make_nvp("max_grid_step", obj.max_grid_step));
   ar(cereal::make_nvp("min_angle_change", obj.min_angle_change));

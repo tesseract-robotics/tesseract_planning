@@ -45,6 +45,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/time_parameterization/toppra/toppra_parameterization.h>
 #include <tesseract/time_parameterization/toppra/toppra_parameterization_profiles.h>
+#include <tesseract/time_parameterization/toppra/rigid_body_dynamics.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
 
 #include <tesseract/common/interpolators.h>
@@ -54,6 +55,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/kinematics/joint_group.h>
 #include <tesseract/environment/environment.h>
+#include <tesseract/scene_graph/graph.h>
+#include <tesseract/scene_graph/joint.h>
 #include <tesseract/command_language/poly/move_instruction_poly.h>
 
 namespace tesseract::time_parameterization
@@ -125,6 +128,7 @@ enum Limit : std::size_t
   TCP_ROTATIONAL_VELOCITY,
   TCP_TRANSLATIONAL_ACCELERATION,
   TCP_ROTATIONAL_ACCELERATION,
+  JOINT_TORQUE,
   NUM_LIMITS
 };
 
@@ -133,7 +137,8 @@ const std::array<const char*, NUM_LIMITS> LIMIT_NAMES = { "joint velocity",
                                                           "translational velocity of the tool center point",
                                                           "rotational velocity of the tool center point",
                                                           "translational acceleration of the tool center point",
-                                                          "rotational acceleration of the tool center point" };
+                                                          "rotational acceleration of the tool center point",
+                                                          "joint torque" };
 
 /** @brief A limit that depends on the position along the path. Infinite where there is none. */
 using LimitAlongPath = std::function<double(double)>;
@@ -195,6 +200,14 @@ struct Limits
   /** @brief The limits on the tool center point, empty where there is none anywhere along the path */
   std::array<LimitAlongPath, NUM_LIMITS> tool;
 
+  /** @brief The joint torque limits, empty when the torque is not limited */
+  Eigen::VectorXd torque_lower;
+  Eigen::VectorXd torque_upper;
+
+  /** @brief The viscous friction of each joint, and the viscous torque at the velocity limit */
+  Eigen::VectorXd viscous_friction;
+  Eigen::VectorXd viscous_torque_at_velocity_limit;
+
   bool hasToolLimit() const
   {
     return std::any_of(tool.begin(), tool.end(), [](const LimitAlongPath& limit) { return static_cast<bool>(limit); });
@@ -209,6 +222,13 @@ struct Tcp
   Eigen::Vector3d point;
 };
 
+/** @brief The rigid-body dynamics of the group and the Coulomb friction of its joints */
+struct Dynamics
+{
+  std::unique_ptr<RigidBodyDynamics> model;
+  Eigen::VectorXd coulomb_friction;
+};
+
 /** @brief What the limits need to know of the path at one position */
 struct PathSample
 {
@@ -219,18 +239,40 @@ struct PathSample
   /** @brief The derivative of the tool pose along the path, as a twist, and the derivative of that twist */
   Eigen::Matrix<double, 6, 1> twist{ Eigen::Matrix<double, 6, 1>::Zero() };
   Eigen::Matrix<double, 6, 1> twist_derivative{ Eigen::Matrix<double, 6, 1>::Zero() };
+  /**
+   * @brief The joint torque along the path is torque_acceleration u + torque_velocity x + torque_static, without
+   * viscous friction: the inertial torque of the path acceleration, that of the squared path velocity (centripetal and
+   * Coriolis terms included), and gravity with Coulomb friction. Empty when the torque is not limited.
+   */
+  Eigen::VectorXd torque_acceleration;
+  Eigen::VectorXd torque_velocity;
+  Eigen::VectorXd torque_static;
 };
 
 /**
  * @brief Evaluates the path at one position
  * @param tcp The tool center point, or null when no limit concerns it and its Jacobian is not needed
+ * @param dynamics The dynamics of the group, or null when the torque is not limited
  */
-PathSample samplePath(const toppra::GeometricPath& path, const Tcp* tcp, double s)
+PathSample samplePath(const toppra::GeometricPath& path, const Tcp* tcp, const Dynamics* dynamics, double s)
 {
   PathSample sample;
   sample.position = s;
   sample.tangent = path.eval_single(s, 1);
   sample.curvature = path.eval_single(s, 2);
+
+  if (dynamics != nullptr)
+  {
+    // The inverse dynamics is M q'' + C(q, q') q' + g: with a zero velocity and the tangent as acceleration it gives
+    // M q', with the tangent as velocity and the curvature as acceleration M q'' + C(q, q') q'
+    const Eigen::VectorXd q = path.eval_single(s, 0);
+    const Eigen::VectorXd gravity = dynamics->model->gravity(q);
+    sample.torque_acceleration =
+        dynamics->model->inverseDynamics(q, Eigen::VectorXd::Zero(q.size()), sample.tangent) - gravity;
+    sample.torque_velocity = dynamics->model->inverseDynamics(q, sample.tangent, sample.curvature) - gravity;
+    sample.torque_static = gravity + dynamics->coulomb_friction.cwiseProduct(sample.tangent.cwiseSign());
+  }
+
   if (tcp == nullptr)
     return sample;
 
@@ -279,6 +321,13 @@ std::array<double, NUM_LIMITS> limitRatios(const Limits& limits, const PathSampl
                                           boundRatio((sample.curvature[j] * x) + (sample.tangent[j] * u),
                                                      limits.acceleration_lower[j],
                                                      limits.acceleration_upper[j]));
+    if (limits.torque_lower.size() > 0)
+    {
+      const double torque = (sample.torque_acceleration[j] * u) + (sample.torque_velocity[j] * x) +
+                            sample.torque_static[j] + (limits.viscous_friction[j] * sample.tangent[j] * path_velocity);
+      ratios[JOINT_TORQUE] =
+          std::max(ratios[JOINT_TORQUE], boundRatio(torque, limits.torque_lower[j], limits.torque_upper[j]));
+    }
   }
 
   for (const bool translational : { true, false })
@@ -387,6 +436,58 @@ protected:
       a[i] = problem_->grid[i].tangent * scale;
       b[i] = problem_->grid[i].curvature * scale;
       c[i].setZero();
+    }
+  }
+
+private:
+  std::shared_ptr<const Problem> problem_;
+};
+
+/**
+ * @brief The joint torque limits, tightened per grid point
+ * @details The torque is affine in the squared path velocity and the path acceleration. The inertial part is divided
+ * by the tightening factor, so gravity and Coulomb friction keep their full value. Viscous friction grows with the
+ * square root of the squared path velocity, which no linear constraint can express: room is kept for the viscous
+ * torque at the velocity limit, and the verification checks the actual one.
+ */
+class JointTorqueBounds : public toppra::LinearConstraint
+{
+public:
+  JointTorqueBounds(std::shared_ptr<const Problem> problem)
+    : toppra::LinearConstraint(2 * problem->limits.torque_lower.size(),
+                               problem->limits.torque_lower.size(),
+                               true,
+                               false,
+                               false)
+    , problem_(std::move(problem))
+  {
+  }
+
+protected:
+  void computeParams_impl(const toppra::GeometricPath& /*path*/,
+                          const toppra::Vector& gridpoints,
+                          toppra::Vectors& a,
+                          toppra::Vectors& b,
+                          toppra::Vectors& c,
+                          toppra::Matrices& F,
+                          toppra::Vectors& g,
+                          toppra::Bounds& /*ubound*/,
+                          toppra::Bounds& /*xbound*/) override
+  {
+    const Limits& limits = problem_->limits;
+    const Eigen::Index dof = nbVariables();
+    F[0].topRows(dof).setIdentity();
+    F[0].bottomRows(dof).setZero();
+    F[0].bottomRows(dof).diagonal().setConstant(-1);
+    g[0].head(dof) = limits.torque_upper - limits.viscous_torque_at_velocity_limit;
+    g[0].tail(dof) = -(limits.torque_lower + limits.viscous_torque_at_velocity_limit);
+
+    for (std::size_t i = 0; i < static_cast<std::size_t>(gridpoints.size()); ++i)
+    {
+      const double scale = 1.0 / problem_->tightening[JOINT_TORQUE][static_cast<Eigen::Index>(i)];
+      a[i] = problem_->grid[i].torque_acceleration * scale;
+      b[i] = problem_->grid[i].torque_velocity * scale;
+      c[i] = problem_->grid[i].torque_static;
     }
   }
 
@@ -534,6 +635,7 @@ constexpr double REFINE_BAND = 0.05;
 Verification verifyAndTighten(Problem& problem,
                               const toppra::GeometricPath& path,
                               const Tcp* tcp,
+                              const Dynamics* dynamics,
                               const toppra::Vector& squared_velocity,
                               int samples_per_interval,
                               double tolerance)
@@ -558,8 +660,10 @@ Verification verifyAndTighten(Problem& problem,
         return limitRatios(problem.limits, begin, squared_velocity[k], u);
       if (offset >= length)
         return limitRatios(problem.limits, end, squared_velocity[k + 1], u);
-      return limitRatios(
-          problem.limits, samplePath(path, tcp, begin.position + offset), squared_velocity[k] + (2.0 * u * offset), u);
+      return limitRatios(problem.limits,
+                         samplePath(path, tcp, dynamics, begin.position + offset),
+                         squared_velocity[k] + (2.0 * u * offset),
+                         u);
     };
 
     // Both ends and the evenly spaced samples in between; the largest use of each limit and the sample it is at
@@ -641,6 +745,85 @@ toppra::Vector createGrid(const Eigen::VectorXd& abscissae, double max_step, std
   return Eigen::Map<const Eigen::VectorXd>(grid.data(), static_cast<Eigen::Index>(grid.size()));
 }
 /** @brief Parameterizes the instruction. Returns true if velocity, acceleration and time were written. */
+/**
+ * @brief The dynamics of the group and its torque limits, or null after logging why they cannot be had
+ * @param limits Receives the torque limits, scaled, and the viscous friction
+ */
+std::unique_ptr<Dynamics> createDynamics(const ToppraCompositeProfile& profile,
+                                         const tesseract::environment::Environment& env,
+                                         const tesseract::kinematics::JointGroup& jg,
+                                         const tesseract::common::ManipulatorInfo& manip_info,
+                                         Limits& limits)
+{
+  const Eigen::Index num_joints = jg.numJoints();
+  const std::vector<tesseract::common::JointId>& joint_ids = jg.getJointIds();
+
+  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
+  if (!((profile.max_torque_scaling_factor > 0.0) && (profile.max_torque_scaling_factor <= 1.0)))
+  {
+    TESSERACT_LOG_ERROR("ToppraParameterization: the torque scaling factor must be in (0, 1]");
+    return nullptr;
+  }
+
+  const auto per_joint = [num_joints](const Eigen::VectorXd& values) {
+    return values.size() == 0 || values.size() == num_joints;
+  };
+  if (!per_joint(profile.torque_limits) || !per_joint(profile.coulomb_friction) || !per_joint(profile.viscous_friction))
+  {
+    TESSERACT_LOG_ERROR("ToppraParameterization: torque limits and friction must be empty or have one value per "
+                        "joint");
+    return nullptr;
+  }
+
+  Eigen::VectorXd torque = profile.torque_limits;
+  if (torque.size() == 0)
+  {
+    torque.resize(num_joints);
+    const auto scene_graph = env.getSceneGraph();
+    for (Eigen::Index j = 0; j < num_joints; ++j)
+    {
+      const auto joint = scene_graph->getJoint(joint_ids[static_cast<std::size_t>(j)]);
+      torque[j] = (joint != nullptr && joint->limits != nullptr) ? joint->limits->effort : 0.0;
+    }
+  }
+  for (Eigen::Index j = 0; j < num_joints; ++j)
+  {
+    if (!(torque[j] > 0.0))
+    {
+      TESSERACT_LOG_ERROR("ToppraParameterization: the joint '{}' has no torque limit. Set the effort limit in the "
+                          "scene graph or the torque limits of the profile.",
+                          joint_ids[static_cast<std::size_t>(j)].name());
+      return nullptr;
+    }
+  }
+
+  auto dynamics = std::make_unique<Dynamics>();
+  try
+  {
+    std::vector<Payload> payloads;
+    if (profile.payload_mass > 0.0)
+      payloads.push_back(Payload{
+          manip_info.tcp_frame, profile.payload_mass, profile.payload_center_of_mass, profile.payload_inertia });
+    dynamics->model = std::make_unique<RigidBodyDynamics>(
+        *env.getSceneGraph(), env.getState(), joint_ids, jg.getBaseLinkId(), payloads);
+  }
+  catch (const std::exception& e)
+  {
+    TESSERACT_LOG_ERROR("ToppraParameterization: {}", e.what());
+    return nullptr;
+  }
+
+  dynamics->coulomb_friction =
+      profile.coulomb_friction.size() > 0 ? profile.coulomb_friction : Eigen::VectorXd::Zero(num_joints);
+  limits.viscous_friction =
+      profile.viscous_friction.size() > 0 ? profile.viscous_friction : Eigen::VectorXd::Zero(num_joints);
+  limits.viscous_torque_at_velocity_limit =
+      limits.viscous_friction.cwiseProduct(limits.velocity_lower.cwiseAbs().cwiseMax(limits.velocity_upper.cwiseAbs()));
+  limits.torque_upper = torque * profile.max_torque_scaling_factor;
+  limits.torque_lower = -limits.torque_upper;
+  return dynamics;
+}
+
 bool parameterize(tesseract::command_language::CompositeInstruction& composite_instruction,
                   const tesseract::environment::Environment& env,
                   const tesseract::common::ProfileDictionary& profiles,
@@ -803,19 +986,30 @@ bool parameterize(tesseract::command_language::CompositeInstruction& composite_i
   if (limits.hasToolLimit())
     tcp = std::make_unique<Tcp>(Tcp{ jg, manip_info.tcp_frame, env.findTCPOffset(manip_info).translation() });
 
+  // The dynamics of the group, built from the scene graph, when the torque is limited
+  std::unique_ptr<Dynamics> dynamics;
+  if (ci_profile->limit_torque)
+  {
+    dynamics = createDynamics(*ci_profile, env, *jg, manip_info, limits);
+    if (!dynamics)
+      return false;
+  }
+
   // The path at the grid points, evaluated once for all constraints and all rounds
   std::vector<Eigen::Index> waypoint_index;
   const toppra::Vector grid = createGrid(abscissae, ci_profile->max_grid_step, waypoint_index);
   const Eigen::Index num_grid = grid.size();
   problem->grid.reserve(static_cast<std::size_t>(num_grid));
   for (Eigen::Index k = 0; k < num_grid; ++k)
-    problem->grid.push_back(samplePath(*path, tcp.get(), grid[k]));
+    problem->grid.push_back(samplePath(*path, tcp.get(), dynamics.get(), grid[k]));
   for (Eigen::VectorXd& factors : problem->tightening)
     factors = Eigen::VectorXd::Ones(num_grid);
 
   toppra::LinearConstraintPtrs constraints;
   constraints.push_back(std::make_shared<JointVelocityBounds>(problem));
   constraints.push_back(std::make_shared<JointAccelerationBounds>(problem));
+  if (dynamics)
+    constraints.push_back(std::make_shared<JointTorqueBounds>(problem));
   for (const bool translational : { true, false })
   {
     if (limits.tool[translational ? TCP_TRANSLATIONAL_VELOCITY : TCP_ROTATIONAL_VELOCITY])
@@ -843,8 +1037,13 @@ bool parameterize(tesseract::command_language::CompositeInstruction& composite_i
     }
     squared_velocity = algorithm.getParameterizationData().parametrization.cwiseMax(0.0);
 
-    worst = verifyAndTighten(
-        *problem, *path, tcp.get(), squared_velocity, ci_profile->verification_samples, ci_profile->limit_tolerance);
+    worst = verifyAndTighten(*problem,
+                             *path,
+                             tcp.get(),
+                             dynamics.get(),
+                             squared_velocity,
+                             ci_profile->verification_samples,
+                             ci_profile->limit_tolerance);
     report.worst_limit_ratio = worst.ratio;
     report.worst_limit = LIMIT_NAMES[worst.limit];
     report.tightening_rounds = round;

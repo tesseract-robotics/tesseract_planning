@@ -76,6 +76,37 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
   int cartesian_acceleration_polygon_sides{ 16 };
 
   /**
+   * @brief Limit the joint torques, computed from the rigid-body dynamics of the environment. The links' inertias come
+   * from the scene graph, so tools and loads attached to the environment count; payload_* adds a body that is not
+   * modelled there. Default: false
+   */
+  bool limit_torque{ false };
+
+  /** @brief The max torque (Nm) or force (N) of each joint. Empty: the effort limits of the scene graph */
+  Eigen::VectorXd torque_limits;
+
+  /** @brief The max torque scaling factor passed to the solver. Default: 1.0 */
+  double max_torque_scaling_factor{ 1.0 };
+
+  /** @brief The Coulomb friction of each joint, in the units of the torque limits. Empty: none */
+  Eigen::VectorXd coulomb_friction;
+
+  /**
+   * @brief The viscous friction of each joint, torque per joint velocity. Empty: none. The solver keeps room for the
+   * viscous torque at the velocity limit; the verification uses the actual velocity.
+   */
+  Eigen::VectorXd viscous_friction;
+
+  /** @brief The mass of a payload carried by the tool center point frame (kg). None unless positive. Default: 0 */
+  double payload_mass{ 0.0 };
+
+  /** @brief The centre of mass of the payload, in the tool center point frame (m) */
+  Eigen::Vector3d payload_center_of_mass{ Eigen::Vector3d::Zero() };
+
+  /** @brief The rotational inertia of the payload about its centre of mass, in the tool center point frame (kg m^2) */
+  Eigen::Matrix3d payload_inertia{ Eigen::Matrix3d::Zero() };
+
+  /**
    * @brief The largest distance the interpolating spline may stray from the straight segments between the waypoints,
    * as the largest joint difference (rad). Beyond it the parameterization fails. Default: 0.01
    */
