@@ -24,6 +24,35 @@ Its protected members `discrete_contact_manager_`, `continuous_contact_manager_`
 manager of that type). A subclass gets the calling thread's manager with `discrete_contact_managers_->get()`. The
 evaluator can no longer be copied or moved.
 
+## Simple Planner Joint Limits
+
+`SimpleMotionPlanner` now fails on joint states outside the joint limits instead of clamping them into the limits.
+Every move instruction's joint waypoint, state waypoint and Cartesian waypoint seed is checked with
+`tesseract::common::satisfiesLimits` (default tolerance 1e-6), not only the start and goal. A state within that
+tolerance is clamped exactly onto the limit; a state beyond it fails the request with `successful == false` and a
+message naming the joint, its value and its limits. The errors are declared in
+`tesseract/motion_planners/simple/joint_state_outside_limits_error.h`:
+
+- `JointStateOutsideLimitsError`: an input state is outside the limits.
+- `PlannedStateOutsideLimitsError`: a planned state is outside the limits although every input was inside them (a
+  defective move profile).
+- `JointNotInManipulatorError`: an input or planned joint state names a joint that is not part of the program's
+  manipulator, e.g. a move instruction whose `ManipulatorInfo` names another group, so it cannot be checked against
+  the program's limits.
+
+A waypoint that is neither a joint, state nor Cartesian waypoint now returns a failed response ("Unsupported waypoint
+type.") instead of throwing from `solve()`.
+
+The default pipelines in `task_composer_plugins.yaml` contain no `FixStateBoundsTask`, so this reaches them directly:
+
+- The 8 raster pipelines (`RasterFt`, `RasterCt`, `RasterFtOnly`, `RasterCtOnly` and their `Global` variants) start
+  with `SimpleMotionPlannerTask` over the whole program.
+- The other pipelines start with `MinLengthTask`, which calls the simple planner only for programs with fewer move
+  instructions than `MinLengthProfile::min_length` (default 10). A 2-waypoint freespace move whose start (e.g. the
+  robot's current state) lies more than 1e-6 past a limit now fails there instead of being clamped.
+
+To keep the old behaviour, move such states into the limits before planning, e.g. with `FixStateBoundsTask`.
+
 ## Summary of Changes
 
 - All `tesseract_*` subdirectories renamed (dropping the prefix)
