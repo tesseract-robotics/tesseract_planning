@@ -186,7 +186,7 @@ double sphereDistance(const tesseract::environment::Environment& env, const Comp
 TaskComposerPluginFactory makeFactory()
 {
   tesseract::common::GeneralResourceLocator locator;
-  return TaskComposerPluginFactory(std::filesystem::path(TESSERACT_TASK_COMPOSER_CONFIG_FILE), locator);
+  return { std::filesystem::path(TESSERACT_TASK_COMPOSER_CONFIG_FILE), locator };
 }
 
 /** @brief The outcome of running the BlendedTOPPPipeline */
@@ -306,11 +306,14 @@ TEST_F(TesseractTaskComposerBlendLadderUnit, SharpCornerIsBlendedValidatedAndPar
   ASSERT_TRUE(outcome.successful);
   // Rung 0 passed: no rung of the ladder ran, and the returned ladder state says so
   EXPECT_FALSE(outcome.info("ReduceBlendRung1Task").has_value());
-  ASSERT_TRUE(outcome.output_ladder.has_value());
+  if (!outcome.output_ladder.has_value())
+    throw std::runtime_error("no ladder state returned");
   EXPECT_EQ(outcome.output_ladder->rung, BlendRung::AS_PLANNED);
   EXPECT_NEAR(outcome.output_ladder->planned_radii(1), RADIUS, 1e-12);
-  ASSERT_TRUE(outcome.info("ContactCheckRung0Task").has_value());
-  EXPECT_EQ(outcome.info("ContactCheckRung0Task")->return_value, 1);
+  const auto check = outcome.info("ContactCheckRung0Task");
+  if (!check.has_value())
+    throw std::runtime_error("ContactCheckRung0Task did not run");
+  EXPECT_EQ(check->return_value, 1);
   expectTimed(outcome.program);
 
   // The result equals blending followed by the time parameterization
@@ -403,11 +406,14 @@ TEST_F(TesseractTaskComposerBlendLadderUnit, CollidingPolylineWalksTheLadderToFa
   for (int r = 0; r <= 5; ++r)
   {
     const auto check = outcome.info("ContactCheckRung" + std::to_string(r) + "Task");
-    ASSERT_TRUE(check.has_value()) << "rung " << r;
+    if (!check.has_value())
+      throw std::runtime_error("ContactCheckRung" + std::to_string(r) + "Task did not run");
     EXPECT_EQ(check->return_value, 0) << "rung " << r;
     EXPECT_FALSE(check->data_storage.getData("invalid_indices").as<std::vector<std::size_t>>().empty());
     if (r < 5)
+    {
       EXPECT_TRUE(outcome.info("ReduceBlendRung" + std::to_string(r + 1) + "Task").has_value()) << "rung " << r;
+    }
   }
   EXPECT_TRUE(outcome.info("ErrorTask").has_value());
   EXPECT_FALSE(outcome.info("DoneTask").has_value());
@@ -417,7 +423,8 @@ TEST_F(TesseractTaskComposerBlendLadderUnit, CollidingPolylineWalksTheLadderToFa
   EXPECT_EQ(ladder.rung, BlendRung::PER_EDGE_GLOBAL);
   EXPECT_TRUE(ladder.offending_edges[0]);
   const auto rung5 = outcome.info("ReduceBlendRung5Task");
-  ASSERT_TRUE(rung5.has_value());
+  if (!rung5.has_value())
+    throw std::runtime_error("ReduceBlendRung5Task did not run");
   EXPECT_NE(rung5->status_message.find("1 stops"), std::string::npos) << rung5->status_message;
 }
 
