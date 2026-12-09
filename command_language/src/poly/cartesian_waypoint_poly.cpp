@@ -89,16 +89,22 @@ void CartesianWaypointPoly::setTransform(const Eigen::Isometry3d& transform) { i
 Eigen::Isometry3d& CartesianWaypointPoly::getTransform() { return impl_->getTransform(); }
 const Eigen::Isometry3d& CartesianWaypointPoly::getTransform() const { return std::as_const(*impl_).getTransform(); }
 
-void CartesianWaypointPoly::setUpperTolerance(const Eigen::VectorXd& upper_tol) { impl_->setUpperTolerance(upper_tol); }
-Eigen::VectorXd& CartesianWaypointPoly::getUpperTolerance() { return impl_->getUpperTolerance(); }
-const Eigen::VectorXd& CartesianWaypointPoly::getUpperTolerance() const
+void CartesianWaypointPoly::setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol)
+{
+  impl_->setUpperTolerance(upper_tol);
+}
+Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getUpperTolerance() { return impl_->getUpperTolerance(); }
+const Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getUpperTolerance() const
 {
   return std::as_const(*impl_).getUpperTolerance();
 }
 
-void CartesianWaypointPoly::setLowerTolerance(const Eigen::VectorXd& lower_tol) { impl_->setLowerTolerance(lower_tol); }
-Eigen::VectorXd& CartesianWaypointPoly::getLowerTolerance() { return impl_->getLowerTolerance(); }
-const Eigen::VectorXd& CartesianWaypointPoly::getLowerTolerance() const
+void CartesianWaypointPoly::setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol)
+{
+  impl_->setLowerTolerance(lower_tol);
+}
+Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getLowerTolerance() { return impl_->getLowerTolerance(); }
+const Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getLowerTolerance() const
 {
   return std::as_const(*impl_).getLowerTolerance();
 }
@@ -121,11 +127,6 @@ bool CartesianWaypointPoly::isToleranced() const
   const auto& lower_tolerance = std::as_const(*impl_).getLowerTolerance();
   const auto& upper_tolerance = std::as_const(*impl_).getUpperTolerance();
 
-  // Check if they are empty
-  if (lower_tolerance.size() == 0 || upper_tolerance.size() == 0)
-    return false;
-
-  // Check if they are the same
   static auto max_diff = static_cast<double>(std::numeric_limits<float>::epsilon());
 
   if ((lower_tolerance.array() > max_diff).any())
@@ -134,6 +135,7 @@ bool CartesianWaypointPoly::isToleranced() const
   if ((upper_tolerance.array() < -max_diff).any())
     throw std::runtime_error("CartesianWaypointPoly: upper tolerance was provided but must be >= 0,");
 
+  // With lower <= 0 <= upper, equal bounds can only both be zero: the all-zero default means not toleranced
   return !tesseract::common::almostEqualRelativeAndAbs(lower_tolerance, upper_tolerance, max_diff);
 }
 

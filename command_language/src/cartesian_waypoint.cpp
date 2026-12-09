@@ -13,9 +13,9 @@ CartesianWaypoint::CartesianWaypoint(const Eigen::Isometry3d& transform)  // NOL
 {
 }
 
-CartesianWaypoint::CartesianWaypoint(const Eigen::Isometry3d& transform,  // NOLINT(modernize-pass-by-value)
-                                     const Eigen::VectorXd& lower_tol,    // NOLINT(modernize-pass-by-value)
-                                     const Eigen::VectorXd& upper_tol)    // NOLINT(modernize-pass-by-value)
+CartesianWaypoint::CartesianWaypoint(const Eigen::Isometry3d& transform,            // NOLINT(modernize-pass-by-value)
+                                     const Eigen::Matrix<double, 6, 1>& lower_tol,  // NOLINT(modernize-pass-by-value)
+                                     const Eigen::Matrix<double, 6, 1>& upper_tol)  // NOLINT(modernize-pass-by-value)
   : transform_(transform), lower_tolerance_(lower_tol), upper_tolerance_(upper_tol)
 {
 }
@@ -43,13 +43,19 @@ void CartesianWaypoint::setTransform(const Eigen::Isometry3d& transform) { trans
 Eigen::Isometry3d& CartesianWaypoint::getTransform() { return transform_; }
 const Eigen::Isometry3d& CartesianWaypoint::getTransform() const { return transform_; }
 
-void CartesianWaypoint::setUpperTolerance(const Eigen::VectorXd& upper_tol) { upper_tolerance_ = upper_tol; }
-Eigen::VectorXd& CartesianWaypoint::getUpperTolerance() { return upper_tolerance_; }
-const Eigen::VectorXd& CartesianWaypoint::getUpperTolerance() const { return upper_tolerance_; }
+void CartesianWaypoint::setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol)
+{
+  upper_tolerance_ = upper_tol;
+}
+Eigen::Matrix<double, 6, 1>& CartesianWaypoint::getUpperTolerance() { return upper_tolerance_; }
+const Eigen::Matrix<double, 6, 1>& CartesianWaypoint::getUpperTolerance() const { return upper_tolerance_; }
 
-void CartesianWaypoint::setLowerTolerance(const Eigen::VectorXd& lower_tol) { lower_tolerance_ = lower_tol; }
-Eigen::VectorXd& CartesianWaypoint::getLowerTolerance() { return lower_tolerance_; }
-const Eigen::VectorXd& CartesianWaypoint::getLowerTolerance() const { return lower_tolerance_; }
+void CartesianWaypoint::setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol)
+{
+  lower_tolerance_ = lower_tol;
+}
+Eigen::Matrix<double, 6, 1>& CartesianWaypoint::getLowerTolerance() { return lower_tolerance_; }
+const Eigen::Matrix<double, 6, 1>& CartesianWaypoint::getLowerTolerance() const { return lower_tolerance_; }
 
 void CartesianWaypoint::setSeed(const tesseract::common::JointState& seed) { seed_ = seed; }
 tesseract::common::JointState& CartesianWaypoint::getSeed() { return seed_; }

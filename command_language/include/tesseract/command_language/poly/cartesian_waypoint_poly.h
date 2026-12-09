@@ -27,6 +27,7 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <string>
+#include <type_traits>
 #include <Eigen/Geometry>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -98,27 +99,37 @@ public:
 
   /**
    * @brief Set the upper tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each >= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param upper_tol The upper tolerance to assign
    */
-  virtual void setUpperTolerance(const Eigen::VectorXd& upper_tol) = 0;
+  virtual void setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol) = 0;
+  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
+  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
+  void setUpperTolerance(const Eigen::MatrixBase<Derived>& upper_tol) = delete;
   /**
    * @brief Get the upper tolerance
-   * @return The upper tolerance
+   * @return The upper tolerance, [x, y, z, rx, ry, rz]
    */
-  virtual Eigen::VectorXd& getUpperTolerance() = 0;
-  virtual const Eigen::VectorXd& getUpperTolerance() const = 0;
+  virtual Eigen::Matrix<double, 6, 1>& getUpperTolerance() = 0;
+  virtual const Eigen::Matrix<double, 6, 1>& getUpperTolerance() const = 0;
 
   /**
    * @brief Set the lower tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each <= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param lower_tol The lower tolerance to assign
    */
-  virtual void setLowerTolerance(const Eigen::VectorXd& lower_tol) = 0;
+  virtual void setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol) = 0;
+  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
+  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
+  void setLowerTolerance(const Eigen::MatrixBase<Derived>& lower_tol) = delete;
   /**
    * @brief Get the lower tolerance
-   * @return The lower tolerance
+   * @return The lower tolerance, [x, y, z, rx, ry, rz]
    */
-  virtual Eigen::VectorXd& getLowerTolerance() = 0;
-  virtual const Eigen::VectorXd& getLowerTolerance() const = 0;
+  virtual Eigen::Matrix<double, 6, 1>& getLowerTolerance() = 0;
+  virtual const Eigen::Matrix<double, 6, 1>& getLowerTolerance() const = 0;
 
   /**
    * @brief Set the seed
@@ -205,27 +216,37 @@ public:
 
   /**
    * @brief Set the upper tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each >= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param upper_tol The upper tolerance to assign
    */
-  void setUpperTolerance(const Eigen::VectorXd& upper_tol);
+  void setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol);
+  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
+  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
+  void setUpperTolerance(const Eigen::MatrixBase<Derived>& upper_tol) = delete;
   /**
    * @brief Get the upper tolerance
-   * @return The upper tolerance
+   * @return The upper tolerance, [x, y, z, rx, ry, rz]
    */
-  Eigen::VectorXd& getUpperTolerance();
-  const Eigen::VectorXd& getUpperTolerance() const;
+  Eigen::Matrix<double, 6, 1>& getUpperTolerance();
+  const Eigen::Matrix<double, 6, 1>& getUpperTolerance() const;
 
   /**
    * @brief Set the lower tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each <= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param lower_tol The lower tolerance to assign
    */
-  void setLowerTolerance(const Eigen::VectorXd& lower_tol);
+  void setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol);
+  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
+  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
+  void setLowerTolerance(const Eigen::MatrixBase<Derived>& lower_tol) = delete;
   /**
    * @brief Get the lower tolerance
-   * @return The lower tolerance
+   * @return The lower tolerance, [x, y, z, rx, ry, rz]
    */
-  Eigen::VectorXd& getLowerTolerance();
-  const Eigen::VectorXd& getLowerTolerance() const;
+  Eigen::Matrix<double, 6, 1>& getLowerTolerance();
+  const Eigen::Matrix<double, 6, 1>& getLowerTolerance() const;
 
   /**
    * @brief Set the seed

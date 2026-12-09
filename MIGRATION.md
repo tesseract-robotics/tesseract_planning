@@ -24,6 +24,27 @@ Its protected members `discrete_contact_manager_`, `continuous_contact_manager_`
 manager of that type). A subclass gets the calling thread's manager with `discrete_contact_managers_->get()`. The
 evaluator can no longer be copied or moved.
 
+## Cartesian Waypoint Tolerances Are Fixed-Size
+
+`CartesianWaypointInterface`, `CartesianWaypoint` and `CartesianWaypointPoly` store the upper and lower tolerance as
+`Eigen::Matrix<double, 6, 1>` ([x, y, z, rx, ry, rz]) instead of `Eigen::VectorXd`. The setters, getters and the
+`CartesianWaypoint(transform, lower_tol, upper_tol)` constructor take and return that type. Passing a dynamically sized
+vector (`Eigen::VectorXd`, `Eigen::VectorXd::Constant(6, x)`, `v.head(6)`) no longer compiles; use
+`Eigen::Matrix<double, 6, 1>` or a fixed-size expression such as `Eigen::Matrix<double, 6, 1>::Constant(x)` or
+`v.head<6>()`. Code that called `getUpperTolerance().resize(n)` must assign six values instead.
+
+A waypoint without tolerances now holds all-zero tolerances rather than empty vectors, and `isToleranced()` returns
+`false` exactly when both are all zero. It still throws when a lower component is positive or an upper component is
+negative. Code that tested `getUpperTolerance().size() == 0` should call `isToleranced()`.
+
+The archive format is unchanged: the tolerances are still archived as dynamically sized vectors, so `CartesianWaypoint`
+archives written before this change still load (XML, JSON and binary). An archived tolerance of size 0 loads as all
+zeros (not toleranced) and one of size 6 loads as is; any other size throws
+`tesseract::command_language::InvalidCartesianToleranceSizeError`
+(`tesseract/command_language/invalid_cartesian_tolerance_size_error.h`), whose message names the tolerance and its size.
+Archives now always store six values. The `TrajOptCartesianWaypointConfig` and
+`TrajOptIfoptCartesianWaypointConfig` override tolerances are unchanged.
+
 ## Summary of Changes
 
 - All `tesseract_*` subdirectories renamed (dropping the prefix)

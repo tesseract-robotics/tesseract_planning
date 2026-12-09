@@ -817,8 +817,8 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCartToleranced)  // NO
   const Eigen::Isometry3d goal_pose = calcToolPose(start_position) * Eigen::AngleAxisd(0.8, Eigen::Vector3d::UnitZ());
 
   // Only the rotation about the tool z axis is free, by up to 0.5 rad either way
-  Eigen::VectorXd lower_tol = Eigen::VectorXd::Zero(6);
-  Eigen::VectorXd upper_tol = Eigen::VectorXd::Zero(6);
+  Eigen::Matrix<double, 6, 1> lower_tol = Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Matrix<double, 6, 1> upper_tol = Eigen::Matrix<double, 6, 1>::Zero();
   lower_tol(5) = -0.5;
   upper_tol(5) = 0.5;
 
@@ -855,22 +855,22 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCartToleranced)  // NO
   }
 }
 
-// A cartesian waypoint accepts a tolerance of any size, but the TrajOpt cartesian term needs one or six values.
-// Planning with three should fail with an error instead of crashing.
+// A cartesian waypoint tolerance is a fixed-size 6-vector, so the wrong-size tolerance the TrajOpt cartesian term
+// would reject at plan time cannot be built in the first place: dynamically sized vectors do not compile.
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptCartesianToleranceWrongSize)  // NOLINT
 {
-  Eigen::VectorXd start_position(7);
-  start_position << 0, 0, 0, -1.57, 0, 0, 0;
+  // A fixed-size vector of the wrong size (e.g. Eigen::Vector3d) also fails to compile, through Eigen's own size
+  // static assertion; that one fires inside the conversion and cannot be detected with is_constructible.
+  static_assert(!std::is_constructible_v<CartesianWaypoint, Eigen::Isometry3d, Eigen::VectorXd, Eigen::VectorXd>);
+  static_assert(std::is_constructible_v<CartesianWaypoint,
+                                        Eigen::Isometry3d,
+                                        Eigen::Matrix<double, 6, 1>,
+                                        Eigen::Matrix<double, 6, 1>>);
 
-  CartesianWaypoint goal{ Eigen::Isometry3d::Identity() * Eigen::Translation3d(-.20, .4, 0.2) *
-                              Eigen::Quaterniond(0, 0, 1.0, 0),
-                          Eigen::VectorXd::Constant(3, -0.1),
-                          Eigen::VectorXd::Constant(3, 0.1) };
+  CartesianWaypoint goal{ Eigen::Isometry3d::Identity(),
+                          Eigen::Matrix<double, 6, 1>::Constant(-0.1),
+                          Eigen::Matrix<double, 6, 1>::Constant(0.1) };
   EXPECT_TRUE(CartesianWaypointPoly(goal).isToleranced());
-
-  PlannerResponse response = planJointToCartesian(start_position, goal, false);
-  EXPECT_FALSE(response.successful);
-  EXPECT_NE(response.message.find("Expected 1 or 6"), std::string::npos) << response.message;
 }
 
 int main(int argc, char** argv)
