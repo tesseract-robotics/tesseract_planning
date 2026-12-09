@@ -100,6 +100,9 @@ public:
    */
   DescartesCollision::Ptr clone() const;
 
+  /** @brief The number of contact managers cloned so far: one per thread that has checked with this object */
+  std::size_t contactManagerCount() const;
+
 private:
   std::shared_ptr<const tesseract::kinematics::JointGroup> manip_; /**< @brief The tesseract state solver */
   std::vector<tesseract::common::LinkId> active_link_ids_;         /**< @brief A vector of active link IDs */

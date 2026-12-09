@@ -25,6 +25,9 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
+#include <iostream>
+#include <set>
+#include <stdexcept>
 #include <tesseract/motion_planners/descartes/descartes_collision.h>
 #include <descartes_light/edge_evaluators/euclidean_distance_edge_evaluator.h>
 #include <tesseract/kinematics/utils.h>
@@ -39,6 +42,10 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/kinematics/kinematic_group.h>
 
 #include <tesseract/environment/environment.h>
+#include <tesseract/environment/commands/add_link_command.h>
+#include <tesseract/geometry/impl/box.h>
+#include <tesseract/scene_graph/joint.h>
+#include <tesseract/scene_graph/link.h>
 
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
@@ -46,6 +53,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/utils.h>
 
 #include <tesseract/motion_planners/descartes/descartes_collision_cache.h>
+#include <tesseract/motion_planners/descartes/descartes_collision_edge_evaluator.h>
 #include <tesseract/motion_planners/descartes/descartes_motion_planner.h>
 #include <tesseract/motion_planners/descartes/descartes_utils.h>
 #include <tesseract/motion_planners/descartes/cereal_serialization.h>
@@ -595,7 +603,10 @@ static CompositeInstruction createRasterProgram(const tesseract::common::Manipul
   program.push_back(MoveInstruction(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip));
   program.push_back(MoveInstruction(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip));
 
-  return generateInterpolatedProgram(program, env, 3.14, 1.0, 3.14, 10);
+  CompositeInstruction interpolated = generateInterpolatedProgram(program, env, 3.14, 1.0, 3.14, 10);
+  // The planner looks the solver profile up by the composite's profile
+  interpolated.setProfile("TEST_PROFILE");
+  return interpolated;
 }
 
 /** @brief Vertex and edge collision on, tool z sampled in quarter turns */
@@ -643,16 +654,154 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharesCollisionAcrossWayp
     EXPECT_EQ(count, 1);
 }
 
-TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPerWaypoint)  // NOLINT
+/** @brief Threads the ladder graph solver samples and evaluates edges with in the multi-threaded tests */
+static constexpr int NUM_THREADS = 4;
+
+/**
+ * @brief Relative tolerance under which two plans' joint positions count as equal (Eigen isApprox, unitless)
+ * @details The same tolerance the other plan comparisons in this file use; equal plans differ only by round-off.
+ */
+static constexpr double JOINT_POSITION_TOLERANCE = 1e-5;
+
+/** @brief Edge length of the obstacle box [m] */
+static constexpr double OBSTACLE_SIZE = 0.1;
+
+/**
+ * @brief Center of the obstacle box in base_link [m]
+ * @details Found by a grid search over box positions: here the box touches link_5 in the wrist configuration the
+ * obstacle-free plan takes (joint 4 near -pi) while the tool is near the raster's end at y = 0.2, and leaves the other
+ * wrist configuration (joint 4 near 0) free, so the raster stays plannable but on a different plan.
+ */
+static const Eigen::Vector3d OBSTACLE_CENTER(0.8, 0.1, 1.1);
+
+/**
+ * @brief Longest joint-space step [rad] the edge collision check takes along an edge
+ * @details A wrist flip moves joint 4 by about pi, so it is checked in about 60 states.
+ */
+static constexpr double EDGE_LONGEST_VALID_SEGMENT_LENGTH = 0.05;
+
+/** @brief A copy of the environment with the obstacle box fixed to base_link */
+static std::shared_ptr<const Environment> createObstacleEnvironment(const Environment& env)
 {
-  // Sharing the collision objects must not change the plan, also with several threads sampling at once
+  std::shared_ptr<Environment> obstacle_env = env.clone();
+
+  tesseract::scene_graph::Link link("obstacle_box");
+  auto collision = std::make_shared<tesseract::scene_graph::Collision>();
+  collision->origin = Eigen::Isometry3d::Identity();
+  collision->origin.translation() = OBSTACLE_CENTER;
+  collision->geometry = std::make_shared<tesseract::geometry::Box>(OBSTACLE_SIZE, OBSTACLE_SIZE, OBSTACLE_SIZE);
+  link.collision.push_back(collision);
+
+  tesseract::scene_graph::Joint joint("obstacle_box_joint");
+  joint.parent_link_id = "base_link";
+  joint.child_link_id = link.getId();
+  joint.type = tesseract::scene_graph::JointType::FIXED;
+
+  if (!obstacle_env->applyCommand(std::make_shared<AddLinkCommand>(link, joint)))
+    throw std::runtime_error("Failed to add the obstacle box");
+
+  return obstacle_env;
+}
+
+/** @brief How the collision checks of a plan past the obstacle are configured */
+struct ObstacleCheck
+{
+  /** @brief Cost contacts by their distance instead of rejecting them; required without the vertex check */
+  bool allow_collision{ false };
+  /** @brief Check the IK samples for collision */
+  bool vertex_collision{ true };
+  /** @brief Check edges for collision; the edge check also checks the edge's end states */
+  bool edge_collision{ true };
+};
+
+/** @brief The configured collision checks, edges checked along their length, tool z sampled in quarter turns */
+static void configureObstacleProfile(DescartesDefaultMoveProfileD& profile, const ObstacleCheck& check)
+{
+  configureCollisionProfile(profile);
+  profile.allow_collision = check.allow_collision;
+  profile.enable_collision = check.vertex_collision;
+  profile.enable_edge_collision = check.edge_collision;
+  profile.edge_collision_check_config.type = CollisionEvaluatorType::LVS_DISCRETE;
+  profile.edge_collision_check_config.longest_valid_segment_length = EDGE_LONGEST_VALID_SEGMENT_LENGTH;
+}
+
+/** @brief How many IK samples and edges the collision checks of a profile find in contact */
+struct ContactCounts
+{
+  /** @brief IK samples in contact, over all waypoints */
+  std::size_t vertices{ 0 };
+  /** @brief Edges in contact between contact-free samples of consecutive waypoints */
+  std::size_t edges{ 0 };
+};
+
+/**
+ * @brief Count the contacts the profile's vertex and edge checks find along the program
+ * @details Samples every waypoint without collision checking, then checks each sample with the profile's vertex
+ * configuration and each edge between contact-free samples with its edge configuration. With allow_collision these are
+ * the samples and edges the planner costs by their distance instead of rejecting.
+ */
+static ContactCounts countContacts(const DescartesDefaultMoveProfileD& profile,
+                                   const CompositeInstruction& program,
+                                   const std::shared_ptr<const Environment>& env)
+{
+  DescartesDefaultMoveProfileD unchecked;
+  unchecked.target_pose_fixed = profile.target_pose_fixed;
+  unchecked.enable_collision = false;
+  unchecked.allow_collision = true;
+
+  DescartesCollisionCacheD cache(env);
+  ContactCounts counts;
+  ContactResultMap contact_results;
+  tesseract::common::LinkIdTransformMap transforms;
+  std::vector<std::shared_ptr<const descartes_light::State<double>>> previous;
+  for (const auto& instruction : program.flatten(&moveFilter))
+  {
+    const auto& move_instruction = instruction.get().as<MoveInstructionPoly>();
+    const tesseract::common::ManipulatorInfo manip_info =
+        program.getManipulatorInfo().getCombined(move_instruction.getManipulatorInfo());
+    auto group = env->getKinematicGroup(manip_info.manipulator, manip_info.manipulator_ik_solver);
+    auto collision =
+        cache.getCollision(group, profile.vertex_contact_manager_config, profile.vertex_collision_check_config, false);
+    auto edge_evaluator = cache.getEdgeEvaluator(
+        group, profile.edge_contact_manager_config, profile.edge_collision_check_config, false, false);
+
+    std::vector<std::shared_ptr<const descartes_light::State<double>>> current;
+    const auto sampler = unchecked.createWaypointSampler(move_instruction, program.getManipulatorInfo(), env, cache);
+    for (const auto& sample : sampler->sample())
+    {
+      if (collision->validate(contact_results, transforms, sample.state->values))
+        current.push_back(sample.state);
+      else
+        ++counts.vertices;
+    }
+
+    for (const auto& start : previous)
+    {
+      for (const auto& end : current)
+      {
+        if (!edge_evaluator->evaluate(*start, *end).first)
+          ++counts.edges;
+      }
+    }
+    previous = std::move(current);
+  }
+  return counts;
+}
+
+/** @brief Plan the raster past the obstacle with per-waypoint and with shared collision objects, expect equal plans */
+static void expectSharedMatchesPerWaypoint(const tesseract::common::ManipulatorInfo& manip,
+                                           const std::shared_ptr<const Environment>& free_env,
+                                           const ObstacleCheck& check)
+{
+  const std::shared_ptr<const Environment> env = createObstacleEnvironment(*free_env);
+
   auto solver_profile = std::make_shared<DescartesLadderGraphSolverProfileD>();
-  solver_profile->num_threads = 4;
+  solver_profile->num_threads = NUM_THREADS;
 
   auto shared_profile = std::make_shared<DescartesDefaultMoveProfileD>();
-  configureCollisionProfile(*shared_profile);
+  configureObstacleProfile(*shared_profile, check);
   auto per_waypoint_profile = std::make_shared<PerWaypointCollisionMoveProfile>();
-  configureCollisionProfile(*per_waypoint_profile);
+  configureObstacleProfile(*per_waypoint_profile, check);
 
   auto shared_profiles = std::make_shared<tesseract::common::ProfileDictionary>();
   shared_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", shared_profile);
@@ -662,8 +811,16 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPer
   per_waypoint_profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
 
   PlannerRequest request;
-  request.instructions = createRasterProgram(manip, env_);
-  request.env = env_;
+  request.instructions = createRasterProgram(manip, env);
+  request.env = env;
+
+  // Equal plans prove nothing unless the obstacle puts samples and edges in contact
+  const ContactCounts contacts = countContacts(*per_waypoint_profile, request.instructions, env);
+  if (check.vertex_collision)
+    EXPECT_GT(contacts.vertices, 0);
+  if (check.edge_collision)
+    EXPECT_GT(contacts.edges, 0);
+  std::cout << "samples in contact: " << contacts.vertices << ", edges in contact: " << contacts.edges << '\n';
 
   DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
   request.profiles = per_waypoint_profiles;
@@ -671,6 +828,19 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPer
   ASSERT_TRUE(per_waypoint_response.successful) << per_waypoint_response.message;
   const std::vector<Eigen::VectorXd> expected = getJointPositions(per_waypoint_response.results);
 
+  // The contacts steer the plan: without the obstacle it is a different one
+  request.env = free_env;
+  const PlannerResponse free_response = planner.solve(request);
+  ASSERT_TRUE(free_response.successful) << free_response.message;
+  const std::vector<Eigen::VectorXd> free_positions = getJointPositions(free_response.results);
+  ASSERT_EQ(free_positions.size(), expected.size());
+  bool differs = false;
+  for (std::size_t j = 0; j < expected.size(); ++j)
+    differs = differs || !free_positions[j].isApprox(expected[j], JOINT_POSITION_TOLERANCE);
+  EXPECT_TRUE(differs);
+
+  // Sharing the collision objects must not change the plan, with several threads sampling and evaluating at once
+  request.env = env;
   request.profiles = shared_profiles;
   for (int i = 0; i < 10; ++i)
   {
@@ -679,8 +849,177 @@ TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPer
     const std::vector<Eigen::VectorXd> actual = getJointPositions(shared_response.results);
     ASSERT_EQ(actual.size(), expected.size());
     for (std::size_t j = 0; j < expected.size(); ++j)
-      EXPECT_TRUE(actual[j].isApprox(expected[j], 1e-5)) << "waypoint " << j;
+      EXPECT_TRUE(actual[j].isApprox(expected[j], JOINT_POSITION_TOLERANCE)) << "waypoint " << j;
   }
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPerWaypoint)  // NOLINT
+{
+  expectSharedMatchesPerWaypoint(manip, env_, ObstacleCheck{});
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPerWaypointAllowCollision)  // NOLINT
+{
+  // allow_collision costs samples by their distance (CLOSEST) and edges by their penetration instead of rejecting them
+  expectSharedMatchesPerWaypoint(manip, env_, ObstacleCheck{ true, true, true });
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPerWaypointVertexOnly)  // NOLINT
+{
+  // Without the edge check, which also checks the edge's end states, the plan rests on the vertex check alone
+  expectSharedMatchesPerWaypoint(manip, env_, ObstacleCheck{ false, true, false });
+}
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerSharedCollisionMatchesPerWaypointEdgeOnly)  // NOLINT
+{
+  // Without the vertex check, which removes the end states in contact, the plan rests on the edge costs alone
+  expectSharedMatchesPerWaypoint(manip, env_, ObstacleCheck{ true, false, true });
+}
+
+/** @brief The collision objects a solve's profile checked with, one entry per waypoint and one per edge */
+struct CollisionObjectRecord
+{
+  std::vector<std::shared_ptr<DescartesCollision>> collisions;
+  std::vector<std::shared_ptr<DescartesCollisionEdgeEvaluatorD>> edge_evaluators;
+
+  /** @brief The contact managers all distinct recorded objects cloned */
+  std::size_t contactManagerCount() const
+  {
+    const std::set<std::shared_ptr<DescartesCollision>> distinct_collisions(collisions.begin(), collisions.end());
+    const std::set<std::shared_ptr<DescartesCollisionEdgeEvaluatorD>> distinct_edge_evaluators(edge_evaluators.begin(),
+                                                                                               edge_evaluators.end());
+    std::size_t count{ 0 };
+    for (const auto& collision : distinct_collisions)
+      count += collision->contactManagerCount();
+    for (const auto& edge_evaluator : distinct_edge_evaluators)
+      count += edge_evaluator->contactManagerCount();
+    return count;
+  }
+};
+
+/**
+ * @brief The default move profile, recording the collision objects of each waypoint and edge
+ * @details With per_waypoint, every waypoint and edge builds its own objects from a cache of its own, as every
+ * waypoint and edge did before the solve shared one cache.
+ */
+class CollisionObjectRecordingMoveProfile : public DescartesDefaultMoveProfileD
+{
+public:
+  CollisionObjectRecordingMoveProfile(std::shared_ptr<CollisionObjectRecord> record, bool per_waypoint)
+    : record_(std::move(record)), per_waypoint_(per_waypoint)
+  {
+  }
+
+  std::unique_ptr<descartes_light::WaypointSampler<double>>
+  createWaypointSampler(const MoveInstructionPoly& move_instruction,
+                        const tesseract::common::ManipulatorInfo& composite_manip_info,
+                        const std::shared_ptr<const Environment>& env,
+                        DescartesCollisionCacheD& collision_cache) const override
+  {
+    DescartesCollisionCacheD own_cache(env);
+    DescartesCollisionCacheD& cache = per_waypoint_ ? own_cache : collision_cache;
+    auto sampler =
+        DescartesDefaultMoveProfileD::createWaypointSampler(move_instruction, composite_manip_info, env, cache);
+    // The cache hands back the object the sampler was built with
+    record_->collisions.push_back(cache.getCollision(getGroup(move_instruction, composite_manip_info, *env),
+                                                     vertex_contact_manager_config,
+                                                     vertex_collision_check_config,
+                                                     debug));
+    return sampler;
+  }
+
+  std::unique_ptr<descartes_light::EdgeEvaluator<double>>
+  createEdgeEvaluator(const MoveInstructionPoly& move_instruction,
+                      const tesseract::common::ManipulatorInfo& composite_manip_info,
+                      const std::shared_ptr<const Environment>& env,
+                      DescartesCollisionCacheD& collision_cache) const override
+  {
+    DescartesCollisionCacheD own_cache(env);
+    DescartesCollisionCacheD& cache = per_waypoint_ ? own_cache : collision_cache;
+    auto evaluator =
+        DescartesDefaultMoveProfileD::createEdgeEvaluator(move_instruction, composite_manip_info, env, cache);
+    record_->edge_evaluators.push_back(cache.getEdgeEvaluator(getGroup(move_instruction, composite_manip_info, *env),
+                                                              edge_contact_manager_config,
+                                                              edge_collision_check_config,
+                                                              allow_collision,
+                                                              debug));
+    return evaluator;
+  }
+
+private:
+  std::shared_ptr<CollisionObjectRecord> record_;
+  bool per_waypoint_;
+
+  static std::shared_ptr<const KinematicGroup> getGroup(const MoveInstructionPoly& move_instruction,
+                                                        const tesseract::common::ManipulatorInfo& composite_manip_info,
+                                                        const Environment& env)
+  {
+    const tesseract::common::ManipulatorInfo manip_info =
+        composite_manip_info.getCombined(move_instruction.getManipulatorInfo());
+    return env.getKinematicGroup(manip_info.manipulator, manip_info.manipulator_ik_solver);
+  }
+};
+
+TEST_F(TesseractPlanningDescartesUnit, DescartesPlannerContactManagersBoundedByThreads)  // NOLINT
+{
+  // A solve clones the contact manager once per thread per shared object, not once per waypoint and edge
+  auto solver_profile = std::make_shared<DescartesLadderGraphSolverProfileD>();
+  solver_profile->num_threads = NUM_THREADS;
+
+  auto solve = [&](bool per_waypoint) {
+    auto record = std::make_shared<CollisionObjectRecord>();
+    auto move_profile = std::make_shared<CollisionObjectRecordingMoveProfile>(record, per_waypoint);
+    configureCollisionProfile(*move_profile);
+
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+    profiles->addProfile(DESCARTES_DEFAULT_NAMESPACE, "TEST_PROFILE", solver_profile);
+
+    PlannerRequest request;
+    request.instructions = createRasterProgram(manip, env_);
+    request.env = env_;
+    request.profiles = profiles;
+
+    DescartesMotionPlannerD planner(DESCARTES_DEFAULT_NAMESPACE);
+    const PlannerResponse response = planner.solve(request);
+    EXPECT_TRUE(response.successful) << response.message;
+    return record;
+  };
+
+  const auto shared = solve(false);
+  const std::size_t num_waypoints = shared->collisions.size();
+  ASSERT_GT(num_waypoints, 2);
+  ASSERT_EQ(shared->edge_evaluators.size(), num_waypoints - 1);
+
+  // One vertex object and one edge evaluator, each with at most one contact manager per thread
+  const auto max_managers = static_cast<std::size_t>(NUM_THREADS);
+  for (const auto& collision : shared->collisions)
+  {
+    EXPECT_EQ(collision, shared->collisions.front());
+    EXPECT_GE(collision->contactManagerCount(), 1);
+    EXPECT_LE(collision->contactManagerCount(), max_managers);
+  }
+  for (const auto& edge_evaluator : shared->edge_evaluators)
+  {
+    EXPECT_EQ(edge_evaluator, shared->edge_evaluators.front());
+    EXPECT_GE(edge_evaluator->contactManagerCount(), 1);
+    EXPECT_LE(edge_evaluator->contactManagerCount(), max_managers);
+  }
+  const std::size_t shared_managers = shared->contactManagerCount();
+  EXPECT_LE(shared_managers, 2 * max_managers);
+
+  // Built per waypoint and edge, every sampler clones at least one manager and every edge evaluator too
+  const auto per_waypoint = solve(true);
+  ASSERT_EQ(per_waypoint->collisions.size(), num_waypoints);
+  const std::size_t per_waypoint_managers = per_waypoint->contactManagerCount();
+  EXPECT_GE(per_waypoint_managers, (2 * num_waypoints) - 1);
+  EXPECT_GT(per_waypoint_managers, shared_managers);
+
+  RecordProperty("waypoints", static_cast<int>(num_waypoints));
+  RecordProperty("shared_contact_managers", static_cast<int>(shared_managers));
+  RecordProperty("per_waypoint_contact_managers", static_cast<int>(per_waypoint_managers));
+  std::cout << "waypoints: " << num_waypoints << ", contact managers shared: " << shared_managers
+            << ", per waypoint: " << per_waypoint_managers << '\n';
 }
 
 int main(int argc, char** argv)

@@ -113,4 +113,6 @@ double DescartesCollision::distance(tesseract::collision::ContactResultMap& cont
 
 DescartesCollision::Ptr DescartesCollision::clone() const { return std::make_shared<DescartesCollision>(*this); }
 
+std::size_t DescartesCollision::contactManagerCount() const { return contact_managers_->size(); }
+
 }  // namespace tesseract::motion_planners

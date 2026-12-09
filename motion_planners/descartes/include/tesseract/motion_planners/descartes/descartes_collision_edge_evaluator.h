@@ -60,6 +60,9 @@ public:
   std::pair<bool, FloatType> evaluate(const descartes_light::State<FloatType>& start,
                                       const descartes_light::State<FloatType>& end) const override;
 
+  /** @brief The number of contact managers cloned so far: one per thread that has evaluated an edge */
+  std::size_t contactManagerCount() const;
+
 protected:
   /** @brief The tesseract state solver */
   std::shared_ptr<const tesseract::kinematics::JointGroup> manip_;

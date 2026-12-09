@@ -98,8 +98,8 @@ public:
 private:
   /**
    * @brief What makes two collision objects check the same thing
-   * @details debug is part of the key because the object prints from its own flag: sharing would silence a debug
-   * profile or make a normal one print.
+   * @details debug is part of the key so that each object keeps the debug flag it was requested with. Neither class
+   * reads that flag today, so the only cost is that a debug and a normal profile do not share.
    */
   struct Key
   {

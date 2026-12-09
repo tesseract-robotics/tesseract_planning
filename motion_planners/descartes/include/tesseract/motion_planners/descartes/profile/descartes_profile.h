@@ -73,8 +73,8 @@ public:
 
   /**
    * @brief Create the waypoint sampler of one move instruction
-   * @param collision_cache The solve's collision objects, shared by every waypoint that checks the same way. It lives
-   * only for this call: keep the objects it returns, never a reference or pointer to the cache itself.
+   * @param collision_cache The solve's collision objects, shared by every waypoint that checks the same way. The
+   * planner owns it for the whole solve; keep the objects it returns, never a reference or pointer to the cache itself.
    */
   virtual std::unique_ptr<descartes_light::WaypointSampler<FloatType>>
   createWaypointSampler(const tesseract::command_language::MoveInstructionPoly& move_instruction,
@@ -84,8 +84,8 @@ public:
 
   /**
    * @brief Create the evaluator of the edge that ends at one move instruction
-   * @param collision_cache The solve's collision objects, shared by every edge that checks the same way. It lives only
-   * for this call: keep the objects it returns, never a reference or pointer to the cache itself.
+   * @param collision_cache The solve's collision objects, shared by every edge that checks the same way. The planner
+   * owns it for the whole solve; keep the objects it returns, never a reference or pointer to the cache itself.
    */
   virtual std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>>
   createEdgeEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,

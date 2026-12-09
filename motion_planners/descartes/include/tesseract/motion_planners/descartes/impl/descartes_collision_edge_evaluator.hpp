@@ -96,6 +96,15 @@ bool DescartesCollisionEdgeEvaluator<FloatType>::usesContinuousCheck() const
 }
 
 template <typename FloatType>
+std::size_t DescartesCollisionEdgeEvaluator<FloatType>::contactManagerCount() const
+{
+  if (usesContinuousCheck())
+    return continuous_contact_managers_->size();
+
+  return discrete_contact_managers_->size();
+}
+
+template <typename FloatType>
 std::pair<bool, FloatType>
 DescartesCollisionEdgeEvaluator<FloatType>::evaluate(const descartes_light::State<FloatType>& start,
                                                      const descartes_light::State<FloatType>& end) const
