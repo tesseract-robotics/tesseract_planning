@@ -1252,9 +1252,18 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
     bool meets = pos_max <= intersection_path_pos && intersection_path_pos <= pos_min;
 
     // The forward pass ends up to EPS short of where it meets the limit curve, as its bisection stops there, so past
-    // its last step the backward step may meet the forward one's line within EPS
+    // its last step the backward step may meet the forward one's line within EPS. The meeting point must still lie on
+    // the backward step, or past the start of the pass, which the join then takes. The forward step's line holds only
+    // in the segment the step lies in, as the feasible acceleration jumps at a segment end
+    const auto ends_segment_between = [&switching_points](double from, double to) {
+      return std::any_of(switching_points.begin(), switching_points.end(), [from, to](const auto& point) {
+        return point.second && from <= point.first && point.first < to;
+      });
+    };
     if (!coincident && std::next(start2) == start_trajectory.end() && start2->path_pos_ < intersection_path_pos &&
-        intersection_path_pos <= start2->path_pos_ + EPS && path_pos <= intersection_path_pos)
+        intersection_path_pos <= start2->path_pos_ + EPS && path_pos <= intersection_path_pos &&
+        (intersection_path_pos <= trajectory.front().path_pos_ || trajectory.size() == 1) &&
+        !ends_segment_between(start2->path_pos_, std::min(intersection_path_pos, trajectory.front().path_pos_)))
       meets = true;
 
     // Lines that cross on the overlap of the steps can round their meeting point just outside it. Then read each step

@@ -1752,6 +1752,19 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassMeetsTheForwardPassPastI
   EXPECT_LT(worstAccelerationInSteps(path, trajectory, max_acceleration, 0.001), 1.1);
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassMeetsTheForwardPassWithinItsSegment)  // NOLINT
+{
+  // Random waypoints whose forward pass ends on a segment end, at a switching point, and whose backward pass from the
+  // next switching point meets the line of the forward pass's last step just past that end. The line does not hold
+  // past the segment end, where the feasible acceleration jumps, so the passes join where their steps cross
+  Eigen::MatrixXd waypoints(3, 2);
+  waypoints << 0.12274938639384528, 0.13548468888159299, 0.12262174888301772, 0.18102139001625728, 0.1228430909980637,
+      0.10006871872599005;
+  const Eigen::Vector2d max_velocity(0.13205787644131334, 0.032952184910544691);
+  const Eigen::Vector2d max_acceleration(1.0380499033797284, 0.48937450858036602);
+  expectValidWithinAccelerationLimits({ { waypoints, max_velocity, max_acceleration, 0.01 } });
+}
+
 TEST_F(TimeOptimalTrajectoryGenerationUnit, reportedAccelerationsFollowTheProfile)  // NOLINT
 {
   // Dense random waypoints; sampled every millisecond, many samples land within rounding of an integration step's start
