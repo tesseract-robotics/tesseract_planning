@@ -49,11 +49,30 @@ struct ToppraCompositeProfile : public tesseract::common::Profile
   /** @brief The min/max acceleration for each joint */
   Eigen::MatrixX2d acceleration_limits;
 
+  /** @brief The min/max jerk for each joint. Used by the jerk-limited parameterization only. */
+  Eigen::MatrixX2d jerk_limits;
+
   /** @brief The max velocity scaling factor passed to the solver. Default: 1.0*/
   double max_velocity_scaling_factor{ 1.0 };
 
   /** @brief The max acceleration scaling factor passed to the solver. Default: 1.0 */
   double max_acceleration_scaling_factor{ 1.0 };
+
+  /** @brief The max jerk scaling factor. Used by the jerk-limited parameterization only. Default: 1.0 */
+  double max_jerk_scaling_factor{ 1.0 };
+
+  /**
+   * @brief The jerk-to-acceleration limit ratio (1/s) from which on the jerk limit of a joint is taken not to bind.
+   * If it is reached by every joint, the jerk-limited parameterization returns the acceleration-limited motion and
+   * does not enforce jerk. Used by the jerk-limited parameterization only. Default: 800
+   */
+  double jerk_binding_ratio{ 800.0 };
+
+  /**
+   * @brief The most rounds of the sequential quadratic programme of the jerk-limited parameterization, per round of
+   * tightening. Default: 30
+   */
+  int max_sqp_rounds{ 30 };
 
   /** @brief The max translational speed of the tool center point (m/s). Not enforced unless positive. Default: 0 */
   double max_translational_velocity{ 0.0 };

@@ -16,8 +16,12 @@ void serialize(Archive& ar, ToppraCompositeProfile& obj)
   ar(cereal::make_nvp("override_limits", obj.override_limits));
   ar(cereal::make_nvp("velocity_limits", obj.velocity_limits));
   ar(cereal::make_nvp("acceleration_limits", obj.acceleration_limits));
+  ar(cereal::make_nvp("jerk_limits", obj.jerk_limits));
   ar(cereal::make_nvp("max_velocity_scaling_factor", obj.max_velocity_scaling_factor));
   ar(cereal::make_nvp("max_acceleration_scaling_factor", obj.max_acceleration_scaling_factor));
+  ar(cereal::make_nvp("max_jerk_scaling_factor", obj.max_jerk_scaling_factor));
+  ar(cereal::make_nvp("jerk_binding_ratio", obj.jerk_binding_ratio));
+  ar(cereal::make_nvp("max_sqp_rounds", obj.max_sqp_rounds));
   ar(cereal::make_nvp("max_translational_velocity", obj.max_translational_velocity));
   ar(cereal::make_nvp("max_rotational_velocity", obj.max_rotational_velocity));
   ar(cereal::make_nvp("max_translational_acceleration", obj.max_translational_acceleration));

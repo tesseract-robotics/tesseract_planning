@@ -50,6 +50,16 @@ struct ToppraParameterizationReport
 
   /** @brief How often the limits were tightened and the problem solved again */
   int tightening_rounds{ 0 };
+
+  /** @brief True if the joint jerk limits were enforced. Only the jerk-limited parameterization enforces them. */
+  bool jerk_limited{ false };
+
+  /** @brief The rounds of the sequential quadratic programme of the jerk-limited parameterization, summed over the
+   * rounds of tightening */
+  int sqp_rounds{ 0 };
+  /** @brief The interior-point iterations of the quadratic programmes of the jerk-limited parameterization, summed
+   * like sqp_rounds */
+  int solver_iterations{ 0 };
 };
 
 /**
