@@ -46,8 +46,8 @@ namespace tesseract::time_parameterization
 {
 struct RelativeTCPKinematics::Implementation
 {
-  Implementation(KDL::Chain chain_in, std::vector<Eigen::Index> chain_to_group_in, Eigen::Index num_joints_in)
-    : chain(std::move(chain_in))
+  Implementation(const KDL::Chain& chain_in, std::vector<Eigen::Index> chain_to_group_in, Eigen::Index num_joints_in)
+    : chain(chain_in)
     , chain_to_group(std::move(chain_to_group_in))
     , num_joints(num_joints_in)
     , fk_solver(chain)
