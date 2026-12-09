@@ -1,6 +1,6 @@
 /**
  * @file invalid_cartesian_tolerance_size_error.h
- * @brief Thrown when a Cartesian tolerance has a size other than 0 or 6
+ * @brief Thrown when an archived Cartesian tolerance has a size other than 0, 1 or 6
  *
  * @par License
  * Software License Agreement (Apache License)
@@ -28,8 +28,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 namespace tesseract::command_language
 {
 /**
- * @brief A Cartesian tolerance read from an archive has a size other than 0 (not toleranced) or 6 ([x, y, z, rx, ry,
- * rz])
+ * @brief A Cartesian tolerance read from an archive has a size other than 0 (not toleranced), 1 (one value for all six
+ * components) or 6 ([x, y, z, rx, ry, rz])
  */
 class InvalidCartesianToleranceSizeError : public std::runtime_error
 {
@@ -40,7 +40,8 @@ public:
    */
   InvalidCartesianToleranceSizeError(const std::string& name, long size)
     : std::runtime_error("CartesianWaypoint: " + name + " has size " + std::to_string(size) +
-                         ", but only size 0 (not toleranced) or 6 ([x, y, z, rx, ry, rz]) is valid")
+                         ", but only size 0 (not toleranced), 1 (one value for all six components) or 6 ([x, y, z, rx, "
+                         "ry, rz]) is valid")
     , size_(size)
   {
   }

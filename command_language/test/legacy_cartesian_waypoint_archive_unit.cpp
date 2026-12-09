@@ -21,7 +21,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <string>
+#include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/command_language/cartesian_waypoint.h>
@@ -48,13 +50,26 @@ struct Format
   Loader load;
 };
 
+/**
+ * @brief The .bin fixtures were written on an LP64 platform (8-byte long). tesseract_common's cereal Eigen
+ * serialization archives an Eigen vector's rows as `long`, 4 bytes on LLP64 (Windows), so a binary archive written on
+ * Linux or macOS is not readable there. XML and JSON store rows as text and are read on every platform.
+ */
+constexpr bool BINARY_FIXTURES_READABLE = sizeof(long) == 8;
+
 std::vector<Format> formats()
 {
-  return {
+  std::vector<Format> result{
     { ".xml", [](const std::string& p) { return Serialization::fromArchiveFileXML<WaypointPoly>(p); } },
     { ".json", [](const std::string& p) { return Serialization::fromArchiveFileJSON<WaypointPoly>(p); } },
-    { ".bin", [](const std::string& p) { return Serialization::fromArchiveFileBinary<WaypointPoly>(p); } },
   };
+  if constexpr (BINARY_FIXTURES_READABLE)
+    result.push_back(
+        { ".bin", [](const std::string& p) { return Serialization::fromArchiveFileBinary<WaypointPoly>(p); } });
+  else
+    std::cout << "[   NOTE   ] .bin legacy fixtures excluded: written with an 8-byte long, this platform's long is "
+              << sizeof(long) << " bytes\n";
+  return result;
 }
 
 std::string archive(const std::string& stem, const Format& format)
@@ -102,6 +117,26 @@ TEST(LegacyCartesianWaypointArchive, SixElementToleranceLoadsExactly)  // NOLINT
     ASSERT_TRUE(wp.isCartesianWaypoint());
     const auto& cwp = wp.as<CartesianWaypointPoly>();
     EXPECT_EQ(cwp.getName(), "toleranced6");
+    EXPECT_TRUE(cwp.getTransform().isApprox(legacyPose()));
+    EXPECT_TRUE(cwp.isToleranced());
+    EXPECT_EQ(cwp.getLowerTolerance(), lower);
+    EXPECT_EQ(cwp.getUpperTolerance(), upper);
+  }
+}
+
+TEST(LegacyCartesianWaypointArchive, OneElementToleranceBroadcasts)  // NOLINT
+{
+  // Before tolerances were fixed-size, the TrajOpt planners expanded a size-1 tolerance to all six components
+  const Eigen::Matrix<double, 6, 1> lower = Eigen::Matrix<double, 6, 1>::Constant(-0.25);
+  const Eigen::Matrix<double, 6, 1> upper = Eigen::Matrix<double, 6, 1>::Constant(0.5);
+  for (const Format& format : formats())
+  {
+    SCOPED_TRACE(format.extension);
+    WaypointPoly wp;
+    ASSERT_NO_THROW(wp = format.load(archive("old_toleranced1", format)));  // NOLINT
+    ASSERT_TRUE(wp.isCartesianWaypoint());
+    const auto& cwp = wp.as<CartesianWaypointPoly>();
+    EXPECT_EQ(cwp.getName(), "toleranced1");
     EXPECT_TRUE(cwp.getTransform().isApprox(legacyPose()));
     EXPECT_TRUE(cwp.isToleranced());
     EXPECT_EQ(cwp.getLowerTolerance(), lower);

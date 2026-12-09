@@ -89,22 +89,22 @@ void CartesianWaypointPoly::setTransform(const Eigen::Isometry3d& transform) { i
 Eigen::Isometry3d& CartesianWaypointPoly::getTransform() { return impl_->getTransform(); }
 const Eigen::Isometry3d& CartesianWaypointPoly::getTransform() const { return std::as_const(*impl_).getTransform(); }
 
-void CartesianWaypointPoly::setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol)
+void CartesianWaypointPoly::setUpperTolerance(const CartesianTolerance& upper_tol)
 {
   impl_->setUpperTolerance(upper_tol);
 }
-Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getUpperTolerance() { return impl_->getUpperTolerance(); }
-const Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getUpperTolerance() const
+CartesianTolerance& CartesianWaypointPoly::getUpperTolerance() { return impl_->getUpperTolerance(); }
+const CartesianTolerance& CartesianWaypointPoly::getUpperTolerance() const
 {
   return std::as_const(*impl_).getUpperTolerance();
 }
 
-void CartesianWaypointPoly::setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol)
+void CartesianWaypointPoly::setLowerTolerance(const CartesianTolerance& lower_tol)
 {
   impl_->setLowerTolerance(lower_tol);
 }
-Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getLowerTolerance() { return impl_->getLowerTolerance(); }
-const Eigen::Matrix<double, 6, 1>& CartesianWaypointPoly::getLowerTolerance() const
+CartesianTolerance& CartesianWaypointPoly::getLowerTolerance() { return impl_->getLowerTolerance(); }
+const CartesianTolerance& CartesianWaypointPoly::getLowerTolerance() const
 {
   return std::as_const(*impl_).getLowerTolerance();
 }

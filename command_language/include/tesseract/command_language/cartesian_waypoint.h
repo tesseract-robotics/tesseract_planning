@@ -26,10 +26,10 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
-#include <type_traits>
 #include <Eigen/Geometry>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <tesseract/command_language/cartesian_tolerance.h>
 #include <tesseract/command_language/poly/cartesian_waypoint_poly.h>
 #include <tesseract/common/joint_state.h>
 
@@ -50,17 +50,8 @@ public:
   CartesianWaypoint() = default;
   CartesianWaypoint(const Eigen::Isometry3d& transform);
   CartesianWaypoint(const Eigen::Isometry3d& transform,
-                    const Eigen::Matrix<double, 6, 1>& lower_tol,
-                    const Eigen::Matrix<double, 6, 1>& upper_tol);
-  /** @brief Dynamically sized tolerances are rejected at compile time: their size could only be checked at run time */
-  template <typename LowerDerived,
-            typename UpperDerived,
-            std::enable_if_t<LowerDerived::SizeAtCompileTime == Eigen::Dynamic ||
-                                 UpperDerived::SizeAtCompileTime == Eigen::Dynamic,
-                             int> = 0>
-  CartesianWaypoint(const Eigen::Isometry3d& transform,
-                    const Eigen::MatrixBase<LowerDerived>& lower_tol,
-                    const Eigen::MatrixBase<UpperDerived>& upper_tol) = delete;
+                    const CartesianTolerance& lower_tol,
+                    const CartesianTolerance& upper_tol);
 
   // Waypoint
   void setName(const std::string& name) override final;
@@ -72,17 +63,13 @@ public:
   Eigen::Isometry3d& getTransform() override final;
   const Eigen::Isometry3d& getTransform() const override final;
 
-  void setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol) override final;
-  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
-  void setUpperTolerance(const Eigen::MatrixBase<Derived>& upper_tol) = delete;
-  Eigen::Matrix<double, 6, 1>& getUpperTolerance() override final;
-  const Eigen::Matrix<double, 6, 1>& getUpperTolerance() const override final;
+  void setUpperTolerance(const CartesianTolerance& upper_tol) override final;
+  CartesianTolerance& getUpperTolerance() override final;
+  const CartesianTolerance& getUpperTolerance() const override final;
 
-  void setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol) override final;
-  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
-  void setLowerTolerance(const Eigen::MatrixBase<Derived>& lower_tol) = delete;
-  Eigen::Matrix<double, 6, 1>& getLowerTolerance() override final;
-  const Eigen::Matrix<double, 6, 1>& getLowerTolerance() const override final;
+  void setLowerTolerance(const CartesianTolerance& lower_tol) override final;
+  CartesianTolerance& getLowerTolerance() override final;
+  const CartesianTolerance& getLowerTolerance() const override final;
 
   void setSeed(const tesseract::common::JointState& seed) override final;
   tesseract::common::JointState& getSeed() override final;
@@ -97,10 +84,10 @@ private:
   Eigen::Isometry3d transform_{ Eigen::Isometry3d::Identity() };
   /** @brief Distance below waypoint that is allowed. First 3 elements are dx, dy, dz. The last 3 elements are angle
    * axis error allowed (Eigen::AngleAxisd.axis() * Eigen::AngleAxisd.angle()). All zero means not toleranced. */
-  Eigen::Matrix<double, 6, 1> lower_tolerance_{ Eigen::Matrix<double, 6, 1>::Zero() };
+  CartesianTolerance lower_tolerance_;
   /** @brief Distance above waypoint that is allowed. First 3 elements are dx, dy, dz. The last 3 elements are angle
    * axis error allowed (Eigen::AngleAxisd.axis() * Eigen::AngleAxisd.angle()). All zero means not toleranced. */
-  Eigen::Matrix<double, 6, 1> upper_tolerance_{ Eigen::Matrix<double, 6, 1>::Zero() };
+  CartesianTolerance upper_tolerance_;
 
   /**
    * @brief Seed associated with this Cartesian waypoint

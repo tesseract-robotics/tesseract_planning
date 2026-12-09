@@ -30,11 +30,12 @@ namespace tesseract::command_language
 /**
  * @brief Convert a Cartesian tolerance read from an archive to its fixed-size form
  * @details Archives store the tolerance as a dynamically sized vector. Archives written while the tolerance was an
- * Eigen::VectorXd hold size 0 for a waypoint without tolerance.
- * @param tolerance The tolerance as archived: size 0 (not toleranced) or 6
+ * Eigen::VectorXd hold size 0 for a waypoint without tolerance and may hold size 1, a single value the TrajOpt
+ * planners applied to all six components.
+ * @param tolerance The tolerance as archived: size 0 (not toleranced), 1 (one value for all six components) or 6
  * @param name The archive key it was read from, for the error message
- * @return All zeros for size 0, otherwise the six values
- * @throws InvalidCartesianToleranceSizeError if the size is neither 0 nor 6
+ * @return All zeros for size 0, the value repeated six times for size 1, otherwise the six values
+ * @throws InvalidCartesianToleranceSizeError if the size is not 0, 1 or 6
  */
 Eigen::Matrix<double, 6, 1> cartesianToleranceFromArchive(const Eigen::VectorXd& tolerance, const std::string& name);
 }  // namespace tesseract::command_language

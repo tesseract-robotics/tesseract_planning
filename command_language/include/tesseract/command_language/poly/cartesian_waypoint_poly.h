@@ -27,10 +27,10 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <string>
-#include <type_traits>
 #include <Eigen/Geometry>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <tesseract/command_language/cartesian_tolerance.h>
 #include <tesseract/command_language/poly/waypoint_poly.h>
 #include <tesseract/common/fwd.h>
 
@@ -103,16 +103,13 @@ public:
    * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param upper_tol The upper tolerance to assign
    */
-  virtual void setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol) = 0;
-  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
-  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
-  void setUpperTolerance(const Eigen::MatrixBase<Derived>& upper_tol) = delete;
+  virtual void setUpperTolerance(const CartesianTolerance& upper_tol) = 0;
   /**
    * @brief Get the upper tolerance
    * @return The upper tolerance, [x, y, z, rx, ry, rz]
    */
-  virtual Eigen::Matrix<double, 6, 1>& getUpperTolerance() = 0;
-  virtual const Eigen::Matrix<double, 6, 1>& getUpperTolerance() const = 0;
+  virtual CartesianTolerance& getUpperTolerance() = 0;
+  virtual const CartesianTolerance& getUpperTolerance() const = 0;
 
   /**
    * @brief Set the lower tolerance
@@ -120,16 +117,13 @@ public:
    * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param lower_tol The lower tolerance to assign
    */
-  virtual void setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol) = 0;
-  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
-  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
-  void setLowerTolerance(const Eigen::MatrixBase<Derived>& lower_tol) = delete;
+  virtual void setLowerTolerance(const CartesianTolerance& lower_tol) = 0;
   /**
    * @brief Get the lower tolerance
    * @return The lower tolerance, [x, y, z, rx, ry, rz]
    */
-  virtual Eigen::Matrix<double, 6, 1>& getLowerTolerance() = 0;
-  virtual const Eigen::Matrix<double, 6, 1>& getLowerTolerance() const = 0;
+  virtual CartesianTolerance& getLowerTolerance() = 0;
+  virtual const CartesianTolerance& getLowerTolerance() const = 0;
 
   /**
    * @brief Set the seed
@@ -220,16 +214,13 @@ public:
    * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param upper_tol The upper tolerance to assign
    */
-  void setUpperTolerance(const Eigen::Matrix<double, 6, 1>& upper_tol);
-  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
-  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
-  void setUpperTolerance(const Eigen::MatrixBase<Derived>& upper_tol) = delete;
+  void setUpperTolerance(const CartesianTolerance& upper_tol);
   /**
    * @brief Get the upper tolerance
    * @return The upper tolerance, [x, y, z, rx, ry, rz]
    */
-  Eigen::Matrix<double, 6, 1>& getUpperTolerance();
-  const Eigen::Matrix<double, 6, 1>& getUpperTolerance() const;
+  CartesianTolerance& getUpperTolerance();
+  const CartesianTolerance& getUpperTolerance() const;
 
   /**
    * @brief Set the lower tolerance
@@ -237,16 +228,13 @@ public:
    * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param lower_tol The lower tolerance to assign
    */
-  void setLowerTolerance(const Eigen::Matrix<double, 6, 1>& lower_tol);
-  /** @brief A dynamically sized vector is rejected at compile time: its size could only be checked at run time */
-  template <typename Derived, std::enable_if_t<Derived::SizeAtCompileTime == Eigen::Dynamic, int> = 0>
-  void setLowerTolerance(const Eigen::MatrixBase<Derived>& lower_tol) = delete;
+  void setLowerTolerance(const CartesianTolerance& lower_tol);
   /**
    * @brief Get the lower tolerance
    * @return The lower tolerance, [x, y, z, rx, ry, rz]
    */
-  Eigen::Matrix<double, 6, 1>& getLowerTolerance();
-  const Eigen::Matrix<double, 6, 1>& getLowerTolerance() const;
+  CartesianTolerance& getLowerTolerance();
+  const CartesianTolerance& getLowerTolerance() const;
 
   /**
    * @brief Set the seed

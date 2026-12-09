@@ -8,6 +8,10 @@ Eigen::Matrix<double, 6, 1> cartesianToleranceFromArchive(const Eigen::VectorXd&
   if (tolerance.size() == 0)
     return Eigen::Matrix<double, 6, 1>::Zero();
 
+  // Before the tolerance was fixed-size, the TrajOpt planners broadcast a single value to all six components
+  if (tolerance.size() == 1)
+    return Eigen::Matrix<double, 6, 1>::Constant(tolerance(0));
+
   if (tolerance.size() != 6)
     throw InvalidCartesianToleranceSizeError(name, tolerance.size());
 

@@ -859,9 +859,8 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCartToleranced)  // NO
 // would reject at plan time cannot be built in the first place: dynamically sized vectors do not compile.
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptCartesianToleranceWrongSize)  // NOLINT
 {
-  // A fixed-size vector of the wrong size (e.g. Eigen::Vector3d) also fails to compile, through Eigen's own size
-  // static assertion; that one fires inside the conversion and cannot be detected with is_constructible.
   static_assert(!std::is_constructible_v<CartesianWaypoint, Eigen::Isometry3d, Eigen::VectorXd, Eigen::VectorXd>);
+  static_assert(!std::is_constructible_v<CartesianWaypoint, Eigen::Isometry3d, Eigen::Vector3d, Eigen::Vector3d>);
   static_assert(std::is_constructible_v<CartesianWaypoint,
                                         Eigen::Isometry3d,
                                         Eigen::Matrix<double, 6, 1>,
@@ -871,6 +870,45 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptCartesianToleranceWrongSize)  // NOL
                           Eigen::Matrix<double, 6, 1>::Constant(-0.1),
                           Eigen::Matrix<double, 6, 1>::Constant(0.1) };
   EXPECT_TRUE(CartesianWaypointPoly(goal).isToleranced());
+}
+
+// The profile's tolerance override is still dynamically sized, so a wrong size there is caught when the TrajOpt
+// cartesian term is built: planning fails with an error instead of reading past the tolerance.
+TEST_F(TesseractPlanningTrajoptUnit, TrajoptCartesianToleranceOverrideWrongSize)  // NOLINT
+{
+  Eigen::VectorXd start_position(7);
+  start_position << 0, 0, 0, -1.57, 0, 0, 0;
+  const CartesianWaypoint goal{ Eigen::Isometry3d::Identity() * Eigen::Translation3d(-.20, .4, 0.2) *
+                                Eigen::Quaterniond(0, 0, 1.0, 0) };
+
+  auto joint_group = env_->getJointGroup(manip.manipulator);
+  CompositeInstruction program("TEST_PROFILE");
+  program.setManipulatorInfo(manip);
+  program.push_back(MoveInstruction(
+      JointWaypoint{ joint_group->getJointIds(), start_position }, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+  program.push_back(MoveInstruction(goal, MoveInstructionType::FREESPACE, "TEST_PROFILE"));
+
+  auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
+  move_profile->cartesian_cost_config.enabled = false;
+  move_profile->cartesian_constraint_config.enabled = true;
+  move_profile->cartesian_constraint_config.use_tolerance_override = true;
+  move_profile->cartesian_constraint_config.lower_tolerance = Eigen::VectorXd::Constant(3, -0.1);
+  move_profile->cartesian_constraint_config.upper_tolerance = Eigen::VectorXd::Constant(3, 0.1);
+
+  auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+  profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
+  profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", std::make_shared<TrajOptDefaultCompositeProfile>());
+  profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", std::make_shared<TrajOptOSQPSolverProfile>());
+
+  PlannerRequest request;
+  request.instructions = generateInterpolatedProgram(program, env_, 3.14, 1.0, 3.14, 10);
+  request.env = env_;
+  request.profiles = profiles;
+
+  TrajOptMotionPlanner planner(TRAJOPT_DEFAULT_NAMESPACE);
+  PlannerResponse response = planner.solve(request);
+  EXPECT_FALSE(response.successful);
+  EXPECT_NE(response.message.find("Expected 1 or 6"), std::string::npos) << response.message;
 }
 
 int main(int argc, char** argv)

@@ -53,6 +53,46 @@ struct AcceptsLowerTolerance<T, V, std::void_t<decltype(std::declval<T&>().setLo
 };
 
 /**
+ * @brief Detects whether &T::setUpperTolerance and &T::setLowerTolerance name a single member function, so that
+ * bindings (e.g. nanobind) can take their address without naming the parameter type
+ */
+template <typename T, typename = void>
+struct HasAddressableToleranceSetters : std::false_type
+{
+};
+template <typename T>
+struct HasAddressableToleranceSetters<T, std::void_t<decltype(&T::setUpperTolerance), decltype(&T::setLowerTolerance)>>
+  : std::bool_constant<std::is_member_function_pointer_v<decltype(&T::setUpperTolerance)> &&
+                       std::is_member_function_pointer_v<decltype(&T::setLowerTolerance)>>
+{
+};
+
+/** @brief Checks that T's tolerance setters accept V (an expression type) for both upper and lower */
+template <typename T, typename V>
+constexpr bool acceptsTolerance()
+{
+  return AcceptsUpperTolerance<T, V>::value && AcceptsLowerTolerance<T, V>::value;
+}
+
+/** @brief Checks that T's tolerance setters reject V (an expression type) for both upper and lower */
+template <typename T, typename V>
+constexpr bool rejectsTolerance()
+{
+  return !AcceptsUpperTolerance<T, V>::value && !AcceptsLowerTolerance<T, V>::value;
+}
+
+/**
+ * @brief Checks that V (an expression type) can be assigned through both of T's mutable tolerance getters, e.g.
+ * wp.getUpperTolerance() = v
+ */
+template <typename T, typename V>
+constexpr bool assignsTolerance()
+{
+  return std::is_assignable_v<decltype(std::declval<T&>().getUpperTolerance()), V> &&
+         std::is_assignable_v<decltype(std::declval<T&>().getLowerTolerance()), V>;
+}
+
+/**
  * @brief Compile-time checks that a Cartesian waypoint type stores [x, y, z, rx, ry, rz] tolerances as a fixed-size
  * 6-vector and rejects dynamically sized vectors, whose size could only be checked at run time
  */
@@ -60,10 +100,21 @@ template <typename T>
 constexpr void checkCartesianToleranceTypes()
 {
   using Tolerance = Eigen::Matrix<double, 6, 1>;
-  static_assert(std::is_same_v<decltype(std::declval<T&>().getUpperTolerance()), Tolerance&>);
-  static_assert(std::is_same_v<decltype(std::declval<const T&>().getUpperTolerance()), const Tolerance&>);
-  static_assert(std::is_same_v<decltype(std::declval<T&>().getLowerTolerance()), Tolerance&>);
-  static_assert(std::is_same_v<decltype(std::declval<const T&>().getLowerTolerance()), const Tolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<T&>().getUpperTolerance()), CartesianTolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<const T&>().getUpperTolerance()), const CartesianTolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<T&>().getLowerTolerance()), CartesianTolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<const T&>().getLowerTolerance()), const CartesianTolerance&>);
+
+  // Assigning through the mutable getters is checked at compile time like the setters
+  static_assert(assignsTolerance<T, const Tolerance&>());
+  static_assert(assignsTolerance<T, decltype(Tolerance::Constant(0.1))>());
+  static_assert(assignsTolerance<T, Eigen::Array<double, 6, 1>>());
+  static_assert(assignsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head<6>())>());
+  static_assert(!assignsTolerance<T, Eigen::VectorXd>());
+  static_assert(!assignsTolerance<T, decltype(Eigen::VectorXd::Constant(6, 0.1))>());
+  static_assert(!assignsTolerance<T, Eigen::ArrayXd>());
+  static_assert(!assignsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head(6))>());
+  static_assert(!assignsTolerance<T, Eigen::Vector3d>());
 
   static_assert(AcceptsUpperTolerance<T, const Tolerance&>::value);
   static_assert(AcceptsLowerTolerance<T, const Tolerance&>::value);
@@ -74,6 +125,30 @@ constexpr void checkCartesianToleranceTypes()
   static_assert(!AcceptsLowerTolerance<T, const Eigen::VectorXd&>::value);
   static_assert(!AcceptsUpperTolerance<T, decltype(Eigen::VectorXd::Constant(6, 0.1))>::value);
   static_assert(!AcceptsLowerTolerance<T, decltype(Eigen::VectorXd::Constant(6, -0.1))>::value);
+
+  // Fixed-size six-element expressions are accepted
+  static_assert(acceptsTolerance<T, Eigen::Map<Tolerance>>());
+  static_assert(acceptsTolerance<T, Eigen::Map<const Tolerance>>());
+  static_assert(acceptsTolerance<T, Eigen::Ref<const Tolerance>>());
+  static_assert(acceptsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head<6>())>());
+  static_assert(acceptsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().segment<6>(0))>());
+  static_assert(acceptsTolerance<T, decltype(-std::declval<const Tolerance&>())>());
+  static_assert(acceptsTolerance<T, Eigen::Array<double, 6, 1>>());
+  static_assert(acceptsTolerance<T, Eigen::Matrix<double, 1, 6>>());
+
+  // Every dynamically sized expression is rejected, arrays included, as is any other fixed size or scalar type
+  static_assert(rejectsTolerance<T, Eigen::ArrayXd>());
+  static_assert(rejectsTolerance<T, decltype(Eigen::ArrayXd::Constant(6, 0.1))>());
+  static_assert(rejectsTolerance<T, Eigen::RowVectorXd>());
+  static_assert(rejectsTolerance<T, Eigen::Map<Eigen::VectorXd>>());
+  static_assert(rejectsTolerance<T, Eigen::Ref<Eigen::VectorXd>>());
+  static_assert(rejectsTolerance<T, Eigen::Ref<const Eigen::VectorXd>>());
+  static_assert(rejectsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head(6))>());
+  static_assert(rejectsTolerance<T, Eigen::Vector3d>());
+  static_assert(rejectsTolerance<T, Eigen::Matrix<double, 2, 3>>());
+  static_assert(rejectsTolerance<T, Eigen::Matrix<float, 6, 1>>());
+
+  static_assert(HasAddressableToleranceSetters<T>::value);
 }
 
 template <typename T>
@@ -86,6 +161,9 @@ void runCartesianWaypointTest()
   static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::VectorXd, Eigen::VectorXd>);
   static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Tolerance, Eigen::VectorXd>);
   static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::VectorXd, Tolerance>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::ArrayXd, Eigen::ArrayXd>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::Vector3d, Eigen::Vector3d>);
+  static_assert(std::is_constructible_v<T, Eigen::Isometry3d, Eigen::Array<double, 6, 1>, Eigen::Array<double, 6, 1>>);
 
   runWaypointInterfaceTest(CartesianWaypointPoly(T()));
 
