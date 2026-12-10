@@ -50,6 +50,7 @@ bool RuckigTrajectorySmoothingCompositeProfile::operator==(const RuckigTrajector
       max_velocity_scaling_factor, rhs.max_velocity_scaling_factor, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(
       max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(max_jerk_scaling_factor, rhs.max_jerk_scaling_factor, max_diff);
   // Compared exactly, since a tolerance would make a small value equal to 0, which writes no samples
   equal &= (upsample_dt == rhs.upsample_dt);
   equal &= (override_limits == rhs.override_limits);
@@ -65,6 +66,39 @@ bool RuckigTrajectorySmoothingCompositeProfile::operator==(const RuckigTrajector
 }
 
 bool RuckigTrajectorySmoothingCompositeProfile::operator!=(const RuckigTrajectorySmoothingCompositeProfile& rhs) const
+{
+  return !operator==(rhs);
+}
+
+RuckigTrajectorySmoothingMoveProfile::RuckigTrajectorySmoothingMoveProfile()
+  : Profile(createKey<RuckigTrajectorySmoothingMoveProfile>())
+{
+}
+
+RuckigTrajectorySmoothingMoveProfile::RuckigTrajectorySmoothingMoveProfile(double max_velocity_scaling_factor,
+                                                                           double max_acceleration_scaling_factor,
+                                                                           double max_jerk_scaling_factor)
+  : Profile(createKey<RuckigTrajectorySmoothingMoveProfile>())
+  , max_velocity_scaling_factor(max_velocity_scaling_factor)
+  , max_acceleration_scaling_factor(max_acceleration_scaling_factor)
+  , max_jerk_scaling_factor(max_jerk_scaling_factor)
+{
+}
+
+bool RuckigTrajectorySmoothingMoveProfile::operator==(const RuckigTrajectorySmoothingMoveProfile& rhs) const
+{
+  static auto max_diff = static_cast<double>(std::numeric_limits<float>::epsilon());
+
+  bool equal = true;
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_velocity_scaling_factor, rhs.max_velocity_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(max_jerk_scaling_factor, rhs.max_jerk_scaling_factor, max_diff);
+  return equal;
+}
+
+bool RuckigTrajectorySmoothingMoveProfile::operator!=(const RuckigTrajectorySmoothingMoveProfile& rhs) const
 {
   return !operator==(rhs);
 }

@@ -123,6 +123,40 @@ std::string toString(ruckig::Result result)
   return "unknown";
 }
 
+/** @brief The factors the velocity, acceleration and jerk limits of one segment are scaled by */
+struct ScalingFactors
+{
+  double velocity;
+  double acceleration;
+  double jerk;
+};
+
+/**
+ * @brief Check that each factor is greater than 0 and at most 1, logging an error otherwise
+ * @param source Returns the description of where the factors come from, the subject of the error message. Called only
+ * on an error.
+ */
+template <typename Source>
+bool checkFactors(const ScalingFactors& factors, const Source& source)
+{
+  // The checks are written as negations, so that NaN fails them
+  for (const auto& [field, factor] :
+       { std::pair<const char*, double>{ "max_velocity_scaling_factor", factors.velocity },
+         std::pair<const char*, double>{ "max_acceleration_scaling_factor", factors.acceleration },
+         std::pair<const char*, double>{ "max_jerk_scaling_factor", factors.jerk } })
+  {
+    if (!(factor > 0) || !(factor <= 1))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: {} has {} {}, which must be greater than 0 and at most 1.",
+                          source(),
+                          field,
+                          factor);
+      return false;
+    }
+  }
+  return true;
+}
+
 /** @brief Instructions to insert before an instruction, by the address of that instruction */
 using Insertions = std::unordered_map<const tesseract::command_language::InstructionPoly*,
                                       std::vector<tesseract::command_language::InstructionPoly>>;
@@ -187,22 +221,11 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     return false;
   }
 
-  // The checks are written as negations, so that NaN fails them
-  if (!(ci_profile->max_velocity_scaling_factor > 0) || !(ci_profile->max_velocity_scaling_factor <= 1))
-  {
-    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_velocity_scaling_factor must be greater than 0 and at most 1, "
-                        "got {}.",
-                        ci_profile->max_velocity_scaling_factor);
+  const ScalingFactors composite_scaling{ ci_profile->max_velocity_scaling_factor,
+                                          ci_profile->max_acceleration_scaling_factor,
+                                          ci_profile->max_jerk_scaling_factor };
+  if (!checkFactors(composite_scaling, [] { return "composite profile"; }))
     return false;
-  }
-
-  if (!(ci_profile->max_acceleration_scaling_factor > 0) || !(ci_profile->max_acceleration_scaling_factor <= 1))
-  {
-    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_acceleration_scaling_factor must be greater than 0 and at most "
-                        "1, got {}.",
-                        ci_profile->max_acceleration_scaling_factor);
-    return false;
-  }
 
   // The check is written as a negation, so that NaN fails it
   if (!(ci_profile->upsample_dt >= 0) || !std::isfinite(ci_profile->upsample_dt))
@@ -212,6 +235,28 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     return false;
   }
   const bool write_samples = ci_profile->upsample_dt > 0;
+
+  // Entry i holds the factors of the segment into waypoint i + 1: those of the move profile its move selects, or the
+  // composite profile's where it selects none. The first move ends no segment, but its profile is validated too.
+  std::vector<ScalingFactors> segment_scaling(flattened.size() - 1, composite_scaling);
+  for (std::size_t i = 0; i < flattened.size(); ++i)
+  {
+    const std::string& profile_name =
+        flattened[i].get().as<tesseract::command_language::MoveInstructionPoly>().getProfile(name_);
+    const auto move_profile = profiles.getProfile<RuckigTrajectorySmoothingMoveProfile>(name_, profile_name);
+    if (!move_profile)
+      continue;
+
+    const ScalingFactors move_scaling{ move_profile->max_velocity_scaling_factor,
+                                       move_profile->max_acceleration_scaling_factor,
+                                       move_profile->max_jerk_scaling_factor };
+    if (!checkFactors(move_scaling,
+                      [&] { return "move profile '" + profile_name + "' of waypoint " + std::to_string(i); }))
+      return false;
+
+    if (i > 0)
+      segment_scaling[i - 1] = move_scaling;
+  }
 
   if (ci_profile->override_limits)
   {
@@ -397,17 +442,17 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   ruckig::Ruckig<ruckig::DynamicDOFs> otg{ dof };
   ruckig::Trajectory<ruckig::DynamicDOFs> ruckig_trajectory{ dof };
 
-  // Ruckig plans with the scaled velocity and acceleration limits. Jerk is never scaled.
-  const Eigen::VectorXd min_velocity = ci_profile->max_velocity_scaling_factor * velocity_limits.col(0);
-  const Eigen::VectorXd max_velocity = ci_profile->max_velocity_scaling_factor * velocity_limits.col(1);
-  const Eigen::VectorXd min_acceleration = ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(0);
-  const Eigen::VectorXd max_acceleration = ci_profile->max_acceleration_scaling_factor * acceleration_limits.col(1);
-  auto toVector = [](const Eigen::VectorXd& v) { return std::vector<double>(v.data(), v.data() + v.size()); };
-  ruckig_input.min_velocity = toVector(min_velocity);
-  ruckig_input.max_velocity = toVector(max_velocity);
-  ruckig_input.min_acceleration = toVector(min_acceleration);
-  ruckig_input.max_acceleration = toVector(max_acceleration);
-  ruckig_input.max_jerk = toVector(max_jerk);
+  // Ruckig plans each segment with the limits in use scaled by that segment's factors, which this loads into its input
+  auto& min_velocity = ruckig_input.min_velocity.emplace(dof);
+  auto& min_acceleration = ruckig_input.min_acceleration.emplace(dof);
+  auto loadLimits = [&](const ScalingFactors& scaling) {
+    Eigen::Map<Eigen::VectorXd>(min_velocity.data(), n_dof) = scaling.velocity * velocity_limits.col(0);
+    Eigen::Map<Eigen::VectorXd>(ruckig_input.max_velocity.data(), n_dof) = scaling.velocity * velocity_limits.col(1);
+    Eigen::Map<Eigen::VectorXd>(min_acceleration.data(), n_dof) = scaling.acceleration * acceleration_limits.col(0);
+    Eigen::Map<Eigen::VectorXd>(ruckig_input.max_acceleration.data(), n_dof) =
+        scaling.acceleration * acceleration_limits.col(1);
+    Eigen::Map<Eigen::VectorXd>(ruckig_input.max_jerk.data(), n_dof) = scaling.jerk * max_jerk;
+  };
 
   // The original states, one column per waypoint, clamped into the unscaled limits against rounding errors. A state
   // above a scaled limit is left for the stretch to scale down.
@@ -481,6 +526,7 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
         return false;
       }
 
+      loadLimits(segment_scaling[static_cast<std::size_t>(i)]);
       Eigen::Map<Eigen::VectorXd>(ruckig_input.current_position.data(), n_dof) = trajectory.getPosition(i);
       Eigen::Map<Eigen::VectorXd>(ruckig_input.current_velocity.data(), n_dof) = velocities.col(i) / start_factor;
       Eigen::Map<Eigen::VectorXd>(ruckig_input.current_acceleration.data(), n_dof) =
@@ -606,9 +652,12 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   Insertions inserted;
   if (write_samples)
   {
-    // Ruckig keeps the states within its precision of the limits. The clamp removes the rounding.
-    auto clamp = [n_dof](const std::vector<double>& v, const Eigen::VectorXd& lower, const Eigen::VectorXd& upper) {
-      return Eigen::VectorXd(Eigen::Map<const Eigen::VectorXd>(v.data(), n_dof).cwiseMin(upper).cwiseMax(lower));
+    // Ruckig keeps the states within its precision of the segment's limits. The clamp removes the rounding.
+    auto map = [n_dof](const std::vector<double>& v) { return Eigen::Map<const Eigen::VectorXd>(v.data(), n_dof); };
+    auto clamp = [&map](const std::vector<double>& v,
+                        const Eigen::Ref<const Eigen::VectorXd>& lower,
+                        const Eigen::Ref<const Eigen::VectorXd>& upper) {
+      return Eigen::VectorXd(map(v).cwiseMin(upper).cwiseMax(lower));
     };
     std::vector<double> sample_position(dof), sample_velocity(dof), sample_acceleration(dof);
     for (Eigen::Index i = 0; i < n - 1; ++i)
@@ -633,6 +682,9 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
         return false;
       }
 
+      // The clamp reads the limits the segment was planned with from Ruckig's input
+      loadLimits(segment_scaling[static_cast<std::size_t>(i)]);
+
       const ruckig::Trajectory<ruckig::DynamicDOFs>& segment = *checked[static_cast<std::size_t>(i)];
       const tesseract::command_language::InstructionPoly& next = flattened[static_cast<std::size_t>(i + 1)].get();
       const boost::uuids::uuid next_uuid = next.as<tesseract::command_language::MoveInstructionPoly>().getUUID();
@@ -650,8 +702,8 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
           move.setParentUUID(next_uuid);
         auto& swp = move.getWaypoint().as<tesseract::command_language::StateWaypointPoly>();
         swp.setPosition(clamp(sample_position, lower_position, upper_position));
-        swp.setVelocity(clamp(sample_velocity, min_velocity, max_velocity));
-        swp.setAcceleration(clamp(sample_acceleration, min_acceleration, max_acceleration));
+        swp.setVelocity(clamp(sample_velocity, map(min_velocity), map(ruckig_input.max_velocity)));
+        swp.setAcceleration(clamp(sample_acceleration, map(min_acceleration), map(ruckig_input.max_acceleration)));
         swp.setEffort(Eigen::VectorXd());
         swp.setTime(times(i) + offset);
         before_next.push_back(std::move(copy));
