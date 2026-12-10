@@ -92,6 +92,15 @@ protected:
 class Path
 {
 public:
+  /**
+   * @brief Build a path through the waypoints, blending each corner within max_deviation
+   * @details With max_deviation <= 0, the default included, the corners are left unblended, and a Trajectory along
+   * them reports velocity jumps that no finite acceleration can follow. TimeOptimalTrajectoryGeneration::compute
+   * rejects such a tolerance. A line or blend of zero length is left out.
+   * @throws std::invalid_argument with fewer than two waypoints, with a waypoint that is not finite or whose size
+   * differs from the first waypoint's, with waypoints that all coincide, with waypoints whose path length is not
+   * finite, or with a blend whose start or end is not finite
+   */
   Path(const std::list<Eigen::VectorXd>& path, double max_deviation = 0.0);
   ~Path() = default;
   Path(const Path& path);
@@ -132,9 +141,11 @@ public:
   /**
    * @brief Generates a time-optimal trajectory
    * @param path Path that will be parameterized
-   * @param max_velocity Maximum velocity per joint
-   * @param max_acceleration Maximum acceleration per joint
+   * @param max_velocity Maximum velocity per joint, one per path dimension
+   * @param max_acceleration Maximum acceleration per joint, one per path dimension
    * @param time_step Time step used when integrating forward and backward
+   * @details The trajectory is invalid if the time step is not positive, a limit's size is not the path's dimension,
+   * the path velocity stalls at zero with zero acceleration, or the duration is not finite
    * @bug A negative path velocity error will occur if the path contains points that are close to but not equal to the
    * start or end point. A workaround (implemented in TimeOptimalTrajectoryGeneration::computeTimesteps) is to append an
    * extra joint that increments such that no point is ever repeated. See
