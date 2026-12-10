@@ -1046,7 +1046,8 @@ double Trajectory::getMinMaxPathAcceleration(double path_position, double path_v
   double max_path_acceleration = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
-    if (!tesseract::common::almostEqualRelativeAndAbs(config_deriv[i], 0.0, std::numeric_limits<double>::epsilon()))
+    // !almostEqualRelativeAndAbs(c, 0.0, eps) for the finite c a tangent has
+    if (std::abs(config_deriv[i]) > std::numeric_limits<double>::epsilon())
     {
       max_path_acceleration =
           std::min(max_path_acceleration,
