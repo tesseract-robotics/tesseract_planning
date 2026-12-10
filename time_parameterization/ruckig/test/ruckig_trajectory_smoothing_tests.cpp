@@ -3,6 +3,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <tesseract/common/logging.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -98,9 +99,14 @@ Eigen::MatrixX2d velocityLimits()
   return limits;
 }
 
+MoveInstructionPoly& moveAt(CompositeInstruction& program, std::size_t i)
+{
+  return program.flatten(moveFilter)[i].get().as<MoveInstructionPoly>();
+}
+
 StateWaypointPoly& waypoint(CompositeInstruction& program, std::size_t i)
 {
-  return program.flatten(moveFilter)[i].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+  return moveAt(program, i).getWaypoint().as<StateWaypointPoly>();
 }
 
 double endTime(const CompositeInstruction& program)
@@ -156,21 +162,41 @@ private:
 
 std::vector<double> toVector(const Eigen::VectorXd& v) { return { v.data(), v.data() + v.size() }; }
 
+/** @brief The move profiles to register, by profile name */
+using MoveProfiles = std::map<std::string, RuckigTrajectorySmoothingMoveProfile::ConstPtr>;
+
+/** @brief The factors one segment's limits are scaled by */
+struct SegmentFactors
+{
+  double velocity;
+  double acceleration;
+  double jerk;
+};
+
+/** @brief The composite profile's factors */
+SegmentFactors compositeFactors(const RuckigTrajectorySmoothingCompositeProfile& profile)
+{
+  return { profile.max_velocity_scaling_factor,
+           profile.max_acceleration_scaling_factor,
+           profile.max_jerk_scaling_factor };
+}
+
 /**
  * @brief Ruckig's input from waypoint i to waypoint j of the states, in the time between them, within the profile's
- * scaled limits
+ * limits scaled by the factors
  */
 ruckig::InputParameter<ruckig::DynamicDOFs> ruckigInput(const InstructionsTrajectory& states,
                                                         Eigen::Index i,
                                                         Eigen::Index j,
-                                                        const RuckigTrajectorySmoothingCompositeProfile& profile)
+                                                        const RuckigTrajectorySmoothingCompositeProfile& profile,
+                                                        const SegmentFactors& factors)
 {
   ruckig::InputParameter<ruckig::DynamicDOFs> input(6);
-  input.min_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(0));
-  input.max_velocity = toVector(profile.max_velocity_scaling_factor * profile.velocity_limits.col(1));
-  input.min_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(0));
-  input.max_acceleration = toVector(profile.max_acceleration_scaling_factor * profile.acceleration_limits.col(1));
-  input.max_jerk = toVector((-profile.jerk_limits.col(0)).cwiseMin(profile.jerk_limits.col(1)));
+  input.min_velocity = toVector(factors.velocity * profile.velocity_limits.col(0));
+  input.max_velocity = toVector(factors.velocity * profile.velocity_limits.col(1));
+  input.min_acceleration = toVector(factors.acceleration * profile.acceleration_limits.col(0));
+  input.max_acceleration = toVector(factors.acceleration * profile.acceleration_limits.col(1));
+  input.max_jerk = toVector(factors.jerk * (-profile.jerk_limits.col(0)).cwiseMin(profile.jerk_limits.col(1)));
   input.current_position = toVector(states.getPosition(i));
   input.current_velocity = toVector(states.getVelocity(i));
   input.current_acceleration = toVector(states.getAcceleration(i));
@@ -183,20 +209,30 @@ ruckig::InputParameter<ruckig::DynamicDOFs> ruckigInput(const InstructionsTrajec
 
 /**
  * @brief Expect Ruckig to reach every waypoint's state from the previous one in exactly the time between them, within
- * the profile's scaled limits
+ * the profile's limits scaled by that segment's factors
  */
-void expectEverySegmentFits(CompositeInstruction program, const RuckigTrajectorySmoothingCompositeProfile& profile)
+void expectEverySegmentFits(CompositeInstruction program,
+                            const RuckigTrajectorySmoothingCompositeProfile& profile,
+                            const std::vector<SegmentFactors>& factors)
 {
   ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
   ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
   const InstructionsTrajectory states(program);
+  ASSERT_EQ(static_cast<Eigen::Index>(factors.size()), states.size() - 1);
   for (Eigen::Index i = 0; i + 1 < states.size(); ++i)
   {
-    const auto input = ruckigInput(states, i, i + 1, profile);
+    const auto input = ruckigInput(states, i, i + 1, profile, factors[static_cast<std::size_t>(i)]);
     EXPECT_TRUE(otg.validate_input<false>(input, true, true)) << "segment " << i;
     EXPECT_EQ(otg.calculate(input, trajectory), ruckig::Result::Working) << "segment " << i;
     EXPECT_LE(trajectory.get_duration(), *input.minimum_duration) << "segment " << i;
   }
+}
+
+/** @brief The composite profile's factors for every segment of the program */
+std::vector<SegmentFactors> compositeFactorsPerSegment(const CompositeInstruction& program,
+                                                       const RuckigTrajectorySmoothingCompositeProfile& profile)
+{
+  return std::vector<SegmentFactors>(program.flatten(moveFilter).size() - 1, compositeFactors(profile));
 }
 
 /**
@@ -210,7 +246,8 @@ ruckig::Trajectory<ruckig::DynamicDOFs> ruckigBetween(const InstructionsTrajecto
 {
   ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
   ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
-  EXPECT_EQ(otg.calculate(ruckigInput(states, i, j, profile), trajectory), ruckig::Result::Working);
+  EXPECT_EQ(otg.calculate(ruckigInput(states, i, j, profile, compositeFactors(profile)), trajectory),
+            ruckig::Result::Working);
   return trajectory;
 }
 
@@ -312,6 +349,18 @@ protected:
     return program;
   }
 
+  /**
+   * @brief joint_1 moves 0 -> 1 -> 2 rad at 0, 4 and 12 s, at rest at both ends, with 0.5 rad/s and 0.5 rad/s^2 at
+   * waypoint 1
+   */
+  CompositeInstruction createJunctionProgram() const
+  {
+    CompositeInstruction program = createRestProgram({ 0, 1, 2 }, { 0, 4, 12 });
+    waypoint(program, 1).setVelocity((Eigen::VectorXd(6) << 0.5, 0, 0, 0, 0, 0).finished());
+    waypoint(program, 1).setAcceleration((Eigen::VectorXd(6) << 0.5, 0, 0, 0, 0, 0).finished());
+    return program;
+  }
+
   /** @brief A profile overriding the limits with the ones the ISP pass used, and jerk limits of 1000 */
   static RuckigTrajectorySmoothingCompositeProfile::Ptr createProfile()
   {
@@ -323,29 +372,58 @@ protected:
     return profile;
   }
 
-  bool smooth(CompositeInstruction& program, const RuckigTrajectorySmoothingCompositeProfile::Ptr& profile) const
+  /** @brief Smooth the program with the composite profile and the move profiles, each registered under its name */
+  bool smooth(CompositeInstruction& program,
+              const RuckigTrajectorySmoothingCompositeProfile::Ptr& profile,
+              const MoveProfiles& move_profiles = {}) const
   {
     tesseract::common::ProfileDictionary profiles;
     profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile);
+    for (const auto& [profile_name, move_profile] : move_profiles)
+      profiles.addProfile(name_, profile_name, move_profile);
     return RuckigTrajectorySmoothing(name_).compute(program, *env_, profiles);
   }
 
   /** @brief Expect smoothing to fail, log every one of messages, and leave the program unchanged */
   void expectRejected(const CompositeInstruction& program,
                       const RuckigTrajectorySmoothingCompositeProfile::Ptr& profile,
-                      const std::vector<std::string>& messages) const
+                      const std::vector<std::string>& messages,
+                      const MoveProfiles& move_profiles = {}) const
   {
     CompositeInstruction smoothed = program;
     std::string log;
     {
       LogCapture capture;
-      EXPECT_FALSE(smooth(smoothed, profile));
+      EXPECT_FALSE(smooth(smoothed, profile, move_profiles));
       log = capture.str();
     }
     for (const auto& message : messages)
       EXPECT_NE(log.find(message), std::string::npos) << "'" << message << "' not in the log: " << log;
 
     expectSameStates(smoothed, program);
+  }
+
+  /**
+   * @brief The factors of each segment: those of the move profile that the profile name of the move it ends at selects,
+   * or the composite profile's where the move profiles hold none under that name
+   */
+  std::vector<SegmentFactors> factorsByEndMove(const CompositeInstruction& program,
+                                               const RuckigTrajectorySmoothingCompositeProfile& profile,
+                                               const MoveProfiles& move_profiles) const
+  {
+    const auto moves = program.flatten(moveFilter);
+    std::vector<SegmentFactors> factors;
+    for (std::size_t i = 1; i < moves.size(); ++i)
+    {
+      const auto found = move_profiles.find(moves[i].get().as<MoveInstructionPoly>().getProfile(name_));
+      if (found == move_profiles.end())
+        factors.push_back(compositeFactors(profile));
+      else
+        factors.push_back({ found->second->max_velocity_scaling_factor,
+                            found->second->max_acceleration_scaling_factor,
+                            found->second->max_jerk_scaling_factor });
+    }
+    return factors;
   }
 };
 
@@ -451,7 +529,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingSolve)  // NOLINT
 
   RuckigTrajectorySmoothing traj_smoothing(name_);
   EXPECT_TRUE(traj_smoothing.compute(program, *env_, profiles));
-  expectEverySegmentFits(program, *profile);
+  expectEverySegmentFits(program, *profile, compositeFactorsPerSegment(program, *profile));
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolve)  // NOLINT
@@ -509,7 +587,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, RuckigTrajectorySmoothingRepeatedPointSolv
   RuckigTrajectorySmoothing traj_smoothing(name_);
   EXPECT_EQ(traj_smoothing.getName(), name_);
   EXPECT_TRUE(traj_smoothing.compute(program, *env_, profiles));
-  expectEverySegmentFits(program, *profile);
+  expectEverySegmentFits(program, *profile, compositeFactorsPerSegment(program, *profile));
 
   // Error
   std::string empty_name;
@@ -828,7 +906,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, MatchesAnalyticDuration)  // NOLINT
   EXPECT_TRUE(smooth(program, profile));
   EXPECT_GE(endTime(program), optimal_duration);
   EXPECT_LE(endTime(program), profile->duration_extension_fraction * optimal_duration);
-  expectEverySegmentFits(program, *profile);
+  expectEverySegmentFits(program, *profile, compositeFactorsPerSegment(program, *profile));
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, TriesTheMaximumFactor)  // NOLINT
@@ -946,7 +1024,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, ScalesFirstWaypointIntoScaledLimits)  // N
   profile->max_velocity_scaling_factor = 0.25;
   EXPECT_TRUE(smooth(program, profile));
   EXPECT_LE(waypoint(program, 0).getVelocity()[0], 0.25 * 2.088);
-  expectEverySegmentFits(program, *profile);
+  expectEverySegmentFits(program, *profile, compositeFactorsPerSegment(program, *profile));
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentsWithZeroJerkJoint)  // NOLINT
@@ -969,7 +1047,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, StretchesSegmentsWithZeroJerkJoint)  // NO
   EXPECT_EQ(endTime(program), 6);
   for (std::size_t i = 0; i < 3; ++i)
     EXPECT_EQ(waypoint(program, i).getVelocity()[0], 0.125 / 4);
-  expectEverySegmentFits(program, *profile);
+  expectEverySegmentFits(program, *profile, compositeFactorsPerSegment(program, *profile));
 }
 
 TEST_F(RuckigTrajectorySmoothingUnit, WritesRuckigTrajectoryBetweenWaypoints)  // NOLINT
@@ -1263,6 +1341,642 @@ TEST_F(RuckigTrajectorySmoothingUnit, IgnoresPositionLimitsOfContinuousJoints)  
   profile->upsample_dt = 0.1;
   ASSERT_TRUE(smooth(program, profile));
   EXPECT_EQ(endTime(program), 10);
+}
+
+/** @brief A move profile with the velocity, acceleration and jerk factors */
+RuckigTrajectorySmoothingMoveProfile::ConstPtr moveProfile(double velocity, double acceleration, double jerk)
+{
+  return std::make_shared<RuckigTrajectorySmoothingMoveProfile>(velocity, acceleration, jerk);
+}
+
+/** @brief Give every move of the program the profile name */
+void setEveryProfile(CompositeInstruction& program, const std::string& profile_name)
+{
+  for (auto& instruction : program.flatten(moveFilter))
+    instruction.get().as<MoveInstructionPoly>().setProfile(profile_name);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, SerializesAndComparesMoveProfile)  // NOLINT
+{
+  auto move = std::make_shared<RuckigTrajectorySmoothingMoveProfile>(0.5, 0.25, 0.125);
+  tesseract::common::testSerializationDerivedClass<tesseract::common::Profile, RuckigTrajectorySmoothingMoveProfile>(
+      move, "RuckigTrajectorySmoothingMoveProfile");
+
+  EXPECT_TRUE(*move == RuckigTrajectorySmoothingMoveProfile(0.5, 0.25, 0.125));
+  for (const auto& changed : { RuckigTrajectorySmoothingMoveProfile(0.6, 0.25, 0.125),
+                               RuckigTrajectorySmoothingMoveProfile(0.5, 0.3, 0.125),
+                               RuckigTrajectorySmoothingMoveProfile(0.5, 0.25, 0.2) })
+  {
+    EXPECT_TRUE(*move != changed);
+    EXPECT_FALSE(*move == changed);
+  }
+
+  const RuckigTrajectorySmoothingMoveProfile defaults;
+  EXPECT_EQ(defaults.max_velocity_scaling_factor, 1);
+  EXPECT_EQ(defaults.max_acceleration_scaling_factor, 1);
+  EXPECT_EQ(defaults.max_jerk_scaling_factor, 1);
+
+  auto composite = createProfile();
+  EXPECT_EQ(composite->max_jerk_scaling_factor, 1);
+  composite->max_jerk_scaling_factor = 0.25;
+  // A file name of its own, since tests run in parallel and the others archive different composite profiles
+  tesseract::common::testSerializationDerivedClass<tesseract::common::Profile,
+                                                   RuckigTrajectorySmoothingCompositeProfile>(composite,
+                                                                                              "RuckigCompositeJerk");
+  EXPECT_TRUE(*composite != *createProfile());
+  EXPECT_FALSE(*composite == *createProfile());
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, RejectsInvalidMoveProfileFactors)  // NOLINT
+{
+  CompositeInstruction program = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(program, 2).setProfile("BAD");
+
+  // The first move ends no segment, but its profile is validated too
+  CompositeInstruction first = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(first, 0).setProfile("BAD");
+
+  const std::vector<std::pair<std::string, double RuckigTrajectorySmoothingMoveProfile::*>> fields{
+    { "max_velocity_scaling_factor", &RuckigTrajectorySmoothingMoveProfile::max_velocity_scaling_factor },
+    { "max_acceleration_scaling_factor", &RuckigTrajectorySmoothingMoveProfile::max_acceleration_scaling_factor },
+    { "max_jerk_scaling_factor", &RuckigTrajectorySmoothingMoveProfile::max_jerk_scaling_factor },
+  };
+  for (double factor : { 0.0, -0.5, 1.1, NaN })
+  {
+    for (const auto& [field, member] : fields)
+    {
+      auto bad = std::make_shared<RuckigTrajectorySmoothingMoveProfile>(1.0, 1.0, 1.0);
+      (*bad).*member = factor;
+      expectRejected(program, createProfile(), { "move profile 'BAD' of waypoint 2", field }, { { "BAD", bad } });
+      expectRejected(first, createProfile(), { "move profile 'BAD' of waypoint 0", field }, { { "BAD", bad } });
+    }
+
+    auto profile = createProfile();
+    profile->max_jerk_scaling_factor = factor;
+    expectRejected(program, profile, { "max_jerk_scaling_factor" });
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfileScalesTheSegmentIntoItsMove)  // NOLINT
+{
+  // joint_1 moves 0.5 rad from rest to rest in 2 s per segment, which needs about 1.41 s at the acceleration limit of
+  // 1, so both segments fit without a move profile
+  CompositeInstruction input = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(input, 2).setProfile("SLOW");
+  const auto profile = createProfile();
+
+  // At a quarter of the acceleration the segment into move 2 needs about 2.83 s: 1.1^4 is the first factor that fits.
+  // At a tenth of the velocity, 0.2088 rad/s, it needs about 2.60 s: 1.1^3 is the first factor that fits.
+  for (const auto& [slow, stretch] : { std::pair{ moveProfile(1, 0.25, 1), 1.1 * 1.1 * 1.1 * 1.1 },
+                                       std::pair{ moveProfile(0.1, 1, 1), 1.1 * 1.1 * 1.1 } })
+  {
+    const MoveProfiles move_profiles{ { "SLOW", slow } };
+    CompositeInstruction program = input;
+    ASSERT_TRUE(smooth(program, profile, move_profiles));
+    EXPECT_EQ(waypoint(program, 1).getTime(), 2);
+    EXPECT_NEAR(endTime(program), 2 + (2 * stretch), 1e-12);
+    expectEverySegmentFits(program, *profile, factorsByEndMove(program, *profile, move_profiles));
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfileScalesJerkLimits)  // NOLINT
+{
+  // At a jerk limit of 1, joint_1's 0.5 rad from rest to rest needs 4 * 0.25^(1/3) = 2.52 s, and at 0.125 it needs
+  // 4 * 2^(1/3) = 5.04 s, below the velocity and acceleration limits either way. Each segment has 4 s, so only the
+  // lower jerk stretches one: 1.1^3 is the first factor that fits.
+  CompositeInstruction input = createRestProgram({ 0, 0.5, 1 }, { 0, 4, 8 });
+  moveAt(input, 2).setProfile("SLOW");
+  const double stretched = 4 * 1.1 * 1.1 * 1.1;
+
+  auto profile = createProfile();
+  profile->jerk_limits = symmetricLimits(1);
+  const MoveProfiles move_profiles{ { "SLOW", moveProfile(1, 1, 0.125) } };
+  CompositeInstruction by_move = input;
+  ASSERT_TRUE(smooth(by_move, profile, move_profiles));
+  EXPECT_EQ(waypoint(by_move, 1).getTime(), 4);
+  EXPECT_NEAR(endTime(by_move), 4 + stretched, 1e-12);
+  expectEverySegmentFits(by_move, *profile, factorsByEndMove(by_move, *profile, move_profiles));
+
+  // The composite profile's factor scales every segment
+  auto composite = createProfile();
+  composite->jerk_limits = symmetricLimits(1);
+  composite->max_jerk_scaling_factor = 0.125;
+  CompositeInstruction by_composite = input;
+  ASSERT_TRUE(smooth(by_composite, composite));
+  EXPECT_NEAR(waypoint(by_composite, 1).getTime(), stretched, 1e-12);
+  EXPECT_NEAR(endTime(by_composite), 2 * stretched, 1e-12);
+  expectEverySegmentFits(by_composite, *composite, compositeFactorsPerSegment(by_composite, *composite));
+
+  // An infinite jerk limit stays infinite under either factor, so joint_2, which does not move, changes nothing
+  for (const auto& [scaled, moves, expected] :
+       { std::tuple{ profile, move_profiles, &by_move }, std::tuple{ composite, MoveProfiles{}, &by_composite } })
+  {
+    auto unlimited = std::make_shared<RuckigTrajectorySmoothingCompositeProfile>(*scaled);
+    unlimited->jerk_limits.row(1) << -INF, INF;
+    CompositeInstruction program = input;
+    ASSERT_TRUE(smooth(program, unlimited, moves));
+    expectSameStates(program, *expected);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfileJerkFactorReplacesTheComposites)  // NOLINT
+{
+  // The program of MoveProfileScalesJerkLimits, under the composite profile's jerk factor of 0.125
+  CompositeInstruction input = createRestProgram({ 0, 0.5, 1 }, { 0, 4, 8 });
+  moveAt(input, 2).setProfile("SLOW");
+  auto profile = createProfile();
+  profile->jerk_limits = symmetricLimits(1);
+  profile->max_jerk_scaling_factor = 0.125;
+  {
+    // A jerk factor of 1 gives the segment into move 2 the full jerk, at which it fits its 4 s
+    const MoveProfiles move_profiles{ { "SLOW", moveProfile(1, 1, 1) } };
+    CompositeInstruction program = input;
+    ASSERT_TRUE(smooth(program, profile, move_profiles));
+    EXPECT_NEAR(waypoint(program, 1).getTime(), 4 * 1.1 * 1.1 * 1.1, 1e-12);
+    EXPECT_EQ(endTime(program) - waypoint(program, 1).getTime(), 4);
+    expectEverySegmentFits(program, *profile, factorsByEndMove(program, *profile, move_profiles));
+  }
+  {
+    // A move profile with the composite profile's factors gives the program that no move profile gives
+    CompositeInstruction by_move = input;
+    ASSERT_TRUE(smooth(by_move, profile, { { "SLOW", moveProfile(1, 1, 0.125) } }));
+    CompositeInstruction by_composite = input;
+    ASSERT_TRUE(smooth(by_composite, profile));
+    expectSameStates(by_move, by_composite);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfileOfTheFirstMoveIsUnused)  // NOLINT
+{
+  // The first move ends no segment
+  const CompositeInstruction input = createTimedProgram();
+  CompositeInstruction expected = input;
+  ASSERT_TRUE(smooth(expected, createProfile()));
+
+  CompositeInstruction program = input;
+  moveAt(program, 0).setProfile("SLOW");
+  ASSERT_TRUE(smooth(program, createProfile(), { { "SLOW", moveProfile(0.1, 0.1, 0.1) } }));
+  expectSameStates(program, expected);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, UnusedMoveProfilesChangeNothing)  // NOLINT
+{
+  const CompositeInstruction input = createTimedProgram();
+  for (double upsample_dt : { 0.0, 0.05 })
+  {
+    auto profile = createProfile();
+    profile->upsample_dt = upsample_dt;
+    CompositeInstruction expected = input;
+    ASSERT_TRUE(smooth(expected, profile));
+
+    // Registered, but no move selects it
+    CompositeInstruction program = input;
+    ASSERT_TRUE(smooth(program, profile, { { "UNUSED", moveProfile(0.5, 0.5, 0.5) } }));
+    expectSameStates(program, expected);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, CompositeJerkFactorScalesTheJerkLimits)  // NOLINT
+{
+  const CompositeInstruction input = createTimedProgram();
+  for (double upsample_dt : { 0.0, 0.05 })
+  {
+    auto profile = createProfile();
+    profile->upsample_dt = upsample_dt;
+    CompositeInstruction expected = input;
+    ASSERT_TRUE(smooth(expected, profile));
+
+    // The composite profile's jerk factor scales the jerk limits in use and nothing else: half of doubled jerk limits
+    // gives the program that the limits themselves give
+    auto half_jerk = std::make_shared<RuckigTrajectorySmoothingCompositeProfile>(*profile);
+    half_jerk->jerk_limits = symmetricLimits(2000);
+    half_jerk->max_jerk_scaling_factor = 0.5;
+    CompositeInstruction half_jerk_program = input;
+    ASSERT_TRUE(smooth(half_jerk_program, half_jerk));
+    expectSameStates(half_jerk_program, expected);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfilesOnEveryMoveMatchTheComposite)  // NOLINT
+{
+  // Both runs scale the limits by the same factors, so they plan with the same limits to the last bit.
+  // The program's states reach the full limits, so both runs stretch it.
+  const CompositeInstruction input = createTimedProgram();
+  CompositeInstruction half_input = input;
+  setEveryProfile(half_input, "HALF");
+  for (double upsample_dt : { 0.0, 0.05 })
+  {
+    auto composite = createProfile();
+    composite->upsample_dt = upsample_dt;
+    composite->max_velocity_scaling_factor = 0.5;
+    composite->max_acceleration_scaling_factor = 0.25;
+    composite->max_jerk_scaling_factor = 0.5;
+    CompositeInstruction expected = input;
+    ASSERT_TRUE(smooth(expected, composite));
+    EXPECT_GT(endTime(expected), endTime(input));
+
+    auto profile = createProfile();
+    profile->upsample_dt = upsample_dt;
+    CompositeInstruction program = half_input;
+    ASSERT_TRUE(smooth(program, profile, { { "HALF", moveProfile(0.5, 0.25, 0.5) } }));
+    expectSameStates(program, expected);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfilesReplaceTheCompositeScaling)  // NOLINT
+{
+  const CompositeInstruction input = createTimedProgram();
+  CompositeInstruction expected = input;
+  ASSERT_TRUE(smooth(expected, createProfile()));
+
+  auto composite = createProfile();
+  composite->max_velocity_scaling_factor = 0.5;
+  composite->max_acceleration_scaling_factor = 0.25;
+  composite->max_jerk_scaling_factor = 0.5;
+  CompositeInstruction program = input;
+  setEveryProfile(program, "FULL");
+  ASSERT_TRUE(smooth(program, composite, { { "FULL", moveProfile(1, 1, 1) } }));
+  expectSameStates(program, expected);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ProfileOverridesSelectTheMoveProfile)  // NOLINT
+{
+  // The program of MoveProfileScalesTheSegmentIntoItsMove
+  const MoveProfiles move_profiles{ { "SLOW", moveProfile(1, 0.25, 1) } };
+  CompositeInstruction by_name = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(by_name, 2).setProfile("SLOW");
+  ASSERT_TRUE(smooth(by_name, createProfile(), move_profiles));
+
+  CompositeInstruction by_override = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(by_override, 2).setProfileOverrides({ { name_, "SLOW" } });
+  ASSERT_TRUE(smooth(by_override, createProfile(), move_profiles));
+  EXPECT_GT(endTime(by_override), 4);
+  expectSameStates(by_override, by_name);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, MoveProfileUnderDefaultAppliesToDefaultMoves)  // NOLINT
+{
+  // Profiles are looked up by type and name, so the composite profile and a move profile both registered under DEFAULT
+  // each apply: the move profile to every segment into a move whose profile name is DEFAULT, which a move has unless
+  // it is given another, and the composite profile's factors to the segments into moves whose profile name selects no
+  // move profile. joint_1 moves 0.5 rad from rest to rest in 2 s per segment.
+  CompositeInstruction program = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(program, 1).setProfile("OTHER");
+  ASSERT_EQ(moveAt(program, 2).getProfile(name_), DEFAULT_PROFILE_KEY);
+
+  // At a tenth of the velocity the segment into move 1 needs about 2.60 s: 1.1^3 is the first factor that fits. At the
+  // full velocity and a quarter of the acceleration the segment into move 2 needs about 2.83 s: 1.1^4 fits first.
+  auto profile = createProfile();
+  profile->max_velocity_scaling_factor = 0.1;
+  const MoveProfiles move_profiles{ { DEFAULT_PROFILE_KEY, moveProfile(1, 0.25, 1) } };
+  ASSERT_TRUE(smooth(program, profile, move_profiles));
+  const double first = 2 * 1.1 * 1.1 * 1.1;
+  EXPECT_NEAR(waypoint(program, 1).getTime(), first, 1e-12);
+  EXPECT_NEAR(endTime(program), first + (2 * 1.1 * 1.1 * 1.1 * 1.1), 1e-12);
+  expectEverySegmentFits(program, *profile, factorsByEndMove(program, *profile, move_profiles));
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, LooksUpMoveProfilesInNestedComposites)  // NOLINT
+{
+  const MoveProfiles move_profiles{ { "SLOW", moveProfile(1, 0.25, 1) } };
+  CompositeInstruction flat = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  moveAt(flat, 2).setProfile("SLOW");
+
+  // A holds move 0, move 1 and a wait, B holds move 2
+  const auto moves = flat.flatten(moveFilter);
+  CompositeInstruction a;
+  a.push_back(moves[0].get());
+  a.push_back(moves[1].get());
+  a.push_back(WaitInstruction(1.0));
+  CompositeInstruction b;
+  b.push_back(moves[2].get());
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip_);
+  program.push_back(a);
+  program.push_back(b);
+
+  ASSERT_TRUE(smooth(program, createProfile(), move_profiles));
+  EXPECT_NEAR(waypoint(program, 2).getTime(), 2 + (2 * 1.1 * 1.1 * 1.1 * 1.1), 1e-12);
+
+  ASSERT_TRUE(smooth(flat, createProfile(), move_profiles));
+  expectSameStates(program, flat);
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, ChecksWaypointStatesAgainstBothSegments)  // NOLINT
+{
+  // Waypoint 1's acceleration is as a timing stage writes the fast segment's acceleration on the last waypoint of a
+  // slow one. Segment 1 is long enough that only its start state, not its duration, can make it fail at 0.25 rad/s^2.
+  const CompositeInstruction input = createJunctionProgram();
+  const auto profile = createProfile();
+  {
+    // Within the full limits nothing is stretched
+    CompositeInstruction program = input;
+    ASSERT_TRUE(smooth(program, profile));
+    EXPECT_EQ(waypoint(program, 1).getTime(), 4);
+    EXPECT_EQ(endTime(program), 12);
+  }
+
+  // Slow into fast, slow_move 1: waypoint 1 ends the slow segment 0. Fast into slow, slow_move 2: it starts the slow
+  // segment 1. Either way it is beyond the slow limit until 0.5 / f^2 <= 0.25, first at f = 1.1^4, which stretches the
+  // slow segment. The fast segment keeps its duration.
+  const MoveProfiles move_profiles{ { "SLOW", moveProfile(1, 0.25, 1) } };
+  const double f = 1.1 * 1.1 * 1.1 * 1.1;
+  for (const auto& [slow_move, stretch_0, stretch_1] :
+       { std::tuple{ std::size_t{ 1 }, f, 1.0 }, std::tuple{ std::size_t{ 2 }, 1.0, f } })
+  {
+    CompositeInstruction program = input;
+    moveAt(program, slow_move).setProfile("SLOW");
+    ASSERT_TRUE(smooth(program, profile, move_profiles));
+    EXPECT_NEAR(waypoint(program, 1).getTime(), 4 * stretch_0, 1e-12) << "slow move " << slow_move;
+    EXPECT_NEAR(waypoint(program, 1).getAcceleration()[0], 0.5 / std::pow(1.1, 8), 1e-12) << "slow move " << slow_move;
+    EXPECT_LE(std::abs(waypoint(program, 1).getAcceleration()[0]), 0.25) << "slow move " << slow_move;
+    EXPECT_NEAR(endTime(program) - waypoint(program, 1).getTime(), 8 * stretch_1, 1e-12) << "slow move " << slow_move;
+    expectEverySegmentFits(program, *profile, factorsByEndMove(program, *profile, move_profiles));
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, WritesSamplesWithinTheirSegmentsLimits)  // NOLINT
+{
+  // Ruckig's fixed-duration profile accelerates at its limit, coasts and brakes at its limit, so each segment's samples
+  // reach its own acceleration limit. joint_1 moves 0.5 rad from rest to rest in 2 s per segment.
+  const CompositeInstruction input = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  const boost::uuids::uuid kept_1 = input.flatten(moveFilter)[1].get().as<MoveInstructionPoly>().getUUID();
+  const boost::uuids::uuid kept_2 = input.flatten(moveFilter)[2].get().as<MoveInstructionPoly>().getUUID();
+
+  // The index of the move with the uuid, and the largest |acceleration| of joint_1 strictly between two indices
+  auto indexOf = [](const CompositeInstruction& program, const boost::uuids::uuid& uuid) {
+    const auto moves = program.flatten(moveFilter);
+    for (std::size_t k = 0; k < moves.size(); ++k)
+    {
+      if (moves[k].get().as<MoveInstructionPoly>().getUUID() == uuid)
+        return k;
+    }
+    return moves.size();
+  };
+  auto maxAcceleration = [](CompositeInstruction& program, std::size_t begin, std::size_t end) {
+    double max{ 0 };
+    for (std::size_t k = begin + 1; k < end; ++k)
+      max = std::max(max, std::abs(waypoint(program, k).getAcceleration()[0]));
+    return max;
+  };
+
+  {
+    // The segment into the slow move 2 is stretched by 1.1^4, the first factor that fits a quarter of the
+    // acceleration, and its samples stay within its limits
+    CompositeInstruction program = input;
+    moveAt(program, 2).setProfile("SLOW");
+    auto profile = createProfile();
+    profile->upsample_dt = 0.25;
+    ASSERT_TRUE(smooth(program, profile, { { "SLOW", moveProfile(1, 0.25, 1) } }));
+    const std::size_t one = indexOf(program, kept_1);
+    const std::size_t two = indexOf(program, kept_2);
+    ASSERT_EQ(two + 1, program.flatten(moveFilter).size());
+    ASSERT_GT(one, 1);
+    ASSERT_GT(two, one + 1);
+    EXPECT_EQ(waypoint(program, one).getTime(), 2);
+    EXPECT_NEAR(waypoint(program, two).getTime(), 2 + (2 * 1.1 * 1.1 * 1.1 * 1.1), 1e-12);
+    EXPECT_GT(maxAcceleration(program, 0, one), 0.9);
+    const double slow = maxAcceleration(program, one, two);
+    EXPECT_GT(slow, 0.2);
+    EXPECT_LE(slow, 0.25);
+
+    // Every sample of segment 1 is a copy of move 2 on Ruckig's trajectory between the kept waypoints at the slow
+    // limits
+    const InstructionsTrajectory states(program);
+    ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
+    ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
+    ASSERT_EQ(otg.calculate(
+                  ruckigInput(
+                      states, static_cast<Eigen::Index>(one), static_cast<Eigen::Index>(two), *profile, { 1, 0.25, 1 }),
+                  trajectory),
+              ruckig::Result::Working);
+    const double start = waypoint(program, one).getTime();
+    std::vector<double> position(6), velocity(6), acceleration(6);
+    for (std::size_t k = one + 1; k < two; ++k)
+    {
+      EXPECT_EQ(moveAt(program, k).getProfile(), "SLOW") << "waypoint " << k;
+      trajectory.at_time(waypoint(program, k).getTime() - start, position, velocity, acceleration);
+      for (std::size_t j = 0; j < 6; ++j)
+      {
+        const auto joint = static_cast<Eigen::Index>(j);
+        EXPECT_NEAR(waypoint(program, k).getPosition()[joint], position[j], 1e-12) << "waypoint " << k;
+        EXPECT_NEAR(waypoint(program, k).getVelocity()[joint], velocity[j], 1e-12) << "waypoint " << k;
+        EXPECT_NEAR(waypoint(program, k).getAcceleration()[joint], acceleration[j], 1e-12) << "waypoint " << k;
+      }
+    }
+  }
+  {
+    // Under the composite profile's quarter acceleration, the samples of the segment into the fast move 1 reach the
+    // full limit, beyond the composite profile's
+    CompositeInstruction program = input;
+    moveAt(program, 1).setProfile("FAST");
+    auto profile = createProfile();
+    profile->max_acceleration_scaling_factor = 0.25;
+    profile->upsample_dt = 0.25;
+    ASSERT_TRUE(smooth(program, profile, { { "FAST", moveProfile(1, 1, 1) } }));
+    const std::size_t one = indexOf(program, kept_1);
+    const std::size_t two = indexOf(program, kept_2);
+    ASSERT_GT(one, 1);
+    EXPECT_GT(maxAcceleration(program, 0, one), 0.9);
+    EXPECT_LE(maxAcceleration(program, one, two), 0.25);
+  }
+  {
+    // Timed at its time-optimal duration within the limits of the slow move 1, below the composite profile's, the
+    // segment cruises at the slow velocity limit. The written samples stay within the slow limits. This checks the
+    // clamp's bound only where Ruckig's cruise velocity rounds above that limit, as it does on some toolchains;
+    // where it lands on the limit, the case holds without the clamp.
+    const SegmentFactors slow{ 0.1, 0.25, 1 };
+    auto profile = createProfile();
+    CompositeInstruction unit = createRestProgram({ 0, 0.5 }, { 0, 1 });
+    auto fastest_input = ruckigInput(InstructionsTrajectory(unit), 0, 1, *profile, slow);
+    fastest_input.minimum_duration = std::nullopt;
+    ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
+    ruckig::Trajectory<ruckig::DynamicDOFs> fastest(6);
+    ASSERT_EQ(otg.calculate(fastest_input, fastest), ruckig::Result::Working);
+
+    CompositeInstruction program = createRestProgram({ 0, 0.5 }, { 0, fastest.get_duration() });
+    moveAt(program, 1).setProfile("SLOW");
+    profile->upsample_dt = 0.25;
+    ASSERT_TRUE(smooth(program, profile, { { "SLOW", moveProfile(slow.velocity, slow.acceleration, slow.jerk) } }));
+    EXPECT_EQ(endTime(program), fastest.get_duration());
+    const std::size_t last = program.flatten(moveFilter).size() - 1;
+    ASSERT_GT(last, 1);
+    const double max_velocity = slow.velocity * velocityLimits()(0, 1);
+    double cruise{ 0 };
+    for (std::size_t k = 1; k < last; ++k)
+    {
+      cruise = std::max(cruise, std::abs(waypoint(program, k).getVelocity()[0]));
+      EXPECT_LE(std::abs(waypoint(program, k).getVelocity()[0]), max_velocity) << "waypoint " << k;
+    }
+    EXPECT_NEAR(cruise, max_velocity, 1e-12);
+    EXPECT_LE(maxAcceleration(program, 0, last), slow.acceleration);
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, FailsWhenTheCapCannotReachTheMoveLimits)  // NOLINT
+{
+  // Waypoint 1 starts the segment into move 2 at 0.5 rad/s, beyond a tenth of joint_1's velocity limit, 0.2088 rad/s,
+  // until it is scaled by a factor of at least 2.39
+  CompositeInstruction program = createRestProgram({ 0, 0.5, 1 }, { 0, 2, 4 });
+  waypoint(program, 1).setVelocity((Eigen::VectorXd(6) << 0.5, 0, 0, 0, 0, 0).finished());
+  moveAt(program, 2).setProfile("SLOW");
+  const MoveProfiles move_profiles{ { "SLOW", moveProfile(0.1, 1, 1) } };
+
+  auto profile = createProfile();
+  profile->max_duration_extension_factor = 2;
+  expectRejected(program,
+                 profile,
+                 { "segment from waypoint 1 to 2", "at the maximum duration extension factor 2" },
+                 move_profiles);
+
+  // The default cap of 10 reaches it
+  CompositeInstruction smoothed = program;
+  EXPECT_TRUE(smooth(smoothed, createProfile(), move_profiles));
+}
+
+/**
+ * @brief The largest |velocity| and |acceleration| of one degree of freedom's Ruckig profile, exactly: at both ends of
+ * every phase of its brake, accel and main profiles, and where a phase's acceleration crosses zero
+ */
+std::pair<double, double> velocityAndAccelerationExtrema(const ruckig::Profile& profile)
+{
+  double velocity{ 0 };
+  double acceleration{ 0 };
+  auto update = [&](double v, double a) {
+    velocity = std::max(velocity, std::abs(v));
+    acceleration = std::max(acceleration, std::abs(a));
+  };
+  auto phase = [&](double t, double v, double a, double j) {
+    update(v, a);
+    update(v + (a * t) + (0.5 * j * t * t), a + (j * t));
+    if (j != 0)
+    {
+      const double tau = -a / j;
+      if (tau > 0 && tau < t)
+        update(v + (a * tau) + (0.5 * j * tau * tau), 0);
+    }
+  };
+  for (const ruckig::BrakeProfile* part : { &profile.brake, &profile.accel })
+  {
+    if (part->duration > 0)
+    {
+      for (std::size_t k = 0; k < 2; ++k)
+      {
+        if (part->t[k] > 0)
+          phase(part->t[k], part->v[k], part->a[k], part->j[k]);
+      }
+    }
+  }
+  for (std::size_t k = 0; k < 7; ++k)
+    phase(profile.t[k], profile.v[k], profile.a[k], profile.j[k]);
+  update(profile.v[7], profile.a[7]);
+  return { velocity, acceleration };
+}
+
+/** @brief The bound on joint j's |value| that its limits scaled by the factor give, as compute scales them */
+double scaledLimit(const Eigen::MatrixX2d& limits, double factor, Eigen::Index j)
+{
+  return std::min(-(factor * limits(j, 0)), factor * limits(j, 1));
+}
+
+/**
+ * @brief Expect every segment to fit, as expectEverySegmentFits does, and the exact velocity and acceleration extrema
+ * of each segment's Ruckig trajectory to lie within that segment's limits scaled by its factors.
+ * @details Ruckig's acceptance of a trajectory does not bound its extrema: it holds the phase boundaries within 1e-12
+ * of its limits and does not check the velocity of the first two phases, so only the extrema taken here pin the
+ * limits. The final state may differ from the target's, which lies within the limits, by Ruckig's v_precision and
+ * a_precision, so an extremum may exceed its limit by those.
+ */
+void expectWithinOwnLimits(const CompositeInstruction& program,
+                           const RuckigTrajectorySmoothingCompositeProfile& profile,
+                           const std::vector<SegmentFactors>& factors)
+{
+  ASSERT_NO_FATAL_FAILURE(expectEverySegmentFits(program, profile, factors));
+
+  // Ruckig's private Profile::v_precision and Profile::a_precision
+  constexpr double velocity_precision{ 1e-8 };
+  constexpr double acceleration_precision{ 1e-10 };
+  CompositeInstruction copy = program;
+  const InstructionsTrajectory states(copy);
+  ruckig::Ruckig<ruckig::DynamicDOFs> otg(6);
+  ruckig::Trajectory<ruckig::DynamicDOFs> trajectory(6);
+  for (Eigen::Index i = 0; i + 1 < states.size(); ++i)
+  {
+    // A segment Ruckig cannot plan has failed expectEverySegmentFits
+    const SegmentFactors& f = factors[static_cast<std::size_t>(i)];
+    if (otg.calculate(ruckigInput(states, i, i + 1, profile, f), trajectory) != ruckig::Result::Working)
+      continue;
+
+    const auto profiles = trajectory.get_profiles();
+    for (std::size_t j = 0; j < 6; ++j)
+    {
+      const auto joint = static_cast<Eigen::Index>(j);
+      const auto [velocity, acceleration] = velocityAndAccelerationExtrema(profiles[0][j]);
+      EXPECT_LE(velocity, scaledLimit(profile.velocity_limits, f.velocity, joint) + velocity_precision)
+          << "segment " << i << ", joint " << j;
+      EXPECT_LE(acceleration, scaledLimit(profile.acceleration_limits, f.acceleration, joint) + acceleration_precision)
+          << "segment " << i << ", joint " << j;
+    }
+  }
+}
+
+TEST_F(RuckigTrajectorySmoothingUnit, KeepsEverySegmentWithinItsOwnLimits)  // NOLINT
+{
+  // ISP times joint_1 at its full limits. The segments into moves 4 to 6 are slow and the one into move 7 is in
+  // between, so consecutive segments have different factors and the slow ones start and end beyond their limits.
+  CompositeInstruction input = createTimedProgram();
+  for (std::size_t i = 4; i < 7; ++i)
+    moveAt(input, i).setProfile("SLOW");
+  moveAt(input, 7).setProfile("MID");
+  const MoveProfiles move_profiles{ { "SLOW", moveProfile(0.3, 0.3, 1) }, { "MID", moveProfile(0.7, 0.5, 0.5) } };
+  {
+    CompositeInstruction program = input;
+    const auto profile = createProfile();
+    ASSERT_TRUE(smooth(program, profile, move_profiles));
+    expectWithinOwnLimits(program, *profile, factorsByEndMove(program, *profile, move_profiles));
+  }
+  {
+    // Every waypoint, sample or kept, lies within the limits of the segments on both of its sides. A sample's two
+    // sides belong to the segment it was taken from.
+    CompositeInstruction program = input;
+    auto profile = createProfile();
+    profile->upsample_dt = 0.05;
+    ASSERT_TRUE(smooth(program, profile, move_profiles));
+    const std::size_t size = program.flatten(moveFilter).size();
+    ASSERT_GT(size, input.flatten(moveFilter).size());
+    const auto factors = factorsByEndMove(program, *profile, move_profiles);
+    auto expectWithinSegment = [&](std::size_t k, std::size_t segment) {
+      const SegmentFactors& f = factors[segment];
+      for (Eigen::Index j = 0; j < 6; ++j)
+      {
+        EXPECT_LE(std::abs(waypoint(program, k).getVelocity()[j]), scaledLimit(profile->velocity_limits, f.velocity, j))
+            << "waypoint " << k << ", segment " << segment << ", joint " << j;
+        EXPECT_LE(std::abs(waypoint(program, k).getAcceleration()[j]),
+                  scaledLimit(profile->acceleration_limits, f.acceleration, j))
+            << "waypoint " << k << ", segment " << segment << ", joint " << j;
+      }
+    };
+    for (std::size_t k = 0; k < size; ++k)
+    {
+      // Waypoint k ends segment k - 1 and starts segment k
+      if (k > 0)
+        expectWithinSegment(k, k - 1);
+      if (k < factors.size())
+        expectWithinSegment(k, k);
+    }
+  }
+
+  // The program of ChecksWaypointStatesAgainstBothSegments, slow into fast and fast into slow
+  const CompositeInstruction junction = createJunctionProgram();
+  const MoveProfiles slow{ { "SLOW", moveProfile(1, 0.25, 1) } };
+  for (std::size_t slow_move = 1; slow_move < 3; ++slow_move)
+  {
+    CompositeInstruction program = junction;
+    moveAt(program, slow_move).setProfile("SLOW");
+    const auto profile = createProfile();
+    ASSERT_TRUE(smooth(program, profile, slow));
+    expectWithinOwnLimits(program, *profile, factorsByEndMove(program, *profile, slow));
+  }
 }
 
 int main(int argc, char** argv)
