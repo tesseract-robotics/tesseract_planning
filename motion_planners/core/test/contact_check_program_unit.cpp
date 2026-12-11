@@ -2,7 +2,10 @@
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <Eigen/Geometry>
+#include <algorithm>
 #include <filesystem>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
@@ -10,6 +13,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/resource_locator.h>
 #include <tesseract/common/types.h>
 #include <tesseract/common/utils.h>
+#include <tesseract/common/collision_margin_data.h>
 #include <tesseract/collision/types.h>
 #include <tesseract/collision/continuous_contact_manager.h>
 #include <tesseract/collision/discrete_contact_manager.h>
@@ -190,6 +194,28 @@ public:
     }
     return program;
   }
+
+  /** @brief A program of states at the given joint_a1 values, the other joints as in discreteCollidingProgram */
+  CompositeInstruction a1Program(const std::vector<double>& a1_values) const
+  {
+    CompositeInstruction program;
+    for (const double a1 : a1_values)
+    {
+      Eigen::VectorXd position(7);
+      position << a1, 0.2762, 0.0, -1.3348, 0.0, 1.4959, 0.0;
+      program.push_back(
+          MoveInstructionPoly(MoveInstruction(StateWaypoint(joint_ids, position), MoveInstructionType::FREESPACE)));
+    }
+    return program;
+  }
+
+  /**
+   * @brief A program that alternates between states clear of the sphere and states inside it
+   *
+   * A single state contacts the sphere for a joint_a1 value in [-0.33, 0.33], so the states at -0.8 and 0.8 are
+   * clear and the states at 0 collide: the invalid states are 1 and 3.
+   */
+  CompositeInstruction alternatingProgram() const { return a1Program({ -0.8, 0.0, 0.8, 0.0, -0.8 }); }
 };
 
 // A subdivided segment ends at its last cast, so a contact there is at cc_time 1 and must be
@@ -411,6 +437,134 @@ TEST_F(ContactCheckProgramTest, LvsDiscreteWalkEndStateIsTime1)  // NOLINT
   EXPECT_GT(counts.time1, 0) << "The walk reaches the program's final state on the last segment. Types seen: "
                              << counts.str();
   EXPECT_GT(counts.time0, 0) << "Types seen: " << counts.str();
+}
+
+// Every invalid state is reported, in order, not only the first
+TEST_F(ContactCheckProgramTest, InvalidStepIndicesAreComplete)  // NOLINT
+{
+  const auto state_solver = env->getStateSolver();
+  const auto manager = env->getDiscreteContactManager();
+  manager->setActiveCollisionObjects(env->getJointGroup("manipulator")->getActiveLinkIds());
+
+  CollisionCheckConfig config;
+  config.type = CollisionEvaluatorType::DISCRETE;
+  config.check_program_mode = CollisionCheckProgramType::ALL;
+
+  const std::vector<std::size_t> all_invalid{ 1, 3 };
+  for (const auto exit_condition : { CollisionCheckExitType::ONE_PER_STEP, CollisionCheckExitType::ALL })
+  {
+    config.exit_condition = exit_condition;
+    std::vector<ContactResultMap> contacts;
+    const ContactTrajectoryResults results = tesseract::motion_planners::contactCheckProgram(
+        contacts, *manager, *state_solver, alternatingProgram(), config);
+    EXPECT_TRUE(results);
+    EXPECT_EQ(tesseract::motion_planners::getInvalidStepIndices(results), all_invalid);
+  }
+
+  // FIRST stops at the first invalid state, so it alone is reported
+  config.exit_condition = CollisionCheckExitType::FIRST;
+  std::vector<ContactResultMap> contacts;
+  const ContactTrajectoryResults results =
+      tesseract::motion_planners::contactCheckProgram(contacts, *manager, *state_solver, alternatingProgram(), config);
+  EXPECT_EQ(tesseract::motion_planners::getInvalidStepIndices(results), std::vector<std::size_t>{ 1 });
+
+  // A valid trajectory has no invalid indices
+  config.exit_condition = CollisionCheckExitType::ONE_PER_STEP;
+  const ContactTrajectoryResults valid_results = tesseract::motion_planners::contactCheckProgram(
+      contacts, *manager, *state_solver, a1Program({ -0.8, 0.8 }), config);
+  EXPECT_FALSE(valid_results);
+  EXPECT_TRUE(tesseract::motion_planners::getInvalidStepIndices(valid_results).empty());
+}
+
+// For a longest valid segment check the index is the segment's; all colliding segments are reported
+TEST_F(ContactCheckProgramTest, LvsInvalidStepIndicesAreComplete)  // NOLINT
+{
+  const auto state_solver = env->getStateSolver();
+  const auto manager = env->getDiscreteContactManager();
+  manager->setActiveCollisionObjects(env->getJointGroup("manipulator")->getActiveLinkIds());
+
+  CollisionCheckConfig config;
+  config.type = CollisionEvaluatorType::LVS_DISCRETE;
+  config.longest_valid_segment_length = 0.05;
+  config.check_program_mode = CollisionCheckProgramType::ALL;
+  config.exit_condition = CollisionCheckExitType::ONE_PER_STEP;
+
+  // Segments 0 and 2 cross the sphere, segment 1 stays clear of it on the far side
+  std::vector<ContactResultMap> contacts;
+  const ContactTrajectoryResults results = tesseract::motion_planners::contactCheckProgram(
+      contacts, *manager, *state_solver, a1Program({ -0.8, 0.8, 1.2, -0.8 }), config);
+  EXPECT_EQ(tesseract::motion_planners::getInvalidStepIndices(results), (std::vector<std::size_t>{ 0, 2 }));
+}
+
+// Relaxation lowers every positive margin by the relaxation, never below zero, and leaves the others alone
+TEST(ContactCheckProgramMarginRelaxation, RelaxCollisionMarginData)  // NOLINT
+{
+  using tesseract::common::CollisionMarginData;
+  using tesseract::common::CollisionMarginPairData;
+  using tesseract::common::PairsCollisionMarginData;
+
+  PairsCollisionMarginData pairs;
+  pairs[tesseract::common::LinkIdPair(tesseract::common::LinkId("a"), tesseract::common::LinkId("b"))] = 0.01;
+  pairs[tesseract::common::LinkIdPair(tesseract::common::LinkId("a"), tesseract::common::LinkId("c"))] = 0.08;
+  pairs[tesseract::common::LinkIdPair(tesseract::common::LinkId("b"), tesseract::common::LinkId("c"))] = -0.01;
+  const CollisionMarginData margins(0.05, CollisionMarginPairData(pairs));
+
+  // Zero, the default, leaves the margins unchanged
+  EXPECT_TRUE(tesseract::motion_planners::relaxCollisionMarginData(margins, 0) == margins);
+
+  const CollisionMarginData relaxed = tesseract::motion_planners::relaxCollisionMarginData(margins, 0.02);
+  EXPECT_NEAR(relaxed.getDefaultCollisionMargin(), 0.03, 1e-12);
+  EXPECT_NEAR(relaxed.getCollisionMargin("a", "b"), 0.0, 1e-12);
+  EXPECT_NEAR(relaxed.getCollisionMargin("a", "c"), 0.06, 1e-12);
+  EXPECT_NEAR(relaxed.getCollisionMargin("b", "c"), -0.01, 1e-12);
+
+  EXPECT_THROW(tesseract::motion_planners::relaxCollisionMarginData(margins, -0.01), std::invalid_argument);  // NOLINT
+}
+
+// With margin m and relaxation r a state whose clearance lies between m - r and m passes, one below m - r fails,
+// and without relaxation both fail
+TEST_F(ContactCheckProgramTest, MarginRelaxationAcceptsWithinBudget)  // NOLINT
+{
+  const auto state_solver = env->getStateSolver();
+  const auto manager = env->getDiscreteContactManager();
+  manager->setActiveCollisionObjects(env->getJointGroup("manipulator")->getActiveLinkIds());
+
+  CollisionCheckConfig config;
+  config.type = CollisionEvaluatorType::DISCRETE;
+  config.check_program_mode = CollisionCheckProgramType::ALL;
+  config.exit_condition = CollisionCheckExitType::ALL;
+
+  // Measure the clearance of a state clear of the sphere
+  const CompositeInstruction program = a1Program({ 0.6 });
+  manager->setDefaultCollisionMargin(0.5);
+  std::vector<ContactResultMap> contacts;
+  const ContactTrajectoryResults measured =
+      tesseract::motion_planners::contactCheckProgram(contacts, *manager, *state_solver, program, config);
+  ASSERT_TRUE(measured);
+  double clearance = std::numeric_limits<double>::max();
+  for (const auto& contact_map : contacts)
+    for (const auto& pair : contact_map)
+      for (const auto& r : pair.second)
+        clearance = std::min(clearance, r.distance);
+  ASSERT_GT(clearance, 0.03);
+  ASSERT_LT(clearance, 0.4);
+
+  const auto invalid = [&](double margin, double relaxation) {
+    manager->setCollisionMarginData(tesseract::common::CollisionMarginData(margin));
+    manager->setCollisionMarginData(
+        tesseract::motion_planners::relaxCollisionMarginData(manager->getCollisionMarginData(), relaxation));
+    return static_cast<bool>(
+        tesseract::motion_planners::contactCheckProgram(contacts, *manager, *state_solver, program, config));
+  };
+
+  const double r = 0.02;
+  // Default relaxation zero: the result is that of the plain margin
+  EXPECT_FALSE(invalid(clearance - 0.01, 0));
+  EXPECT_TRUE(invalid(clearance + 0.01, 0));
+  // Clearance between m - r and m: passes only with the relaxation
+  EXPECT_FALSE(invalid(clearance + 0.01, r));
+  // Clearance below m - r: fails even with the relaxation
+  EXPECT_TRUE(invalid(clearance + 0.03, r));
 }
 
 int main(int argc, char** argv)

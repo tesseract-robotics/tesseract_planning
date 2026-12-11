@@ -1,5 +1,7 @@
 add_library(
   motion_planners_simple
+  src/blend_ladder.cpp
+  src/corner_blending.cpp
   src/interpolation.cpp
   src/simple_motion_planner.cpp
   src/profile/simple_planner_fixed_size_assign_no_ik_move_profile.cpp
