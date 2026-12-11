@@ -24,6 +24,46 @@ Its protected members `discrete_contact_manager_`, `continuous_contact_manager_`
 manager of that type). A subclass gets the calling thread's manager with `discrete_contact_managers_->get()`. The
 evaluator can no longer be copied or moved.
 
+## Cartesian Waypoint Tolerances Are Fixed-Size
+
+`CartesianWaypointInterface`, `CartesianWaypoint` and `CartesianWaypointPoly` store the upper and lower tolerance as
+`tesseract::command_language::CartesianTolerance` ([x, y, z, rx, ry, rz]) instead of `Eigen::VectorXd`. The getters
+return `CartesianTolerance&` / `const CartesianTolerance&`, and the setters and the
+`CartesianWaypoint(transform, lower_tol, upper_tol)` constructor take a `const CartesianTolerance&`.
+`CartesianTolerance` (`tesseract/command_language/cartesian_tolerance.h`) is an
+`Eigen::Matrix<double, 6, 1>` that converts implicitly only from fixed-size six-element double vectors:
+`Eigen::Matrix<double, 6, 1>`, `Eigen::Array<double, 6, 1>`, a `Map` or `Ref` of those, `v.head<6>()`,
+`v.segment<6>(i)` or `Eigen::Matrix<double, 6, 1>::Constant(x)`. Passing a dynamically sized vector or array
+(`Eigen::VectorXd`, `Eigen::ArrayXd`, `Eigen::VectorXd::Constant(6, x)`, a `Map` or `Ref` of a dynamic vector,
+`v.head(6)`) or a fixed-size vector of another size no longer compiles. A call that passed a single broadcast value,
+`Eigen::VectorXd::Constant(1, x)`, becomes `Eigen::Matrix<double, 6, 1>::Constant(x)`. Code that called
+`getUpperTolerance().resize(n)` must assign six values instead. Assigning through a getter follows the same rule:
+`wp.getUpperTolerance() = Eigen::Matrix<double, 6, 1>::Constant(x)` compiles, `wp.getUpperTolerance() = v` with a
+dynamically sized `v` does not. Reading a tolerance into an `Eigen::VectorXd` (`Eigen::VectorXd t =
+wp.getUpperTolerance();`) still compiles.
+
+Classes implementing `CartesianWaypointInterface` override `setUpperTolerance(const CartesianTolerance&)` and
+`setLowerTolerance(const CartesianTolerance&)`. Each setter is a single non-template member function, so bindings can
+still take its address directly (`&CartesianWaypoint::setUpperTolerance`). Python bindings must bind the constructor
+with `Eigen::Matrix<double, 6, 1>` (or `CartesianTolerance`) tolerance arguments instead of `Eigen::VectorXd`.
+
+A waypoint without tolerances now holds all-zero tolerances rather than empty vectors. With
+`eps = std::numeric_limits<float>::epsilon()` (about 1.2e-7), `isToleranced()` throws when a lower component is
+above `eps` or an upper component is below `-eps`; otherwise it returns `false` exactly when
+`tesseract::common::almostEqualRelativeAndAbs(lower, upper, eps)` holds, i.e. every component has
+`|upper - lower| <= eps` (or is within the relative `std::numeric_limits<double>::epsilon()`), so tolerances that are
+zero to within `eps` count as not toleranced.
+Code that tested `getUpperTolerance().size() == 0` should call `isToleranced()`.
+
+The archive format is unchanged: the tolerances are still archived as dynamically sized vectors, so `CartesianWaypoint`
+archives written before this change still load (XML, JSON and binary). An archived tolerance of size 0 loads as all
+zeros (not toleranced), one of size 1 loads as that value in all six components (as the TrajOpt planners applied it)
+and one of size 6 loads as is; any other size throws
+`tesseract::command_language::InvalidCartesianToleranceSizeError`
+(`tesseract/command_language/invalid_cartesian_tolerance_size_error.h`), whose message names the tolerance and its size.
+Archives now always store six values. The `TrajOptCartesianWaypointConfig` and
+`TrajOptIfoptCartesianWaypointConfig` override tolerances are unchanged.
+
 ## Summary of Changes
 
 - All `tesseract_*` subdirectories renamed (dropping the prefix)

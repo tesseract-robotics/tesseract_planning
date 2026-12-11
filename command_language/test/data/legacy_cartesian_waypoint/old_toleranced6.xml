@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<cereal>
+	<archive_type>
+		<impl>
+			<polymorphic_id>2147483649</polymorphic_id>
+			<polymorphic_name>tesseract::command_language::CartesianWaypointPoly</polymorphic_name>
+			<ptr_wrapper>
+				<valid>1</valid>
+				<data>
+					<value0/>
+					<impl>
+						<polymorphic_id>2147483650</polymorphic_id>
+						<polymorphic_name>tesseract::command_language::CartesianWaypoint</polymorphic_name>
+						<ptr_wrapper>
+							<valid>1</valid>
+							<data>
+								<value0/>
+								<name>toleranced6</name>
+								<transform>
+									<cereal_class_version>0</cereal_class_version>
+									<xyz size="dynamic">
+										<value0>1</value0>
+										<value1>2</value1>
+										<value2>3</value2>
+									</xyz>
+									<xyzw size="dynamic">
+										<value0>0</value0>
+										<value1>0</value1>
+										<value2>0</value2>
+										<value3>1</value3>
+									</xyzw>
+								</transform>
+								<upper_tolerance>
+									<cereal_class_version>0</cereal_class_version>
+									<rows>6</rows>
+									<data size="dynamic">
+										<value0>6</value0>
+										<value1>5</value1>
+										<value2>4</value2>
+										<value3>3</value3>
+										<value4>2</value4>
+										<value5>1</value5>
+									</data>
+								</upper_tolerance>
+								<lower_tolerance>
+									<rows>6</rows>
+									<data size="dynamic">
+										<value0>-1</value0>
+										<value1>-2</value1>
+										<value2>-3</value2>
+										<value3>-4</value3>
+										<value4>-5</value4>
+										<value5>-6</value5>
+									</data>
+								</lower_tolerance>
+								<seed>
+									<joint_names size="dynamic"/>
+									<position>
+										<rows>0</rows>
+										<data size="dynamic"/>
+									</position>
+									<velocity>
+										<rows>0</rows>
+										<data size="dynamic"/>
+									</velocity>
+									<acceleration>
+										<rows>0</rows>
+										<data size="dynamic"/>
+									</acceleration>
+									<effort>
+										<rows>0</rows>
+										<data size="dynamic"/>
+									</effort>
+									<time>0</time>
+								</seed>
+							</data>
+						</ptr_wrapper>
+					</impl>
+				</data>
+			</ptr_wrapper>
+		</impl>
+	</archive_type>
+</cereal>
+

@@ -17,6 +17,7 @@
 #include <tesseract/command_language/set_tool_instruction.h>
 #include <tesseract/command_language/timer_instruction.h>
 #include <tesseract/command_language/wait_instruction.h>
+#include <tesseract/command_language/cartesian_tolerance_archive.h>
 
 #include <tesseract/common/cereal_serialization.h>
 
@@ -98,14 +99,26 @@ void serialize(Archive& ar, MoveInstructionPoly& obj)
   ar(cereal::make_nvp("impl", obj.impl_));
 }
 
+/**
+ * @brief The archive keeps the tolerances as dynamically sized vectors (rows, then data), the layout written while
+ * the members were Eigen::VectorXd, so archives from before and after the fixed-size change load alike. Archives
+ * record no class version for CartesianWaypoint, so a CEREAL_CLASS_VERSION could not tell the two layouts apart.
+ */
 template <class Archive>
 void serialize(Archive& ar, CartesianWaypoint& obj)
 {
   ar(cereal::base_class<CartesianWaypointInterface>(&obj));
   ar(cereal::make_nvp("name", obj.name_));
   ar(cereal::make_nvp("transform", obj.transform_));
-  ar(cereal::make_nvp("upper_tolerance", obj.upper_tolerance_));
-  ar(cereal::make_nvp("lower_tolerance", obj.lower_tolerance_));
+  Eigen::VectorXd upper_tolerance = obj.upper_tolerance_;
+  Eigen::VectorXd lower_tolerance = obj.lower_tolerance_;
+  ar(cereal::make_nvp("upper_tolerance", upper_tolerance));
+  ar(cereal::make_nvp("lower_tolerance", lower_tolerance));
+  if (Archive::is_loading::value)
+  {
+    obj.upper_tolerance_ = cartesianToleranceFromArchive(upper_tolerance, "upper_tolerance");
+    obj.lower_tolerance_ = cartesianToleranceFromArchive(lower_tolerance, "lower_tolerance");
+  }
   ar(cereal::make_nvp("seed", obj.seed_));
 }
 

@@ -29,6 +29,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <Eigen/Geometry>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <tesseract/command_language/cartesian_tolerance.h>
 #include <tesseract/command_language/poly/cartesian_waypoint_poly.h>
 #include <tesseract/common/joint_state.h>
 
@@ -49,8 +50,8 @@ public:
   CartesianWaypoint() = default;
   CartesianWaypoint(const Eigen::Isometry3d& transform);
   CartesianWaypoint(const Eigen::Isometry3d& transform,
-                    const Eigen::VectorXd& lower_tol,
-                    const Eigen::VectorXd& upper_tol);
+                    const CartesianTolerance& lower_tol,
+                    const CartesianTolerance& upper_tol);
 
   // Waypoint
   void setName(const std::string& name) override final;
@@ -62,13 +63,13 @@ public:
   Eigen::Isometry3d& getTransform() override final;
   const Eigen::Isometry3d& getTransform() const override final;
 
-  void setUpperTolerance(const Eigen::VectorXd& upper_tol) override final;
-  Eigen::VectorXd& getUpperTolerance() override final;
-  const Eigen::VectorXd& getUpperTolerance() const override final;
+  void setUpperTolerance(const CartesianTolerance& upper_tol) override final;
+  CartesianTolerance& getUpperTolerance() override final;
+  const CartesianTolerance& getUpperTolerance() const override final;
 
-  void setLowerTolerance(const Eigen::VectorXd& lower_tol) override final;
-  Eigen::VectorXd& getLowerTolerance() override final;
-  const Eigen::VectorXd& getLowerTolerance() const override final;
+  void setLowerTolerance(const CartesianTolerance& lower_tol) override final;
+  CartesianTolerance& getLowerTolerance() override final;
+  const CartesianTolerance& getLowerTolerance() const override final;
 
   void setSeed(const tesseract::common::JointState& seed) override final;
   tesseract::common::JointState& getSeed() override final;
@@ -81,12 +82,12 @@ private:
   std::string name_;
   /** @brief The Cartesian Waypoint */
   Eigen::Isometry3d transform_{ Eigen::Isometry3d::Identity() };
-  /** @brief Distance below waypoint that is allowed. Should be size = 6. First 3 elements are dx, dy, dz. The last 3
-   * elements are angle axis error allowed (Eigen::AngleAxisd.axis() * Eigen::AngleAxisd.angle()) */
-  Eigen::VectorXd lower_tolerance_;
-  /** @brief Distance above waypoint that is allowed. Should be size = 6. First 3 elements are dx, dy, dz. The last 3
-   * elements are angle axis error allowed (Eigen::AngleAxisd.axis() * Eigen::AngleAxisd.angle())*/
-  Eigen::VectorXd upper_tolerance_;
+  /** @brief Distance below waypoint that is allowed. First 3 elements are dx, dy, dz. The last 3 elements are angle
+   * axis error allowed (Eigen::AngleAxisd.axis() * Eigen::AngleAxisd.angle()). All zero means not toleranced. */
+  CartesianTolerance lower_tolerance_;
+  /** @brief Distance above waypoint that is allowed. First 3 elements are dx, dy, dz. The last 3 elements are angle
+   * axis error allowed (Eigen::AngleAxisd.axis() * Eigen::AngleAxisd.angle()). All zero means not toleranced. */
+  CartesianTolerance upper_tolerance_;
 
   /**
    * @brief Seed associated with this Cartesian waypoint

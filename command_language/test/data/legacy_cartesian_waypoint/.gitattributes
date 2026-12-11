@@ -1,0 +1,2 @@
+# Cereal binary archives: never convert line endings or diff as text
+*.bin binary

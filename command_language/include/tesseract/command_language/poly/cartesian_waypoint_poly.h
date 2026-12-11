@@ -30,6 +30,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <Eigen/Geometry>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
+#include <tesseract/command_language/cartesian_tolerance.h>
 #include <tesseract/command_language/poly/waypoint_poly.h>
 #include <tesseract/common/fwd.h>
 
@@ -98,27 +99,31 @@ public:
 
   /**
    * @brief Set the upper tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each >= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param upper_tol The upper tolerance to assign
    */
-  virtual void setUpperTolerance(const Eigen::VectorXd& upper_tol) = 0;
+  virtual void setUpperTolerance(const CartesianTolerance& upper_tol) = 0;
   /**
    * @brief Get the upper tolerance
-   * @return The upper tolerance
+   * @return The upper tolerance, [x, y, z, rx, ry, rz]
    */
-  virtual Eigen::VectorXd& getUpperTolerance() = 0;
-  virtual const Eigen::VectorXd& getUpperTolerance() const = 0;
+  virtual CartesianTolerance& getUpperTolerance() = 0;
+  virtual const CartesianTolerance& getUpperTolerance() const = 0;
 
   /**
    * @brief Set the lower tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each <= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param lower_tol The lower tolerance to assign
    */
-  virtual void setLowerTolerance(const Eigen::VectorXd& lower_tol) = 0;
+  virtual void setLowerTolerance(const CartesianTolerance& lower_tol) = 0;
   /**
    * @brief Get the lower tolerance
-   * @return The lower tolerance
+   * @return The lower tolerance, [x, y, z, rx, ry, rz]
    */
-  virtual Eigen::VectorXd& getLowerTolerance() = 0;
-  virtual const Eigen::VectorXd& getLowerTolerance() const = 0;
+  virtual CartesianTolerance& getLowerTolerance() = 0;
+  virtual const CartesianTolerance& getLowerTolerance() const = 0;
 
   /**
    * @brief Set the seed
@@ -205,27 +210,31 @@ public:
 
   /**
    * @brief Set the upper tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each >= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param upper_tol The upper tolerance to assign
    */
-  void setUpperTolerance(const Eigen::VectorXd& upper_tol);
+  void setUpperTolerance(const CartesianTolerance& upper_tol);
   /**
    * @brief Get the upper tolerance
-   * @return The upper tolerance
+   * @return The upper tolerance, [x, y, z, rx, ry, rz]
    */
-  Eigen::VectorXd& getUpperTolerance();
-  const Eigen::VectorXd& getUpperTolerance() const;
+  CartesianTolerance& getUpperTolerance();
+  const CartesianTolerance& getUpperTolerance() const;
 
   /**
    * @brief Set the lower tolerance
+   * @details [x, y, z, rx, ry, rz]: translation followed by angle-axis rotation (axis * angle), each <= 0.
+   * An all-zero upper and lower tolerance means the waypoint is not toleranced.
    * @param lower_tol The lower tolerance to assign
    */
-  void setLowerTolerance(const Eigen::VectorXd& lower_tol);
+  void setLowerTolerance(const CartesianTolerance& lower_tol);
   /**
    * @brief Get the lower tolerance
-   * @return The lower tolerance
+   * @return The lower tolerance, [x, y, z, rx, ry, rz]
    */
-  Eigen::VectorXd& getLowerTolerance();
-  const Eigen::VectorXd& getLowerTolerance() const;
+  CartesianTolerance& getLowerTolerance();
+  const CartesianTolerance& getLowerTolerance() const;
 
   /**
    * @brief Set the seed
