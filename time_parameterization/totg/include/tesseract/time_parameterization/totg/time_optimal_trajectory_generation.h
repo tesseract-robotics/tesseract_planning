@@ -228,11 +228,12 @@ public:
   /** @brief Whether s is the start of a segment whose limit factors differ from those of the previous segment */
   bool isLimitStep(double s) const;
   /**
-   * @brief Whether s lies within rounding of a limit step: within 4 ulps of one, the ulp taken at the step. A switching
-   * point other than a discontinuity that lies there is that step: it is no switching point candidate of its own, and
-   * no neighbour that bounds another switching point's reads
+   * @brief Whether s coincides with a limit step: lies within the rounding of computed positions of one, too close for
+   * slopes read between the two to rise above rounding. A switching point other than a discontinuity that lies there is
+   * that step: it is no switching point candidate of its own, and no neighbour that bounds another switching point's
+   * reads
    */
-  bool isWithinRoundingOfLimitStep(double s) const;
+  bool coincidesWithLimitStep(double s) const;
   /**
    * @brief Whether getLimitScale reads a different velocity factor at s than just short of it, s being the start of a
    * segment
@@ -426,9 +427,10 @@ private:
   double getMaxPathVelocityDeriv(double path_pos, double step = 0.000001);
   /**
    * @brief How far inside each side of the switching point at path_pos it is read: 1e-6, or a third of the distance to
-   * the neighbouring switching point on that side where that is closer than 3e-6 and either point is a limit step, so
-   * that the reads at that distance, the derivatives at twice it and their finite differences over it stay between the
-   * two points. A switching point within rounding of a limit step is no neighbour of its own: it is that step
+   * the neighbouring switching point on that side where that is closer than 3e-6, so that the reads at that distance,
+   * the derivatives at twice it and their finite differences over it stay between the two points. A switching point
+   * that coincides with a limit step is no neighbour of its own: it is that step; nor is one that coincides with
+   * path_pos, the same point
    * @return The distances before and after path_pos
    */
   std::pair<double, double> readOffsets(double path_pos) const;

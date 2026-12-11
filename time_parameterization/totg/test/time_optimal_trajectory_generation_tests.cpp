@@ -3477,6 +3477,157 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit,
   expectWithinScaledLimits(Path(corner, 0.1, { {}, { 1.0, 0.3727908 }, { 0.3, 1.0 } }), v, a);
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendWithTwoJointReversalsCloseTogetherKeepsItsLimits)  // NOLINT
+{
+  // Three joints reverse at the third waypoint, slightly apart: the zero tangents of joints 4 and 3 lie 1.4e-10 and
+  // 2.7e-11 before the limit step at the blend's middle, that of joint 6 1.3e-8 past it. The limit curve falls from the
+  // first to the second, its minimum, and rises after it: slopes read past the second would make the first a minimum
+  // too, whose velocity lies above the curve between the two
+  const std::list<Eigen::VectorXd> waypoints{ (Eigen::VectorXd(6) << 0, 0, 0, 0, 0, 0).finished(),
+                                              (Eigen::VectorXd(6) << 0.080259409426682471,
+                                               0.12475655927691172,
+                                               -0.39681514430033821,
+                                               -0.26889895195975966,
+                                               -0.28825752537353627,
+                                               -0.046944370869178756)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << 0.16051881885336494,
+                                               0.24951311855382344,
+                                               -0.79363028860067641,
+                                               3.9726000267137351e-12,
+                                               7.6468276155594594e-12,
+                                               -0.093888741738357512)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << 0.24077822828004741,
+                                               0.37426967783073517,
+                                               -0.39681514476160273,
+                                               -0.26889895195929503,
+                                               0.28825752538882993,
+                                               -0.046944377389787691)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << 0.32103763770672988,
+                                               0.24951393513385262,
+                                               -0.79363031319178434,
+                                               -7.8577699902382392e-12,
+                                               1.9765805658877866e-08,
+                                               -1.3041217869491639e-08)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << 0.24077791115780581,
+                                               0.37426967958784474,
+                                               -0.39681514476321772,
+                                               -0.26889895325322927,
+                                               0.28825752538817007,
+                                               0.046944351307351952)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << 0.16051818460888173,
+                                               0.49902542404183686,
+                                               -0.79363079343557208,
+                                               -0.53779790649860071,
+                                               0.57651503101053447,
+                                               0.093888715655921773)
+                                                  .finished() };
+  const std::vector<LimitScale> scales{ { 1, 0.7 }, { 0.7, 0.7 },  { 0.2, 1 },  { 0.7, 1 },
+                                        { 1, 0.7 }, { 0.2, 0.35 }, { 0.2, 0.2 } };
+  const Eigen::VectorXd v = (Eigen::VectorXd(6) << 0.59645405390754269,
+                             1.3074939586982337,
+                             0.55638863223035107,
+                             1.247585131057511,
+                             1.3282867559250477,
+                             1.3254974794657546)
+                                .finished();
+  const Eigen::VectorXd a = (Eigen::VectorXd(6) << 1.499502759992009,
+                             1.3134104102911974,
+                             0.52056796263815275,
+                             0.53646914750595165,
+                             1.0512560731168272,
+                             1.2509647708055203)
+                                .finished();
+  expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  expectWithinScaledLimits(Path(waypoints, 0.02, scales), v, a, 0.0005);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, splitBlendWithAJointReversalSomeUlpsFromItsMiddleKeepsItsLimits)  // NOLINT
+{
+  // Joint 2 reverses at the second waypoint, its computed zero tangent 7 ulps before the limit step at the blend's
+  // middle: too close for a slope read between the two to see any change, so the two are one switching point
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                              Eigen::Vector2d(0.35253947658119311, -0.077600888951626118),
+                                              Eigen::Vector2d(0.70507895316238622, 0),
+                                              Eigen::Vector2d(1.0576184297435793, -0.077600888951626118),
+                                              Eigen::Vector2d(1.4101579063247724, 0),
+                                              Eigen::Vector2d(1.7626973829059656, -0.077600888951626118) };
+  const std::vector<LimitScale> scales{ { 1, 0.69999999999999996 },   { 0.69999999999999996, 0.5 },
+                                        { 0.69999999999999996, 1 },   { 0.69999999999999996, 0.34999999999999998 },
+                                        { 0.5, 0.34999999999999998 }, { 0.34999999999999998, 0.5 } };
+  const Eigen::Vector2d v(1.0037376984565411, 0.7826518478568314);
+  const Eigen::Vector2d a(1.3233669057508215, 0.90013863628103119);
+  expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  expectWithinScaledLimits(Path(waypoints, 0.02, scales), v, a, 0.0005);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit,
+       splitBlendWithJointReversalsAResolvableDistanceFromItsMiddleKeepsItsLimits)  // NOLINT
+{
+  // Three joints reverse at the second waypoint: the zero tangent of joint 6 lies 2.5e-11 before the limit step at the
+  // blend's middle, those of joints 4 and 5 5.6e-13 and 1.2e-12 past it. Slopes read between them resolve the limit
+  // curve, so each is a switching point of its own; the one of joint 4 is the curve's minimum
+  const std::list<Eigen::VectorXd> waypoints{ (Eigen::VectorXd(6) << 0, 0, 0, 0, 0, 0).finished(),
+                                              (Eigen::VectorXd(6) << -0.1984233559610194,
+                                               -0.20541819783159998,
+                                               -0.13372738095835665,
+                                               0.38329808759421297,
+                                               0.20340279296723873,
+                                               -0.10743751348060537)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << -0.3968467119220388,
+                                               -0.41083639566319996,
+                                               -0.2674547619167133,
+                                               -3.9797054540713361e-12,
+                                               -8.5609297428845821e-13,
+                                               2.9201308038295792e-11)
+                                                  .finished(),
+                                              (Eigen::VectorXd(6) << -0.59527006788305825,
+                                               -0.20541828515957489,
+                                               -0.13372737394581463,
+                                               -0.38329808760217238,
+                                               -0.20340279296895092,
+                                               0.10743751353900799)
+                                                  .finished() };
+  const std::vector<LimitScale> scales{ { 1, 0.34999999999999998 },
+                                        { 0.5, 0.34999999999999998 },
+                                        { 0.34999999999999998, 0.34999999999999998 },
+                                        { 0.69999999999999996, 1 } };
+  const Eigen::VectorXd v = (Eigen::VectorXd(6) << 1.2606951826949739,
+                             1.4324154341671829,
+                             1.0974764949212461,
+                             0.90389824553249032,
+                             1.4888812281172989,
+                             0.69516383395377024)
+                                .finished();
+  const Eigen::VectorXd a = (Eigen::VectorXd(6) << 0.99801361379670317,
+                             1.1803838329978764,
+                             1.0475829387534539,
+                             0.93183448140483693,
+                             0.57820286406811272,
+                             0.58065045626091849)
+                                .finished();
+  expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, blendStartJustBeforeAJointReversalKeepsItsLimits)  // NOLINT
+{
+  // Joint 1 reverses at the second waypoint, its zero tangent 3.3e-7 past the start of the blend there, where the
+  // curvature jumps. The zero tangent is the limit curve's minimum: slopes read at the blend's start past it would make
+  // the start a switching point, at a velocity above that minimum
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                              Eigen::Vector2d(1.4607301563174247e-05, 0.060375467463909427),
+                                              Eigen::Vector2d(-0.02481030554089152, -0.21679729650582413),
+                                              Eigen::Vector2d(-0.08430558901381735, -0.24105079591545281) };
+  const Eigen::Vector2d v(0.5916947063093021, 1.0980521353580248);
+  const Eigen::Vector2d a(0.82704094602546385, 1.4149448908009759);
+  expectWithinScaledLimits(Path(waypoints, 0.1), v, a);
+}
+
 TEST_F(TimeOptimalTrajectoryGenerationUnit, velocitySwitchingPointJustShortOfAVelocityStepKeepsItsLimits)  // NOLINT
 {
   // The slower side's velocity curve turns from a sink into a source closer to the blend's middle, where the

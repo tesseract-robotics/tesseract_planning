@@ -71,16 +71,19 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 constexpr double EPS = 0.000001;
 
-// A switching point other than a discontinuity that lies within this many ulps of a limit step is that step. In exact
-// arithmetic a joint that reverses at a split blend's middle has its zero tangent exactly there; the computed position
-// differs from the step's by the rounding of the few operations that compute it, a few ulps
-constexpr double LIMIT_STEP_ROUNDING_ULPS = 4.0;
+// Switching points within this many ulps of each other, the ulp taken at the larger of the two, are one point. The
+// computed positions of one point, as of the zero tangent of a joint that reverses at a split blend's middle and of the
+// limit step there, differ by the rounding of the few operations that compute them, a few ulps, and slopes read at a
+// third of a gap that small cannot rise above rounding. Any wider gap is taken as resolved, and its points stay
+// distinct
+constexpr double SWITCHING_POINT_COINCIDENCE_ULPS = 16.0;
 
-/** @brief Whether s lies within LIMIT_STEP_ROUNDING_ULPS ulps of limit_step, the ulp taken at limit_step */
-static bool isWithinRoundingOf(double s, double limit_step)
+/** @brief Whether s and point are one switching point: within SWITCHING_POINT_COINCIDENCE_ULPS ulps of each other */
+static bool coincide(double s, double point)
 {
-  const double ulp = std::nextafter(limit_step, std::numeric_limits<double>::infinity()) - limit_step;
-  return std::abs(s - limit_step) <= LIMIT_STEP_ROUNDING_ULPS * ulp;
+  const double larger = std::max(std::abs(s), std::abs(point));
+  const double ulp = std::nextafter(larger, std::numeric_limits<double>::infinity()) - larger;
+  return std::abs(s - point) <= SWITCHING_POINT_COINCIDENCE_ULPS * ulp;
 }
 
 // Waypoint directions whose dot product is at most this turn back, as MoveIt2 tests them
@@ -1001,11 +1004,11 @@ SegmentPosition Path::getSegmentPosition(double s) const
 
 bool Path::isLimitStep(double s) const { return std::binary_search(limit_steps_.begin(), limit_steps_.end(), s); }
 
-bool Path::isWithinRoundingOfLimitStep(double s) const
+bool Path::coincidesWithLimitStep(double s) const
 {
   const auto next = std::lower_bound(limit_steps_.begin(), limit_steps_.end(), s);
-  return (next != limit_steps_.end() && isWithinRoundingOf(s, *next)) ||
-         (next != limit_steps_.begin() && isWithinRoundingOf(s, *std::prev(next)));
+  return (next != limit_steps_.end() && coincide(s, *next)) ||
+         (next != limit_steps_.begin() && coincide(s, *std::prev(next)));
 }
 
 bool Path::isVelocityLimitStep(double s) const
@@ -1386,8 +1389,8 @@ bool Trajectory::getNextAccelerationSwitchingPoint(double path_pos,
       return true;
     }
 
-    // A switching point within rounding of a limit step is that step, whose own test and reads cover it
-    if (!discontinuity && path_.isWithinRoundingOfLimitStep(switching_path_pos))
+    // A switching point that coincides with a limit step is that step, whose own test and reads cover it
+    if (!discontinuity && path_.coincidesWithLimitStep(switching_path_pos))
       continue;
 
     // Each side is read the distance readOffsets gives inside it, its derivative twice as far inside, so that each
@@ -2079,25 +2082,27 @@ double Trajectory::getAccelerationMaxPathVelocityDeriv(double path_pos, double s
 
 std::pair<double, double> Trajectory::readOffsets(double path_pos) const
 {
-  double before{ -std::numeric_limits<double>::infinity() };
-  double after{ std::numeric_limits<double>::infinity() };
-  for (const auto& [switching_pos, discontinuity] : path_.getSwitchingPoints())
-  {
-    // A switching point within rounding of a limit step is that step, no neighbour of its own, so the step's reads
-    // are its lone ones
-    if (!discontinuity && path_.isWithinRoundingOfLimitStep(switching_pos))
-      continue;
-    if (switching_pos < path_pos)
-      before = switching_pos;
-    else if (switching_pos > path_pos)
-    {
-      after = switching_pos;
-      break;
-    }
-  }
-  const bool limit_step = path_.isLimitStep(path_pos);
-  const double h_before = (limit_step || path_.isLimitStep(before)) ? std::min(EPS, (path_pos - before) / 3.0) : EPS;
-  const double h_after = (limit_step || path_.isLimitStep(after)) ? std::min(EPS, (after - path_pos) / 3.0) : EPS;
+  // A switching point that coincides with a limit step is that step, and one that coincides with path_pos is the
+  // point at path_pos: neither is a neighbour of its own
+  const auto is_neighbour = [this, path_pos](const std::pair<double, bool>& switching_point) {
+    const auto& [switching_pos, discontinuity] = switching_point;
+    return (discontinuity || !path_.coincidesWithLimitStep(switching_pos)) && !coincide(switching_pos, path_pos);
+  };
+  // The switching points ascend, so the neighbour on each side is the first one that qualifies going out from path_pos
+  const std::list<std::pair<double, bool>>& switching_points = path_.getSwitchingPoints();
+  const auto first_not_before = std::find_if(
+      switching_points.begin(), switching_points.end(), [path_pos](const auto& p) { return p.first >= path_pos; });
+  const auto after_it = std::find_if(first_not_before, switching_points.end(), is_neighbour);
+  const auto before_it =
+      std::find_if(std::make_reverse_iterator(first_not_before), switching_points.rend(), is_neighbour);
+  const double before =
+      before_it == switching_points.rend() ? -std::numeric_limits<double>::infinity() : before_it->first;
+  const double after = after_it == switching_points.end() ? std::numeric_limits<double>::infinity() : after_it->first;
+  // Kunz & Stilman (39) and (41)-(42) take one-sided slopes on the point's own smooth piece of the limit curve, which
+  // ends at the neighbouring switching point, where the curve is not smooth: a finite difference that reaches past it
+  // measures the neighbour's piece
+  const double h_before = std::min(EPS, (path_pos - before) / 3.0);
+  const double h_after = std::min(EPS, (after - path_pos) / 3.0);
   return { h_before, h_after };
 }
 
