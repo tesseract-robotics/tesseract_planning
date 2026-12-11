@@ -4007,6 +4007,55 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, hitJustBeforeAStepUpStopsAtTheAccele
   }
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassGoesOnFromWhereItCrossesTheLimitCurve)  // NOLINT
+{
+  // The first step of a backward pass from a switching point ends above the limit curve, which it crossed where the
+  // curve is a sink. Above the curve no acceleration is feasible, so the pass must go on from the crossing, on or under
+  // the curve, and not from the step's end. In the first program the switching point is a limit step at a blend's
+  // middle, where a joint reverses; in the second a velocity switching point just after a blend's middle
+  {
+    SCOPED_TRACE("switching point on a limit step at a joint reversal");
+    const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                                Eigen::Vector2d(-0.19706040988842985, 0.14122448703018736),
+                                                Eigen::Vector2d(-0.3941208197768597, 0),
+                                                Eigen::Vector2d(-0.59118122966528952, 0.14122448703018736),
+                                                Eigen::Vector2d(-0.39412081977685964, 0.28244897406037472),
+                                                Eigen::Vector2d(-0.59118122966528952, 0.42367346109056209) };
+    const std::vector<LimitScale> scales{
+      { 0.7, 1 }, { 0.5, 0.2 }, { 0.2, 0.5 }, { 1, 0.2 }, { 0.2, 1 }, { 0.7, 0.2 }
+    };
+    const Eigen::Vector2d v(0.6072196672968404, 0.78690486304798735);
+    const Eigen::Vector2d a(1.2288444812945538, 0.84936926996521889);
+    expectWithinScaledLimits(Path(waypoints, 0.02, scales), v, a, 0.0005);
+  }
+  {
+    SCOPED_TRACE("velocity switching point after a blend's middle");
+    Eigen::MatrixXd waypoints(7, 6);
+    waypoints << 0, 0, 0, 0, 0, 0,  //
+        -0.0072412552268139585, 0.39388689368888558, 0.00012030405918039833, 0.059778513093459655, 0.00227336637716995,
+        0.16085138458871048,  //
+        -0.11170681824373481, 0.23144859056747435, 0.03646034411276533, -0.044128053548772077, -0.16312374281325298,
+        0.4358399373168601,  //
+        -0.077681305908315901, 0.57819590491548667, -0.0077666271522189856, -0.20991891576064997, 0.22996697542453087,
+        0.13328726733869645,  //
+        0.23773522639616018, 0.71727526596002711, 0.12590917257426032, -0.33999657371127856, 0.082398513636596199,
+        0.38619555406996403,  //
+        0.26219894977195768, 0.51049422278987289, -0.054298750843306098, -0.66557927028460417, 0.1695275273623332,
+        0.57068211303883531,  //
+        -0.076959190050955029, 0.55694587948216145, -0.23958833865698881, -0.44237807263720874, 0.034069955875271618,
+        0.92100303322546928;
+    const std::vector<LimitScale> scales{ { 0.5, 0.7 }, { 0.5, 0.7 }, { 0.5, 0.5 }, { 0.5, 0.5 },
+                                          { 0.5, 0.7 }, { 0.5, 0.7 }, { 0.5, 1 } };
+    Eigen::VectorXd v(6);
+    v << 0.50594426776009405, 1.2524682711204127, 0.78353026656832847, 1.1943837717567334, 1.4539991417348488,
+        0.96448449444199835;
+    Eigen::VectorXd a(6);
+    a << 0.70781725537342655, 1.3929189415964123, 0.86760372406803365, 0.91580737386747568, 0.51474343367679709,
+        1.3091076542017905;
+    expectWithinScaledLimits(Path(asWaypoints(waypoints), 0.1, scales), v, a);
+  }
+}
+
 TEST_F(TimeOptimalTrajectoryGenerationUnit, randomlyScaledProgramsKeepTheirLimits)  // NOLINT
 {
   // Random programs of 2 and 6 joints whose velocity and acceleration factors change independently at every waypoint

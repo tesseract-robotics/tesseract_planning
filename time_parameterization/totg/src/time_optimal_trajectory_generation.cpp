@@ -1777,7 +1777,8 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
   const std::list<std::pair<double, bool>>& switching_points = path_.getSwitchingPoints();
   auto prev_discontinuity = switching_points.rbegin();
 
-  // The velocity limit curve at path_pos, set by each backward step, the only code that moves path_pos
+  // The velocity limit curve at the last backward step's lower end, set by that step and read only by the crossing
+  // test before the next step, ahead of the one other move of path_pos: going on from a crossing
   double max_path_vel{ 0 };
 
   while (start1 != start_trajectory.begin() || path_pos >= 0.0)
@@ -1826,6 +1827,29 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
           TESSERACT_LOG_ERROR("Error while integrating backward: hit the limit curve");
           end_trajectory_ = trajectory;
           return;
+        }
+
+        // Above the limit curve no acceleration is feasible (Section VII), so the minimum acceleration read at the
+        // step's end is meaningless there. The pass goes on from the crossing the bisection found, on or under the
+        // curve, at the minimum acceleration there, as the forward pass goes on from its bisection's point (Section
+        // VIII-A); the step's part above the curve is dropped. The crossing lies strictly inside the step, so it reads
+        // the step's own segment. A bisection that did not move leaves the crossing at the step's upper end, from where
+        // the pass would repeat the step, or read the segment above it: the pass then goes on from the step's end
+        if (below_pos < trajectory.front().path_pos_)
+        {
+          path_pos = below_pos;
+          path_vel = below_vel;
+          acceleration = getMinMaxPathAcceleration(path_pos, path_vel, false);
+
+          // The meeting test walks the forward steps down only, so each backward step starts at the forward step that
+          // holds its upper end: start1 < path_pos <= start2, unless start2 is the last or start1 the first. Raising
+          // path_pos moves that pair up with it, so no forward step between the step's old lower end and the crossing
+          // escapes the test
+          while (std::next(start2) != start_trajectory.end() && start2->path_pos_ < path_pos)
+          {
+            ++start1;
+            ++start2;
+          }
         }
       }
 
