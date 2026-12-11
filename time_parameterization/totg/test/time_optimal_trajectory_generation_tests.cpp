@@ -4056,6 +4056,30 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, backwardPassGoesOnFromWhereItCrosses
   }
 }
 
+TEST_F(TimeOptimalTrajectoryGenerationUnit, forwardPassLeavesTheVelocityLimitCurveWhereItTurnsIntoASink)  // NOLINT
+{
+  // The forward pass follows the velocity limit curve into a step clipped onto a blend's end. Within that step the
+  // binding joint changes and the curve turns down more steeply than the minimum acceleration at the step's start
+  // allows, so the curve cannot be followed to the step's end: the pass must leave it there, not clamp onto it. Whether
+  // a step spans the turn depends on the time step
+  Eigen::MatrixXd waypoints(4, 6);
+  waypoints << 0, 0, 0, 0, 0, 0,  //
+      0.34724830074638507, 0.39635822956638461, 0.13918591257264143, -0.052630932271020919, 0.22658108999217108,
+      0.36239418867272799,  //
+      0.10306132116600514, 0.76284473460110913, 0.16730025612781807, -0.13504996382748932, 0.45363550521489893,
+      0.39431715329325451,  //
+      -0.29089337196474446, 0.89192007018080033, 0.54225927546852015, -0.14644027876978166, 0.51865454306074255,
+      0.55792705986637525;
+  const std::vector<LimitScale> scales{ { 0.2, 0.2 }, { 0.35, 0.35 }, { 0.2, 0.2 }, { 0.2, 0.2 } };
+  Eigen::VectorXd v(6);
+  v << 0.67774462587336237, 1.0179688342505089, 1.0989686115895325, 1.2630068611630454, 0.81063073960714593,
+      0.75593692608927499;
+  Eigen::VectorXd a(6);
+  a << 1.4748178609391402, 1.0247674917689458, 0.61461463334444733, 1.0605848298013938, 0.90384388297633567,
+      0.95249452903673926;
+  expectWithinScaledLimits(Path(asWaypoints(waypoints), 0.1, scales), v, a, 0.001);
+}
+
 TEST_F(TimeOptimalTrajectoryGenerationUnit, randomlyScaledProgramsKeepTheirLimits)  // NOLINT
 {
   // Random programs of 2 and 6 joints whose velocity and acceleration factors change independently at every waypoint

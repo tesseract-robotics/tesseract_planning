@@ -1649,7 +1649,17 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
         getMinMaxPhaseSlope(old_path_pos, getVelocityMaxPathVelocity(old_path_pos), false) <=
             getVelocityMaxPathVelocityDeriv(old_path_pos))
     {
-      path_vel = getVelocityMaxPathVelocity(limit_pos);
+      // The step's clamp onto the velocity limit curve is taken only where the acceleration that tracks the curve over
+      // the step, the constant one that reaches it at the step's end, is feasible at the step's start; the clamp lowers
+      // the step's end, so that acceleration only needs to reach the minimum. Otherwise the curve turned into a sink
+      // within the step (Kunz and Stilman 2012, Section VI, step 3): the step keeps the acceleration bound, and the
+      // pass leaves the curve where the step crosses it, through the hit check below (Section VIII-A, then step 4), or
+      // at a limit step through the stop there
+      const double curve_vel = getVelocityMaxPathVelocity(limit_pos);
+      const double curve_acceleration =
+          ((curve_vel * curve_vel) - (old_path_vel * old_path_vel)) / (2.0 * (path_pos - old_path_pos));
+      if (curve_acceleration >= getMinMaxPathAcceleration(old_path_pos, old_path_vel, false))
+        path_vel = curve_vel;
     }
 
     trajectory.emplace_back(path_pos, path_vel);
