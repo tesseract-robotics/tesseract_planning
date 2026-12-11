@@ -24,10 +24,17 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <Eigen/Geometry>
-#include <iostream>
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
-#include <tesseract/common/logging.h>
+#include <sstream>
+#include <stdexcept>
+#include <vector>
 #include <cassert>
+#include <tesseract/common/logging.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/manipulator_info.h>
@@ -55,6 +62,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/utils.h>
 
+#include <tesseract/motion_planners/contact_check_program_errors.h>
 #include <tesseract/motion_planners/utils.h>
 
 namespace tesseract::motion_planners
@@ -295,48 +303,164 @@ bool formatProgram(tesseract::command_language::CompositeInstruction& composite_
   return format_required;
 }
 
-void printContinuousDebugInfo(const std::vector<tesseract::common::JointId>& joint_ids,
-                              const Eigen::VectorXd& swp0,
-                              const Eigen::VectorXd& swp1,
-                              std::size_t step_idx,
-                              std::size_t step_size,
-                              long sub_step_idx = -1)
+namespace
 {
-  std::stringstream ss;
-  ss << "Continuous collision detected at step: " << step_idx << " of " << step_size;
-  if (sub_step_idx >= 0)
-    ss << " substep: " << sub_step_idx;
-  ss << "\n";
+/** @brief A program flattened into the joint ids and joint trajectory that checkTrajectory consumes */
+struct FlattenedProgram
+{
+  std::vector<tesseract::common::JointId> joint_ids;
+  tesseract::common::TrajArray traj;
+};
 
-  ss << "     Names:";
-  for (const auto& id : joint_ids)
-    ss << " " << id;
-
-  ss << "\n    State0: " << swp0 << "\n    State1: " << swp1 << "\n";
-
-  TESSERACT_LOG_DEBUG("{}", ss.str().c_str());
+const tesseract::command_language::WaypointPoly&
+waypointAt(const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>>& mi,
+           std::size_t i)
+{
+  return mi[i].get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
 }
 
-void printDiscreteDebugInfo(const std::vector<tesseract::common::JointId>& joint_ids,
-                            const Eigen::VectorXd& swp,
-                            std::size_t step_idx,
-                            std::size_t step_size,
-                            long sub_step_idx = -1)
+/** @throws DuplicateJointIdsError if @p ids names a joint more than once */
+void checkNoDuplicateJointIds(std::size_t waypoint_index, const std::vector<tesseract::common::JointId>& ids)
 {
-  std::stringstream ss;
-  ss << "Discrete collision detected at step: " << step_idx << " of " << step_size;
-  if (sub_step_idx >= 0)
-    ss << " substep: " << sub_step_idx;
-  ss << "\n";
-
-  ss << "     Names:";
-  for (const auto& id : joint_ids)
-    ss << " " << id;
-
-  ss << "\n    State: " << swp << "\n";
-
-  TESSERACT_LOG_DEBUG("{}", ss.str().c_str());
+  for (auto it = ids.begin(); it != ids.end(); ++it)
+  {
+    if (std::find(std::next(it), ids.end(), *it) != ids.end())
+      throw DuplicateJointIdsError(waypoint_index, ids, *it);
+  }
 }
+
+/**
+ * @brief Write waypoint @p waypoint_index's values into the same row of @p flat.traj, in @p flat.joint_ids order.
+ *
+ * @p flat.joint_ids must already be free of duplicates. The waypoint must name exactly that set of joints, in any
+ * order: same size, no duplicates and every reference id present, which together make it a permutation.
+ *
+ * @throws JointPositionSizeError if the waypoint does not hold one value per joint id
+ * @throws DuplicateJointIdsError if the waypoint names a joint more than once
+ * @throws InconsistentJointIdsError if the waypoint names a different set of joints than @p flat.joint_ids
+ */
+void writeWaypointRow(FlattenedProgram& flat,
+                      std::size_t waypoint_index,
+                      const tesseract::command_language::WaypointPoly& wp)
+{
+  const std::vector<tesseract::common::JointId>& ids = getJointIds(wp);
+  const Eigen::VectorXd& position = getJointPosition(wp);
+  if (position.size() != static_cast<Eigen::Index>(ids.size()))
+    throw JointPositionSizeError(waypoint_index, ids.size(), static_cast<std::size_t>(position.size()));
+
+  const auto row = static_cast<Eigen::Index>(waypoint_index);
+  if (ids == flat.joint_ids)
+  {
+    flat.traj.row(row) = position.transpose();
+    return;
+  }
+
+  checkNoDuplicateJointIds(waypoint_index, ids);
+  if (ids.size() != flat.joint_ids.size())
+    throw InconsistentJointIdsError(waypoint_index, flat.joint_ids, ids);
+
+  for (std::size_t j = 0; j < flat.joint_ids.size(); ++j)
+  {
+    const auto it = std::find(ids.begin(), ids.end(), flat.joint_ids[j]);
+    if (it == ids.end())
+      throw InconsistentJointIdsError(waypoint_index, flat.joint_ids, ids);
+    flat.traj(row, static_cast<Eigen::Index>(j)) = position(static_cast<Eigen::Index>(std::distance(ids.begin(), it)));
+  }
+}
+
+/**
+ * @brief Flatten a program's move instructions into one joint trajectory.
+ *
+ * The trajectory has one row per move instruction, so step indices match the program's. START_ONLY and END_ONLY
+ * check one state, so only the first (START_ONLY) or last (END_ONLY) waypoint is read and gives the joint ids; the
+ * other rows are NaN because checkTrajectory does not read them in those modes, and other waypoints need not be
+ * seeded or name the same joints. Every other mode reads every waypoint: each must name the same set of joints as the
+ * first, and a waypoint naming them in another order has its values reordered to the first waypoint's order.
+ *
+ * @param mi The program's move instructions, at least one
+ * @param mode The check_program_mode the trajectory will be checked with
+ * @throws DuplicateJointIdsError if a read waypoint names a joint more than once
+ * @throws InconsistentJointIdsError if a read waypoint names a different set of joints than the first
+ * @throws JointPositionSizeError if a read waypoint does not hold one value per joint id
+ */
+FlattenedProgram
+flattenProgram(const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>>& mi,
+               tesseract::collision::CollisionCheckProgramType mode)
+{
+  const bool start_only = (mode == tesseract::collision::CollisionCheckProgramType::START_ONLY);
+  const bool end_only = (mode == tesseract::collision::CollisionCheckProgramType::END_ONLY);
+  const std::size_t reference = end_only ? mi.size() - 1 : 0;
+
+  FlattenedProgram flat;
+  flat.joint_ids = getJointIds(waypointAt(mi, reference));
+  checkNoDuplicateJointIds(reference, flat.joint_ids);
+  const auto num_rows = static_cast<Eigen::Index>(mi.size());
+  const auto num_joints = static_cast<Eigen::Index>(flat.joint_ids.size());
+
+  if (start_only || end_only)
+  {
+    flat.traj.setConstant(num_rows, num_joints, std::numeric_limits<double>::quiet_NaN());
+    writeWaypointRow(flat, reference, waypointAt(mi, reference));
+    return flat;
+  }
+
+  flat.traj.resize(num_rows, num_joints);
+  for (std::size_t i = 0; i < mi.size(); ++i)
+    writeWaypointRow(flat, i, waypointAt(mi, i));
+  return flat;
+}
+
+/** @brief The kind of check a contact report describes, which fixes its wording and whether it shows one or two states
+ */
+enum class ContactReportKind : std::uint8_t
+{
+  DISCRETE,
+  CONTINUOUS
+};
+
+/**
+ * @brief Log one debug report per colliding substep, naming the joints.
+ *
+ * checkTrajectory logs these reports itself only for START_ONLY and END_ONLY, so they are rebuilt here from the
+ * results for every other mode. Does nothing unless debug logging is enabled.
+ */
+void logContactReports(const tesseract::collision::ContactTrajectoryResults& results,
+                       const tesseract::collision::CollisionCheckConfig& config,
+                       ContactReportKind kind)
+{
+  if (!tesseract::common::isLogLevelEnabled(spdlog::level::debug))
+    return;
+
+  if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::START_ONLY ||
+      config.check_program_mode == tesseract::collision::CollisionCheckProgramType::END_ONLY)
+    return;
+
+  const char* label = (kind == ContactReportKind::CONTINUOUS) ? "Continuous" : "Discrete";
+  for (const auto& step : results.steps)
+  {
+    for (const auto& substep : step.substeps)
+    {
+      if (!substep)
+        continue;
+
+      std::stringstream ss;
+      ss << label << " collision detected at step: " << step.step << " of " << (results.total_steps - 1);
+      if (step.total_substeps > 1)
+        ss << " substep: " << substep.substep;
+      ss << "\n     Names:";
+      for (const auto& id : results.joint_ids)
+        ss << " " << id.name();
+
+      if (kind == ContactReportKind::CONTINUOUS)
+        ss << "\n    State0: " << substep.state0.transpose() << "\n    State1: " << substep.state1.transpose() << "\n";
+      else
+        ss << "\n    State: " << substep.state0.transpose() << "\n";
+
+      TESSERACT_LOG_DEBUG("{}", ss.str());
+    }
+  }
+}
+}  // namespace
 
 tesseract::collision::ContactTrajectoryResults
 contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contacts,
@@ -350,282 +474,18 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
     throw std::runtime_error("contactCheckProgram was given an CollisionEvaluatorType that is inconsistent with the "
                              "ContactManager type (Continuous)");
 
-  // Flatten results
-  std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>> mi =
+  const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>> mi =
       program.flatten(tesseract::command_language::moveFilter);
 
   if (mi.size() < 2)
     throw std::runtime_error("contactCheckProgram was given continuous contact manager with a trajectory that only has "
                              "one state.");
 
-  bool debug_logging = tesseract::common::isLogLevelEnabled(spdlog::level::debug);
-
-  // Grab the first waypoint to get the joint ids
-  const auto& wp0 = mi.front().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
-  const auto joint_ids = getJointIds(wp0);
-  tesseract::collision::ContactTrajectoryResults traj_contacts(joint_ids, static_cast<int>(mi.size()));
-
-  contacts.clear();
-  contacts.reserve(mi.size());
-
-  const auto& active_link_ids = manager.getActiveCollisionObjects();
-
-  tesseract::common::LinkIdTransformMap link_transforms;
-  tesseract::common::LinkIdTransformMap link_transforms1;
-
-  /** @brief Making this thread_local does not help because it is not called enough during planning */
-  tesseract::collision::ContactResultMap state_results;
-  tesseract::collision::ContactResultMap sub_state_results;
-
-  if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::START_ONLY)
-  {
-    const auto& joint_positions =
-        getJointPosition(mi.front().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-    state_solver.getLinkTransforms(link_transforms, joint_ids, joint_positions);
-    sub_state_results.clear();
-    tesseract::environment::checkTrajectoryState(sub_state_results, manager, link_transforms, config.contact_request);
-
-    if (!sub_state_results.empty())
-    {
-      traj_contacts.addContact(
-          0, 0, 1, joint_positions, joint_positions, joint_positions, joint_positions, sub_state_results);
-      // Always use addInterpolatedCollisionResults so cc_type is defined correctly.
-      // The manager tests this one state as a zero length cast, so the contact is a point in time
-      // rather than a sweep, and the state is the program's start by definition of START_ONLY.
-      state_results.addInterpolatedCollisionResults(sub_state_results, 0, 0, active_link_ids, 0, true);
-      if (debug_logging)
-        printContinuousDebugInfo(joint_ids, joint_positions, joint_positions, 0, mi.size() - 1);
-    }
-    contacts.push_back(state_results);
-    return traj_contacts;
-  }
-
-  if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::END_ONLY)
-  {
-    const auto& joint_positions =
-        getJointPosition(mi.back().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-    state_solver.getLinkTransforms(link_transforms, joint_ids, joint_positions);
-    sub_state_results.clear();
-    tesseract::environment::checkTrajectoryState(sub_state_results, manager, link_transforms, config.contact_request);
-
-    if (!sub_state_results.empty())
-    {
-      traj_contacts.addContact(static_cast<int>(mi.size() - 1),
-                               0,
-                               1,
-                               joint_positions,
-                               joint_positions,
-                               joint_positions,
-                               joint_positions,
-                               sub_state_results);
-      // Always use addInterpolatedCollisionResults so cc_type is defined correctly.
-      // The manager tests this one state as a zero length cast, so the contact is a point in time
-      // rather than a sweep, and the state is the program's end by definition of END_ONLY.
-      state_results.addInterpolatedCollisionResults(sub_state_results, 1, 1, active_link_ids, 1.0, true);
-      if (debug_logging)
-        printContinuousDebugInfo(joint_ids, joint_positions, joint_positions, 0, mi.size() - 1);
-    }
-    contacts.push_back(state_results);
-    return traj_contacts;
-  }
-
-  if (config.type == tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS)
-  {
-    assert(config.longest_valid_segment_length > 0);
-
-    bool found = false;
-    for (std::size_t iStep = 0; iStep < mi.size() - 1; ++iStep)
-    {
-      state_results.clear();
-
-      const auto& joint_positions0 =
-          getJointPosition(mi.at(iStep).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-      const auto& joint_positions1 =
-          getJointPosition(mi.at(iStep + 1).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-
-      // TODO: Should check joint names and make sure they are in the same order
-      double dist = (joint_positions1 - joint_positions0).norm();
-      if (dist > config.longest_valid_segment_length)
-      {
-        auto cnt = static_cast<long>(std::ceil(dist / config.longest_valid_segment_length)) + 1;
-        tesseract::common::TrajArray subtraj(cnt, joint_positions0.size());
-        for (long iVar = 0; iVar < joint_positions0.size(); ++iVar)
-          subtraj.col(iVar) = Eigen::VectorXd::LinSpaced(cnt, joint_positions0(iVar), joint_positions1(iVar));
-
-        // n sub-states give n - 1 casts, so the cast marking the segment end is one below the
-        // count. The count keeps the time normalisation: cast i spans [i * dt, (i + 1) * dt].
-        // The index stays independent of end_idx: when a check_program_mode trims end_idx, the
-        // last cast visited is not the segment end and a contact there is genuinely between.
-        const auto sub_segment_count = static_cast<int>(subtraj.rows() - 1);
-        const int sub_segment_last_index = sub_segment_count - 1;
-
-        // Update start and end index based on collision check program mode
-        long start_idx{ 0 };
-        long end_idx(subtraj.rows() - 1);
-        if (iStep == 0)
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-            ++start_idx;
-        }
-        if (iStep == (mi.size() - 2))
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-            --end_idx;
-        }
-
-        for (long iSubStep = start_idx; iSubStep < end_idx; ++iSubStep)
-        {
-          state_solver.getLinkTransforms(link_transforms, joint_ids, subtraj.row(iSubStep));
-          state_solver.getLinkTransforms(link_transforms1, joint_ids, subtraj.row(iSubStep + 1));
-          sub_state_results.clear();
-          tesseract::environment::checkTrajectorySegment(
-              sub_state_results, manager, link_transforms, link_transforms1, config.contact_request);
-          if (!sub_state_results.empty())
-          {
-            found = true;
-            traj_contacts.addContact(static_cast<int>(iStep),
-                                     static_cast<int>(iSubStep),
-                                     static_cast<int>(subtraj.rows()),
-                                     joint_positions0,
-                                     joint_positions1,
-                                     subtraj.row(iSubStep),
-                                     subtraj.row(iSubStep + 1),
-                                     sub_state_results);
-
-            if (debug_logging)
-              printContinuousDebugInfo(
-                  joint_ids, subtraj.row(iSubStep), subtraj.row(iSubStep + 1), iStep, mi.size() - 1, iSubStep);
-
-            double segment_dt = (sub_segment_count > 0) ? 1.0 / static_cast<double>(sub_segment_count) : 0.0;
-            state_results.addInterpolatedCollisionResults(
-                sub_state_results, iSubStep, sub_segment_last_index, active_link_ids, segment_dt, false);
-            // If only one contact per step is requested, stop checking additional substates for this step
-            if (config.exit_condition == tesseract::collision::CollisionCheckExitType::ONE_PER_STEP)
-              break;
-          }
-
-          if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-            break;
-        }
-        contacts.push_back(state_results);
-
-        if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-          break;
-      }
-      else
-      {
-        // Update start and end index based on collision check program mode
-        if (iStep == 0)
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-          {
-            contacts.emplace_back();
-            continue;
-          }
-        }
-        if (iStep == (mi.size() - 2))
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-            continue;
-        }
-
-        const auto joint_ids0 =
-            getJointIds(mi.at(iStep).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-        const auto joint_ids1 =
-            getJointIds(mi.at(iStep + 1).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-
-        state_solver.getLinkTransforms(link_transforms, joint_ids0, joint_positions0);
-        state_solver.getLinkTransforms(link_transforms1, joint_ids1, joint_positions1);
-
-        tesseract::environment::checkTrajectorySegment(
-            state_results, manager, link_transforms, link_transforms1, config.contact_request);
-        if (!state_results.empty())
-        {
-          found = true;
-          traj_contacts.addContact(static_cast<int>(iStep),
-                                   0,
-                                   1,
-                                   joint_positions0,
-                                   joint_positions1,
-                                   joint_positions0,
-                                   joint_positions1,
-                                   state_results);
-
-          if (debug_logging)
-            printContinuousDebugInfo(joint_ids, joint_positions0, joint_positions1, iStep, mi.size() - 1);
-        }
-        contacts.push_back(state_results);
-
-        if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-          break;
-      }
-    }
-  }
-  else
-  {
-    std::size_t start_idx{ 0 };
-    std::size_t end_idx(mi.size() - 1);
-    if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START ||
-        config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-    {
-      contacts.emplace_back();
-      ++start_idx;
-    }
-
-    if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END ||
-        config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-      --end_idx;
-
-    bool found = false;
-    for (std::size_t iStep = start_idx; iStep < end_idx; ++iStep)
-    {
-      state_results.clear();
-
-      const auto joint_ids0 =
-          getJointIds(mi.at(iStep).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-      const auto& joint_positions0 =
-          getJointPosition(mi.at(iStep).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-
-      const auto joint_ids1 =
-          getJointIds(mi.at(iStep + 1).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-      const auto& joint_positions1 =
-          getJointPosition(mi.at(iStep + 1).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-
-      state_solver.getLinkTransforms(link_transforms, joint_ids0, joint_positions0);
-      state_solver.getLinkTransforms(link_transforms1, joint_ids1, joint_positions1);
-
-      tesseract::environment::checkTrajectorySegment(
-          state_results, manager, link_transforms, link_transforms1, config.contact_request);
-      if (!state_results.empty())
-      {
-        found = true;
-        traj_contacts.addContact(static_cast<int>(iStep),
-                                 0,
-                                 1,
-                                 joint_positions0,
-                                 joint_positions1,
-                                 joint_positions0,
-                                 joint_positions1,
-                                 state_results);
-
-        if (debug_logging)
-          printContinuousDebugInfo(joint_ids, joint_positions0, joint_positions1, iStep, mi.size() - 1);
-      }
-      contacts.push_back(state_results);
-
-      if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-        break;
-    }
-  }
-
-  if (debug_logging && traj_contacts)
-    std::cout << traj_contacts.trajectoryCollisionResultsTable().str();
-
-  return traj_contacts;
+  const FlattenedProgram flat = flattenProgram(mi, config.check_program_mode);
+  tesseract::collision::ContactTrajectoryResults results =
+      tesseract::environment::checkTrajectory(contacts, manager, state_solver, flat.joint_ids, flat.traj, config);
+  logContactReports(results, config, ContactReportKind::CONTINUOUS);
+  return results;
 }
 
 tesseract::collision::ContactTrajectoryResults
@@ -640,376 +500,17 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
     throw std::runtime_error("contactCheckProgram was given an CollisionEvaluatorType that is inconsistent with the "
                              "ContactManager type (Discrete)");
 
-  // Flatten results
-  std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>> mi =
+  const std::vector<std::reference_wrapper<const tesseract::command_language::InstructionPoly>> mi =
       program.flatten(tesseract::command_language::moveFilter);
 
   if (mi.empty())
-    throw std::runtime_error("contactCheckProgram was given continuous contact manager with empty trajectory.");
+    throw std::runtime_error("contactCheckProgram was given discrete contact manager with empty trajectory.");
 
-  bool debug_logging = tesseract::common::isLogLevelEnabled(spdlog::level::debug);
-
-  // Grab the first waypoint to get the joint ids
-  const auto& dwp0 = mi.front().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
-  const auto joint_ids = getJointIds(dwp0);
-  tesseract::collision::ContactTrajectoryResults traj_contacts(joint_ids, static_cast<int>(mi.size()));
-
-  contacts.clear();
-  contacts.reserve(mi.size());
-
-  const auto& active_link_ids = manager.getActiveCollisionObjects();
-
-  tesseract::common::LinkIdTransformMap link_transforms;
-
-  /** @brief Making this thread_local does not help because it is not called enough during planning */
-  tesseract::collision::ContactResultMap state_results;
-  tesseract::collision::ContactResultMap sub_state_results;
-
-  if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::START_ONLY)
-  {
-    const auto& joint_positions =
-        getJointPosition(mi.front().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-    state_solver.getLinkTransforms(link_transforms, joint_ids, joint_positions);
-    sub_state_results.clear();
-    tesseract::environment::checkTrajectoryState(sub_state_results, manager, link_transforms, config.contact_request);
-
-    if (!sub_state_results.empty())
-    {
-      traj_contacts.addContact(
-          0, 0, 1, joint_positions, joint_positions, joint_positions, joint_positions, sub_state_results);
-      // Always use addInterpolatedCollisionResults so cc_type is defined correctly
-      state_results.addInterpolatedCollisionResults(sub_state_results, 0, 0, active_link_ids, 0, true);
-      if (debug_logging)
-        printDiscreteDebugInfo(joint_ids, joint_positions, 0, mi.size() - 1);
-    }
-    contacts.push_back(state_results);
-    return traj_contacts;
-  }
-
-  if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::END_ONLY)
-  {
-    const auto& joint_positions =
-        getJointPosition(mi.back().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-    state_solver.getLinkTransforms(link_transforms, joint_ids, joint_positions);
-    sub_state_results.clear();
-    tesseract::environment::checkTrajectoryState(sub_state_results, manager, link_transforms, config.contact_request);
-
-    if (!sub_state_results.empty())
-    {
-      traj_contacts.addContact(static_cast<int>(mi.size() - 1),
-                               0,
-                               1,
-                               joint_positions,
-                               joint_positions,
-                               joint_positions,
-                               joint_positions,
-                               sub_state_results);
-      // Always use addInterpolatedCollisionResults so cc_type is defined correctly.
-      // This check is the trajectory's true final state by definition of END_ONLY: tag it Time1.
-      state_results.addInterpolatedCollisionResults(sub_state_results, 1, 1, active_link_ids, 1.0, true);
-      if (debug_logging)
-        printDiscreteDebugInfo(joint_ids, joint_positions, 0, mi.size() - 1);
-    }
-    contacts.push_back(state_results);
-    return traj_contacts;
-  }
-
-  if (mi.size() == 1)
-  {
-    if (config.check_program_mode != tesseract::collision::CollisionCheckProgramType::ALL)
-      return traj_contacts;
-
-    auto sub_segment_last_index = static_cast<int>(mi.size() - 1);
-    state_results.clear();
-    const auto& joint_positions =
-        getJointPosition(mi.front().get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint());
-    state_solver.getLinkTransforms(link_transforms, joint_ids, joint_positions);
-
-    sub_state_results.clear();
-    tesseract::environment::checkTrajectoryState(sub_state_results, manager, link_transforms, config.contact_request);
-
-    if (!sub_state_results.empty())
-    {
-      traj_contacts.addContact(
-          0, 0, 1, joint_positions, joint_positions, joint_positions, joint_positions, sub_state_results);
-
-      if (debug_logging)
-        printDiscreteDebugInfo(joint_ids, joint_positions, 0, mi.size() - 1);
-    }
-
-    double segment_dt = (sub_segment_last_index > 0) ? 1.0 / static_cast<double>(sub_segment_last_index) : 0.0;
-    state_results.addInterpolatedCollisionResults(
-        sub_state_results, 0, sub_segment_last_index, active_link_ids, segment_dt, true);
-    contacts.push_back(state_results);
-
-    if (debug_logging && traj_contacts)
-      std::cout << traj_contacts.trajectoryCollisionResultsTable().str();
-
-    return traj_contacts;
-  }
-
-  if (config.type == tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE)
-  {
-    assert(config.longest_valid_segment_length > 0);
-
-    bool found = false;
-    for (std::size_t iStep = 0; iStep < (mi.size() - 1); ++iStep)
-    {
-      state_results.clear();
-
-      const auto& wp0 = mi.at(iStep).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
-      const std::vector<tesseract::common::JointId>& joint_ids = getJointIds(wp0);
-      const Eigen::VectorXd& p0 = getJointPosition(wp0);
-
-      const auto& wp1 = mi.at(iStep + 1).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
-      const Eigen::VectorXd& p1 = getJointPosition(wp1);
-      const double dist = (p1 - p0).norm();
-
-      if (dist > config.longest_valid_segment_length)
-      {
-        auto cnt = static_cast<int>(std::ceil(dist / config.longest_valid_segment_length)) + 1;
-        tesseract::common::TrajArray subtraj(cnt, p0.size());
-        for (long iVar = 0; iVar < p0.size(); ++iVar)
-          subtraj.col(iVar) = Eigen::VectorXd::LinSpaced(cnt, p0(iVar), p1(iVar));
-
-        tesseract::collision::ContactTrajectoryStepResults::UPtr step_contacts;
-
-        if (debug_logging)
-        {
-          step_contacts = std::make_unique<tesseract::collision::ContactTrajectoryStepResults>(
-              iStep + 1, p0, p1, static_cast<int>(subtraj.rows()));
-        }
-
-        auto sub_segment_last_index = static_cast<int>(subtraj.rows() - 1);
-
-        // Update start and end index based on collision check program mode
-        long start_idx{ 0 };
-        long end_idx(subtraj.rows() - 1);
-        if (iStep == 0)
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-            ++start_idx;
-        }
-        if (iStep == (mi.size() - 2))
-        {
-          // This is the last segment so check the last state
-          end_idx = subtraj.rows();
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-            --end_idx;
-        }
-
-        for (long iSubStep = start_idx; iSubStep < end_idx; ++iSubStep)
-        {
-          state_solver.getLinkTransforms(link_transforms, joint_ids, subtraj.row(iSubStep));
-          sub_state_results.clear();
-          tesseract::environment::checkTrajectoryState(
-              sub_state_results, manager, link_transforms, config.contact_request);
-          if (!sub_state_results.empty())
-          {
-            found = true;
-            traj_contacts.addContact(static_cast<int>(iStep),
-                                     static_cast<int>(iSubStep),
-                                     static_cast<int>(subtraj.rows()),
-                                     p0,
-                                     p1,
-                                     subtraj.row(iSubStep),
-                                     subtraj.row(iSubStep),
-                                     sub_state_results);
-
-            if (debug_logging)
-              printDiscreteDebugInfo(joint_ids, subtraj.row(iSubStep), iStep, mi.size() - 1, iSubStep);
-
-            double segment_dt = (sub_segment_last_index > 0) ? 1.0 / static_cast<double>(sub_segment_last_index) : 0.0;
-            state_results.addInterpolatedCollisionResults(
-                sub_state_results, iSubStep, sub_segment_last_index, active_link_ids, segment_dt, true);
-            // If only one contact per step is requested, stop checking additional substates for this step
-            if (config.exit_condition == tesseract::collision::CollisionCheckExitType::ONE_PER_STEP)
-              break;
-          }
-
-          if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-            break;
-        }
-        contacts.push_back(state_results);
-
-        if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-          break;
-      }
-      else
-      {
-        if (iStep == 0 && mi.size() == 2)
-        {
-          if (config.check_program_mode != tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START &&
-              config.check_program_mode != tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-          {
-            state_solver.getLinkTransforms(link_transforms, joint_ids, p0);
-            sub_state_results.clear();
-            tesseract::environment::checkTrajectoryState(
-                sub_state_results, manager, link_transforms, config.contact_request);
-            if (!sub_state_results.empty())
-            {
-              found = true;
-              traj_contacts.addContact(static_cast<int>(iStep), 0, 1, p0, p1, p0, p0, sub_state_results);
-              state_results.addInterpolatedCollisionResults(sub_state_results, 0, 0, active_link_ids, 0, true);
-
-              if (debug_logging)
-                printDiscreteDebugInfo(joint_ids, p0, iStep, mi.size() - 1);
-            }
-
-            if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-            {
-              contacts.push_back(state_results);
-              break;
-            }
-          }
-
-          if (config.check_program_mode != tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END &&
-              config.check_program_mode != tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-          {
-            state_solver.getLinkTransforms(link_transforms, joint_ids, p1);
-            sub_state_results.clear();
-            tesseract::environment::checkTrajectoryState(
-                sub_state_results, manager, link_transforms, config.contact_request);
-            if (!sub_state_results.empty())
-            {
-              found = true;
-              traj_contacts.addContact(static_cast<int>(iStep), 1, 2, p0, p1, p1, p1, sub_state_results);
-              state_results.addInterpolatedCollisionResults(sub_state_results, 1, 1, active_link_ids, 1, true);
-
-              if (debug_logging)
-                printDiscreteDebugInfo(joint_ids, p1, iStep, mi.size() - 1, 1);
-            }
-
-            if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-            {
-              contacts.push_back(state_results);
-              break;
-            }
-          }
-
-          contacts.push_back(state_results);
-          break;
-        }
-
-        if (iStep == 0)
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-          {
-            contacts.emplace_back();
-            continue;
-          }
-        }
-
-        state_solver.getLinkTransforms(link_transforms, joint_ids, p0);
-        sub_state_results.clear();
-        tesseract::environment::checkTrajectoryState(
-            sub_state_results, manager, link_transforms, config.contact_request);
-        if (!sub_state_results.empty())
-        {
-          found = true;
-          traj_contacts.addContact(static_cast<int>(iStep), 0, 1, p0, p1, p0, p0, sub_state_results);
-          state_results.addInterpolatedCollisionResults(sub_state_results, 0, 0, active_link_ids, 0, true);
-
-          if (debug_logging)
-            printDiscreteDebugInfo(joint_ids, p0, iStep, mi.size() - 1);
-        }
-
-        if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-        {
-          contacts.push_back(state_results);
-          break;
-        }
-
-        // If last segment check the end state
-        if (iStep == (mi.size() - 2))
-        {
-          if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END ||
-              config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-          {
-            contacts.push_back(state_results);
-            continue;
-          }
-
-          state_solver.getLinkTransforms(link_transforms, joint_ids, p1);
-          sub_state_results.clear();
-          tesseract::environment::checkTrajectoryState(
-              sub_state_results, manager, link_transforms, config.contact_request);
-          if (!sub_state_results.empty())
-          {
-            found = true;
-            traj_contacts.addContact(static_cast<int>(iStep), 1, 2, p0, p1, p1, p1, sub_state_results);
-            state_results.addInterpolatedCollisionResults(sub_state_results, 1, 1, active_link_ids, 1, true);
-
-            if (debug_logging)
-              printDiscreteDebugInfo(joint_ids, p1, iStep, mi.size() - 1, 1);
-          }
-
-          if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-          {
-            contacts.push_back(state_results);
-            break;
-          }
-        }
-
-        contacts.push_back(state_results);
-      }
-    }
-  }
-  else
-  {
-    std::size_t start_idx{ 0 };
-    std::size_t end_idx(mi.size());
-
-    if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_START ||
-        config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-    {
-      contacts.emplace_back();
-      ++start_idx;
-    }
-
-    if (config.check_program_mode == tesseract::collision::CollisionCheckProgramType::ALL_EXCEPT_END ||
-        config.check_program_mode == tesseract::collision::CollisionCheckProgramType::INTERMEDIATE_ONLY)
-      --end_idx;
-
-    bool found = false;
-    for (std::size_t iStep = start_idx; iStep < end_idx; ++iStep)
-    {
-      state_results.clear();
-
-      const auto& wp0 = mi.at(iStep).get().as<tesseract::command_language::MoveInstructionPoly>().getWaypoint();
-      const std::vector<tesseract::common::JointId>& joint_ids = getJointIds(wp0);
-      const Eigen::VectorXd& p0 = getJointPosition(wp0);
-
-      state_solver.getLinkTransforms(link_transforms, joint_ids, p0);
-      sub_state_results.clear();
-      tesseract::environment::checkTrajectoryState(sub_state_results, manager, link_transforms, config.contact_request);
-      if (!sub_state_results.empty())
-      {
-        found = true;
-        traj_contacts.addContact(static_cast<int>(iStep), 0, 1, p0, p0, p0, p0, sub_state_results);
-        // Only the trajectory's true final state is tagged Time1; a state visited last because
-        // ALL_EXCEPT_END/INTERMEDIATE_ONLY stopped the walk early is not the trajectory's end.
-        const bool is_final_state = (iStep == mi.size() - 1);
-        state_results.addInterpolatedCollisionResults(
-            sub_state_results, is_final_state ? 1 : 0, 1, active_link_ids, is_final_state ? 1.0 : 0.0, true);
-
-        if (debug_logging)
-          printDiscreteDebugInfo(joint_ids, p0, iStep, mi.size() - 1);
-      }
-      contacts.push_back(state_results);
-
-      if (found && (config.exit_condition == tesseract::collision::CollisionCheckExitType::FIRST))
-        break;
-    }
-  }
-
-  if (debug_logging && traj_contacts)
-    std::cout << traj_contacts.trajectoryCollisionResultsTable().str();
-
-  return traj_contacts;
+  const FlattenedProgram flat = flattenProgram(mi, config.check_program_mode);
+  tesseract::collision::ContactTrajectoryResults results =
+      tesseract::environment::checkTrajectory(contacts, manager, state_solver, flat.joint_ids, flat.traj, config);
+  logContactReports(results, config, ContactReportKind::DISCRETE);
+  return results;
 }
 
 }  // namespace tesseract::motion_planners
