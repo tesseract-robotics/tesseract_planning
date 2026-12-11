@@ -107,15 +107,19 @@ protected:
                                tesseract::collision::DiscreteContactManager& contact_checker,
                                const Eigen::VectorXd& seed = Eigen::VectorXd());
 
+  /** @param check_collision Reject a goal in collision; false when collision checking is disabled for the profile */
   static void applyGoalStates(ompl::geometric::SimpleSetup& simple_setup,
                               const Eigen::VectorXd& joint_waypoint,
                               const tesseract::kinematics::JointGroup& manip,
-                              tesseract::collision::DiscreteContactManager& contact_checker);
+                              tesseract::collision::DiscreteContactManager& contact_checker,
+                              bool check_collision);
 
+  /** @param check_collision Reject a start in collision; false when collision checking is disabled for the profile */
   static void applyStartStates(ompl::geometric::SimpleSetup& simple_setup,
                                const Eigen::VectorXd& joint_waypoint,
                                const tesseract::kinematics::JointGroup& manip,
-                               tesseract::collision::DiscreteContactManager& contact_checker);
+                               tesseract::collision::DiscreteContactManager& contact_checker,
+                               bool check_collision);
 
   /**
    * @brief Create state sampler allocator
