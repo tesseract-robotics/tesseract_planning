@@ -173,7 +173,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, test2)  // NOLINT
 
   Trajectory trajectory(Path(waypoints, 100.0), max_velocities, max_accelerations, 10.0);
   EXPECT_TRUE(trajectory.isValid());
-  EXPECT_DOUBLE_EQ(1922.1469276761666, trajectory.getDuration());
+  EXPECT_DOUBLE_EQ(1932.2674857964464, trajectory.getDuration());
 
   // Test start matches
   PathData path_data = trajectory.getPathData(0);
@@ -215,7 +215,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, test3)  // NOLINT
 
   Trajectory trajectory(Path(waypoints, 100.0), max_velocities, max_accelerations);
   EXPECT_TRUE(trajectory.isValid());
-  EXPECT_DOUBLE_EQ(1919.5597913723047, trajectory.getDuration());
+  EXPECT_DOUBLE_EQ(1919.5598216852375, trajectory.getDuration());
 
   // Test start matches
   PathData path_data = trajectory.getPathData(0);
@@ -4078,6 +4078,67 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, forwardPassLeavesTheVelocityLimitCur
   a << 1.4748178609391402, 1.0247674917689458, 0.61461463334444733, 1.0605848298013938, 0.90384388297633567,
       0.95249452903673926;
   expectWithinScaledLimits(Path(asWaypoints(waypoints), 0.1, scales), v, a, 0.001);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, integrationStepsKeepTheLimitsAtBothEnds)  // NOLINT
+{
+  // Each integration step takes a constant acceleration, the bound read at one of its ends. On a tight blend the bound
+  // changes fast along the path, most of all where the pass gains room to accelerate, and must hold at the step's other
+  // end too. The first program has no limit factors; in the second the forward pass gains room at a blend's middle,
+  // where the acceleration factor steps up, and in the third the backward pass, where it steps down
+  const std::list<Eigen::VectorXd> forward_waypoints{ Eigen::Vector2d(0, 0),
+                                                      Eigen::Vector2d(0.054536884686292635, 0.0082979800052597422),
+                                                      Eigen::Vector2d(-0.0039294932026787202, -0.00029396114713260355),
+                                                      Eigen::Vector2d(-0.37714408020648182, -0.070662385579460585),
+                                                      Eigen::Vector2d(-0.33569665020484907, 0.29871924241886449),
+                                                      Eigen::Vector2d(-0.52057748223629452, 0.05867429843985178) };
+  const Eigen::Vector2d forward_v(1.1793840710608527, 0.9571561440683416);
+  const Eigen::Vector2d forward_a(1.4534836512938809, 1.1169831646476607);
+  {
+    SCOPED_TRACE("no limit factors");
+    expectWithinScaledLimits(Path(forward_waypoints, 0.1), forward_v, forward_a);
+  }
+  {
+    SCOPED_TRACE("forward pass after an acceleration step up");
+    const std::vector<LimitScale> scales{
+      { 0.7, 0.7 }, { 0.5, 0.5 }, { 0.7, 0.7 }, { 0.7, 0.7 }, { 1, 1 }, { 0.2, 0.2 }
+    };
+    expectWithinScaledLimits(Path(forward_waypoints, 0.02, scales), forward_v, forward_a, 0.0005);
+  }
+  {
+    SCOPED_TRACE("backward pass before an acceleration step down");
+    const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                                Eigen::Vector2d(0.36088654919456203, 0.25422230628902814),
+                                                Eigen::Vector2d(0.39422027797183118, 0.11604246044052322),
+                                                Eigen::Vector2d(0.3454627116427027, -0.053754144503167733),
+                                                Eigen::Vector2d(0.36776207333207994, 0.021648706685897426),
+                                                Eigen::Vector2d(0.061000766257349126, 0.0776385664125816),
+                                                Eigen::Vector2d(0.19197210053193456, 0.021145766394448401),
+                                                Eigen::Vector2d(0.4145846979152471, 0.20065141002418724) };
+    const std::vector<LimitScale> scales{ { 0.35, 1 },   { 0.5, 0.5 },  { 1, 0.2 }, { 0.7, 1 },
+                                          { 0.35, 0.5 }, { 0.5, 0.35 }, { 1, 0.7 }, { 0.2, 0.2 } };
+    const Eigen::Vector2d v(1.1554896196671534, 0.96955471202391541);
+    const Eigen::Vector2d a(0.96692217234479605, 0.87902219544255678);
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  }
+  {
+    // A forward step ends on a segment end inside a blend where a joint reverses, so the feasible range after it is
+    // that before it mirrored: the step's end must be read on the step's own segment
+    SCOPED_TRACE("forward step ending where a joint reverses");
+    const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                                Eigen::Vector2d(-0.22966103095733859, 0.18534744461415045),
+                                                Eigen::Vector2d(-0.45932206191467717, 1.0187053978150118e-10),
+                                                Eigen::Vector2d(-0.22966579354693603, -0.18534744441040937),
+                                                Eigen::Vector2d(-0.45932206193010711, -0.37069488892268931),
+                                                Eigen::Vector2d(-0.22966579334831558, -0.55604233343496923),
+                                                Eigen::Vector2d(-0.45932206186258839, -0.74138977794724914),
+                                                Eigen::Vector2d(-0.68897833037686118, -0.5560423335637309) };
+    const std::vector<LimitScale> scales{ { 1, 0.7 },   { 0.35, 0.7 }, { 0.7, 1 },   { 0.5, 1 },
+                                          { 0.2, 0.5 }, { 0.5, 0.2 },  { 0.2, 0.2 }, { 0.35, 0.35 } };
+    const Eigen::Vector2d v(1.4782444067209002, 0.95502572900821148);
+    const Eigen::Vector2d a(1.2745878962320583, 0.68426743268442847);
+    expectWithinScaledLimits(Path(waypoints, 0.1, scales), v, a);
+  }
 }
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, randomlyScaledProgramsKeepTheirLimits)  // NOLINT

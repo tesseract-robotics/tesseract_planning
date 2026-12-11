@@ -1602,20 +1602,41 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
       ++next_discontinuity;
     }
 
-    double old_path_pos = path_pos;
-    double old_path_vel = path_vel;
-
-    path_vel += time_step_ * acceleration;
-    path_pos += time_step_ * 0.5 * (old_path_vel + path_vel);
+    const double old_path_pos = path_pos;
+    const double old_path_vel = path_vel;
 
     // Every step that crosses a discontinuity ends on it, so none goes on with the acceleration of the segment before,
     // and none ends just past it, which would add an almost identical step in the next run
-    // (https://github.com/ros-planning/moveit/issues/1665)
-    if (next_discontinuity != switching_points.end() && path_pos > next_discontinuity->first)
+    // (https://github.com/ros-planning/moveit/issues/1665). The step that crosses the end of the path ends there
+    const auto take_step = [&](double step_acceleration) {
+      path_vel = old_path_vel + (time_step_ * step_acceleration);
+      path_pos = old_path_pos + (time_step_ * 0.5 * (old_path_vel + path_vel));
+      double clip_pos{ path_pos };
+      if (next_discontinuity != switching_points.end() && path_pos > next_discontinuity->first)
+        clip_pos = next_discontinuity->first;
+      else if (path_pos >= path_.getLength())
+        clip_pos = path_.getLength();
+      else
+        return;
+      path_vel = old_path_vel + (clip_pos - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
+      path_pos = clip_pos;
+    };
+    take_step(acceleration);
+
+    // The step's constant acceleration, the maximum at its start, must not exceed the maximum at its end either (Kunz
+    // and Stilman 2012, (21)-(23)): where it does, the step is taken again at the maximum at its end. The end is read
+    // on the step's own segment. Where the bounds there admit no acceleration ((24) fails: above the acceleration limit
+    // curve, Section VII), the step is kept and left to the hit check below, which reads the step's own segment only at
+    // a limit step
+    const bool on_discontinuity = next_discontinuity != switching_points.end() && path_pos == next_discontinuity->first;
+    const double end_pos =
+        on_discontinuity ? std::nextafter(path_pos, -std::numeric_limits<double>::infinity()) : path_pos;
+    const double end_vel = path_vel;
+    const double end_acceleration = getMinMaxPathAcceleration(end_pos, end_vel, true);
+    if (end_acceleration < acceleration && getMinMaxPathAcceleration(end_pos, end_vel, false) <= end_acceleration)
     {
-      path_vel = old_path_vel +
-                 (next_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
-      path_pos = next_discontinuity->first;
+      acceleration = end_acceleration;
+      take_step(acceleration);
     }
 
     // A step clipped onto a limit step lies on the segment before it, whose limits it keeps, while the limit step's
@@ -1629,9 +1650,6 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
     // that keeps them, also where the path ends moving
     if (path_pos >= path_.getLength())
     {
-      path_vel =
-          old_path_vel + (path_.getLength() - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
-      path_pos = path_.getLength();
       path_vel = std::min({ path_vel, getVelocityMaxPathVelocity(path_pos), getAccelerationMaxPathVelocity(path_pos) });
       trajectory.emplace_back(path_pos, path_vel);
       return true;
@@ -1672,7 +1690,9 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
       return false;
     }
 
-    acceleration = getMinMaxPathAcceleration(path_pos, path_vel, true);
+    // The next step's maximum is the one read at this step's end, where the end still lies where it was read
+    acceleration = path_pos == end_pos && path_vel == end_vel ? end_acceleration :
+                                                                getMinMaxPathAcceleration(path_pos, path_vel, true);
 
     // At rest with no acceleration the position never changes and nothing else ends the loop
     if (path_vel == 0 && acceleration == 0)
@@ -1866,27 +1886,53 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
       trajectory.emplace_front(path_pos, path_vel);
       const double old_path_pos = path_pos;
       const double old_path_vel = path_vel;
-      path_vel -= time_step_ * acceleration;
-      path_pos -= time_step_ * 0.5 * (path_vel + old_path_vel);
 
       // A step must not cross a segment end, where the curvature, and with it the feasible acceleration, jumps: end it
       // there, as integrateForward does, and take the next step's acceleration from the segment it lies in
       while (prev_discontinuity != switching_points.rend() &&
              (prev_discontinuity->first >= old_path_pos || !prev_discontinuity->second))
         ++prev_discontinuity;
-      // Taken from the whole step: the clipped one lies on the same line, and can be too short to give it accurately
-      slope = (old_path_vel - path_vel) / (old_path_pos - path_pos);
+      const auto take_step = [&](double step_acceleration) {
+        path_vel = old_path_vel - (time_step_ * step_acceleration);
+        path_pos = old_path_pos - (time_step_ * 0.5 * (path_vel + old_path_vel));
+        // Taken from the whole step: the clipped one lies on the same line, and can be too short to give it accurately
+        slope = (old_path_vel - path_vel) / (old_path_pos - path_pos);
+        if (prev_discontinuity != switching_points.rend() && path_pos <= prev_discontinuity->first)
+        {
+          path_vel = old_path_vel +
+                     (prev_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
+          path_pos = prev_discontinuity->first;
+        }
+      };
+      take_step(acceleration);
+
+      // The step's constant acceleration, the minimum at its upper end, must not fall below the minimum at its lower
+      // end either (Kunz and Stilman 2012, (21)-(23)): where it does, the step is taken again at the minimum at its
+      // lower end. A lower end on a segment end reads the segment that starts there, the step's own. It is read only on
+      // the path. Where the bounds there admit no acceleration ((24) fails: above the acceleration limit curve, Section
+      // VII), the step is kept and left to the crossing test before the next step
+      const double end_pos = path_pos;
+      const double end_vel = path_vel;
+      std::optional<double> end_acceleration;
+      if (path_pos >= 0.0)
+      {
+        end_acceleration = getMinMaxPathAcceleration(end_pos, end_vel, false);
+        if (*end_acceleration > acceleration && *end_acceleration <= getMinMaxPathAcceleration(end_pos, end_vel, true))
+        {
+          acceleration = *end_acceleration;
+          take_step(acceleration);
+        }
+      }
 
       // A step that lands on the segment end takes the next acceleration below it too
-      double acceleration_pos = path_pos;
-      if (prev_discontinuity != switching_points.rend() && path_pos <= prev_discontinuity->first)
-      {
-        path_vel = old_path_vel +
-                   (prev_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
-        path_pos = prev_discontinuity->first;
-        acceleration_pos = std::nextafter(path_pos, -std::numeric_limits<double>::infinity());
-      }
-      acceleration = getMinMaxPathAcceleration(acceleration_pos, path_vel, false);
+      const double acceleration_pos =
+          prev_discontinuity != switching_points.rend() && path_pos == prev_discontinuity->first ?
+              std::nextafter(path_pos, -std::numeric_limits<double>::infinity()) :
+              path_pos;
+      // The next step's minimum is the one read at this step's lower end, where that end still lies where it was read
+      acceleration = end_acceleration && acceleration_pos == end_pos && path_vel == end_vel ?
+                         *end_acceleration :
+                         getMinMaxPathAcceleration(acceleration_pos, path_vel, false);
 
       // A pass that runs into the velocity limit curve where the curve can be followed has passed a velocity switching
       // point the search stepped over (Kunz and Stilman 2012, Section VIII-B). The time-optimal trajectory follows the
