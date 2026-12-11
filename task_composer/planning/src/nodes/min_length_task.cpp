@@ -160,7 +160,7 @@ TaskComposerNodeInfo MinLengthTask::runImpl(TaskComposerContext& context,
 
     if (!response.successful)
     {
-      info.status_message = "MinLengthTask, failed to subdivid!";
+      info.status_message = "MinLengthTask, failed to subdivide: " + response.message;
       TESSERACT_LOG_ERROR("{}", info.status_message.c_str());
       return info;
     }
