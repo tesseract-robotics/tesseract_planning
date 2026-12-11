@@ -26,10 +26,12 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <cstddef>
 #include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/eigen_types.h>
+#include <tesseract/common/fwd.h>
 
 #include <tesseract/collision/fwd.h>
 #include <tesseract/state_solver/fwd.h>
@@ -113,6 +115,31 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
                     const tesseract::scene_graph::StateSolver& state_solver,
                     const tesseract::command_language::CompositeInstruction& program,
                     const tesseract::collision::CollisionCheckConfig& config);
+
+/**
+ * @brief The indices of all invalid steps of a trajectory contact check
+ * @details A step is invalid when any of its substeps reported a contact. The index is the step index of
+ * contactCheckProgram: the index of the move instruction in the flattened program for a discrete check, and the index
+ * of the segment starting at that move instruction for a longest valid segment or continuous check. How many invalid
+ * steps are found depends on the exit condition of the check: CollisionCheckExitType::FIRST stops at the first one,
+ * ONE_PER_STEP and ALL find all of them.
+ * @param results The results returned by contactCheckProgram
+ * @return The invalid step indices, in increasing order and without duplicates
+ */
+std::vector<std::size_t> getInvalidStepIndices(const tesseract::collision::ContactTrajectoryResults& results);
+
+/**
+ * @brief Relax collision margins for validation
+ * @details Every positive margin m, the default and each pair margin, is replaced by max(0, m - margin_relaxation), so
+ * a trajectory planned at margin m is validated at m - margin_relaxation and never at a negative margin. Margins that
+ * are zero or negative, which allow contact or penetration on purpose, are left unchanged.
+ * @param margin_data The collision margins to relax
+ * @param margin_relaxation The non-negative length by which the margins are reduced
+ * @return The relaxed collision margins; equal to margin_data when margin_relaxation is zero
+ * @throws std::invalid_argument if margin_relaxation is negative
+ */
+tesseract::common::CollisionMarginData
+relaxCollisionMarginData(const tesseract::common::CollisionMarginData& margin_data, double margin_relaxation);
 
 }  // namespace tesseract::motion_planners
 
