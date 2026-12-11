@@ -20,9 +20,80 @@ validation is not bypassed.
 `DescartesCollisionEdgeEvaluator` gets its per-thread contact managers from `tesseract::collision::PerThreadContactManager`.
 Its protected members `discrete_contact_manager_`, `continuous_contact_manager_` and `mutex_` are removed, and
 `discrete_contact_managers_` / `continuous_contact_managers_` are now
-`std::unique_ptr<tesseract::collision::PerThread{Discrete,Continuous}ContactManager>` (null when the environment has no
-manager of that type). A subclass gets the calling thread's manager with `discrete_contact_managers_->get()`. The
-evaluator can no longer be copied or moved.
+`std::unique_ptr<tesseract::collision::PerThread{Discrete,Continuous}ContactManager>`. Only the one that
+`collision_check_config_.type` checks with is set; the other is null. A subclass gets the calling thread's manager with
+`discrete_contact_managers_->get()`. The evaluator can no longer be copied or moved.
+
+## Descartes Collision Objects Shared Per Solve
+
+`DescartesMoveProfile::createWaypointSampler` and `createEdgeEvaluator` take a fourth argument,
+`DescartesCollisionCache<FloatType>& collision_cache`. The planner creates one cache per solve. Get the vertex collision
+object from `collision_cache.getCollision(...)` and the collision edge evaluator from
+`collision_cache.getEdgeEvaluator(...)` rather than constructing them, so every waypoint and edge that checks the same
+manipulator with the same configuration shares one object. A profile that builds its own objects still works, but it
+holds one collision world per waypoint again. The planner owns the cache for the whole solve: keep the objects it
+returns, never a reference to the cache (a Python profile must not store it on `self`).
+
+`DescartesCollision` checks on a per-thread clone of its contact manager, so one instance can be shared by samplers
+that run on different threads. Its copy constructor and `clone()` now share those managers instead of cloning them.
+
+## Descartes Vertex Evaluator Replaced by a State Evaluator
+
+`DescartesVertexEvaluator` and `DescartesJointLimitsVertexEvaluator` are removed, with their header
+`descartes_vertex_evaluator.h`. Filter states with a `descartes_light::StateEvaluator<FloatType>` instead: the ladder
+graph solver applies it to every sample of a waypoint and prunes the rejected ones before it builds the edges. The joint
+limit check is now `DescartesJointLimitsStateEvaluator<FloatType>` in `descartes_joint_limits_state_evaluator.h`.
+
+`DescartesRobotSampler` loses its `is_valid` argument and keeps every IK solution that passes its collision check.
+Drop the argument from the constructor call. `DescartesDefaultMoveProfile::createVertexEvaluator` is removed;
+`createStateEvaluator` now returns a `DescartesJointLimitsStateEvaluator` for a Cartesian waypoint, and an evaluator that
+accepts every state for a joint waypoint, as before. A profile that overrode `createVertexEvaluator` overrides
+`createStateEvaluator` instead. Mark the old override `override`: the compiler then rejects it. Without the keyword, an
+old override that you change only enough to compile (for example to return your own evaluator type) is a new virtual
+function that the profile never calls, and your filter silently stops being applied.
+
+An override of `createStateEvaluator`, in C++ or Python, replaces the default evaluator: the default profile's joint
+limit check is gone unless the override keeps it. To add a check, call the base method and combine its result with
+yours:
+
+```cpp
+class MyStateEvaluator : public descartes_light::StateEvaluatorD
+{
+public:
+  explicit MyStateEvaluator(std::unique_ptr<descartes_light::StateEvaluatorD> base) : base_(std::move(base)) {}
+
+  std::pair<bool, double> evaluate(const descartes_light::State<double>& state) const override
+  {
+    const auto [valid, cost] = base_->evaluate(state);  // joint limits
+    if (!valid)
+      return { false, 0.0 };
+    const auto [my_valid, my_cost] = myCheck(state);  // must not throw: the solver calls this in an OpenMP loop
+    return { my_valid, cost + my_cost };
+  }
+
+private:
+  std::unique_ptr<descartes_light::StateEvaluatorD> base_;
+};
+
+std::unique_ptr<descartes_light::StateEvaluatorD>
+MyMoveProfile::createStateEvaluator(const MoveInstructionPoly& move_instruction,
+                                    const ManipulatorInfo& composite_manip_info,
+                                    const std::shared_ptr<const Environment>& env) const
+{
+  return std::make_unique<MyStateEvaluator>(
+      DescartesDefaultMoveProfileD::createStateEvaluator(move_instruction, composite_manip_info, env));
+}
+```
+
+A state evaluator must not throw: the solver evaluates states inside an OpenMP loop, so an exception terminates the
+process instead of failing the request. `DescartesJointLimitsStateEvaluator::evaluate` is `noexcept`; a subclass that
+overrides it must be `noexcept` too. It rejects a state with the wrong number of joints instead of throwing.
+
+`DescartesMotionPlanner` fails the request before it builds the graph when `createStateEvaluator` returns a
+`DescartesJointLimitsStateEvaluator` whose `numJoints()` differs from the manipulator's. The check sees only the
+returned object itself: a wrapper around a `DescartesJointLimitsStateEvaluator`, like `MyStateEvaluator` above, is not
+checked. If the wrapped limits have the wrong joint count, the wrapper rejects every state, and the failure shows up as
+failed edges in the build error instead of a joint-count message.
 
 ## Summary of Changes
 
