@@ -61,11 +61,47 @@ bool TimeOptimalTrajectoryGenerationCompositeProfile::operator==(
       max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(path_tolerance, rhs.path_tolerance, max_diff);
   equal &= tesseract::common::almostEqualRelativeAndAbs(min_angle_change, rhs.min_angle_change, max_diff);
+  equal &= (use_start_velocity == rhs.use_start_velocity);
+  equal &= (use_end_velocity == rhs.use_end_velocity);
+  // Exact, so that a small upsample_dt does not compare equal to none
+  equal &= (upsample_dt == rhs.upsample_dt);
+  equal &= (upsample_num_waypoints == rhs.upsample_num_waypoints);
   return equal;
 }
 
 bool TimeOptimalTrajectoryGenerationCompositeProfile::operator!=(
     const TimeOptimalTrajectoryGenerationCompositeProfile& rhs) const
+{
+  return !operator==(rhs);
+}
+
+TimeOptimalTrajectoryGenerationMoveProfile::TimeOptimalTrajectoryGenerationMoveProfile()
+  : Profile(createKey<TimeOptimalTrajectoryGenerationMoveProfile>())
+{
+}
+
+TimeOptimalTrajectoryGenerationMoveProfile::TimeOptimalTrajectoryGenerationMoveProfile(
+    double max_velocity_scaling_factor,
+    double max_acceleration_scaling_factor)
+  : Profile(createKey<TimeOptimalTrajectoryGenerationMoveProfile>())
+  , max_velocity_scaling_factor(max_velocity_scaling_factor)
+  , max_acceleration_scaling_factor(max_acceleration_scaling_factor)
+{
+}
+
+bool TimeOptimalTrajectoryGenerationMoveProfile::operator==(const TimeOptimalTrajectoryGenerationMoveProfile& rhs) const
+{
+  static auto max_diff = static_cast<double>(std::numeric_limits<float>::epsilon());
+
+  bool equal = true;
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_velocity_scaling_factor, rhs.max_velocity_scaling_factor, max_diff);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(
+      max_acceleration_scaling_factor, rhs.max_acceleration_scaling_factor, max_diff);
+  return equal;
+}
+
+bool TimeOptimalTrajectoryGenerationMoveProfile::operator!=(const TimeOptimalTrajectoryGenerationMoveProfile& rhs) const
 {
   return !operator==(rhs);
 }
