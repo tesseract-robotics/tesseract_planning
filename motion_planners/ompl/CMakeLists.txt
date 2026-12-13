@@ -13,6 +13,7 @@ set(OMPL_SRC
     src/ompl_motion_planner.cpp
     src/ompl_planner_configurator.cpp
     src/ompl_solver_config.cpp
+    src/planner_validator_compatibility.cpp
     src/state_collision_validator.cpp
     src/utils.cpp
     src/weighted_real_vector_state_sampler.cpp)
