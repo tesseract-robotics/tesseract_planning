@@ -20,6 +20,9 @@ CEREAL_REGISTER_TYPE(tesseract::motion_planners::PRMConfigurator)
 CEREAL_REGISTER_TYPE(tesseract::motion_planners::PRMstarConfigurator)
 CEREAL_REGISTER_TYPE(tesseract::motion_planners::LazyPRMstarConfigurator)
 CEREAL_REGISTER_TYPE(tesseract::motion_planners::SPARSConfigurator)
+CEREAL_REGISTER_TYPE(tesseract::motion_planners::BITstarConfigurator)
+CEREAL_REGISTER_TYPE(tesseract::motion_planners::AITstarConfigurator)
+CEREAL_REGISTER_TYPE(tesseract::motion_planners::EITstarConfigurator)
 CEREAL_REGISTER_TYPE(tesseract::motion_planners::OMPLMoveProfile)
 CEREAL_REGISTER_TYPE(tesseract::motion_planners::OMPLRealVectorMoveProfile)
 
@@ -51,6 +54,12 @@ CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::motion_planners::OMPLPlannerConf
                                      tesseract::motion_planners::LazyPRMstarConfigurator)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::motion_planners::OMPLPlannerConfigurator,
                                      tesseract::motion_planners::SPARSConfigurator)
+CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::motion_planners::OMPLPlannerConfigurator,
+                                     tesseract::motion_planners::BITstarConfigurator)
+CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::motion_planners::OMPLPlannerConfigurator,
+                                     tesseract::motion_planners::AITstarConfigurator)
+CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::motion_planners::OMPLPlannerConfigurator,
+                                     tesseract::motion_planners::EITstarConfigurator)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile, tesseract::motion_planners::OMPLMoveProfile)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile, tesseract::motion_planners::OMPLRealVectorMoveProfile)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::motion_planners::OMPLMoveProfile,

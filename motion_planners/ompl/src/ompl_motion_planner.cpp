@@ -37,6 +37,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/motion_planners/ompl/ompl_motion_planner.h>
 #include <tesseract/motion_planners/ompl/ompl_planner_configurator.h>
 #include <tesseract/motion_planners/ompl/ompl_solver_config.h>
+#include <tesseract/motion_planners/ompl/planner_validator_compatibility.h>
 #include <tesseract/motion_planners/ompl/types.h>
 #include <tesseract/motion_planners/ompl/utils.h>
 #include <tesseract/motion_planners/ompl/profile/ompl_profile.h>
@@ -120,8 +121,13 @@ std::pair<bool, std::string> parallelPlan(ompl::geometric::SimpleSetup& simple_s
   simple_setup.setup();
   auto parallel_plan = std::make_shared<ompl::tools::ParallelPlan>(simple_setup.getProblemDefinition());
 
-  for (const auto& planner : solver_config.planners)
-    parallel_plan->addPlanner(planner->create(simple_setup.getSpaceInformation()));
+  for (const auto& configurator : solver_config.planners)
+  {
+    ompl::base::PlannerPtr planner = configurator->create(simple_setup.getSpaceInformation());
+    // Refuse a planner that would skip this SpaceInformation's motion validator (EIT* under continuous collision)
+    checkPlannerHonoursMotionValidator(*planner);
+    parallel_plan->addPlanner(planner);
+  }
 
   ompl::base::PlannerStatus status;
   if (!solver_config.optimize)
