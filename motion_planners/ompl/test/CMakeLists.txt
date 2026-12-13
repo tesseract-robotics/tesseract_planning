@@ -48,6 +48,23 @@ target_code_coverage(
 add_gtest_discover_tests(motion_planners_ompl_threads_unit)
 add_dependencies(motion_planners_ompl_threads_unit motion_planners_ompl)
 
+# OMPL termination reason, cost threshold/convergence and worker exception unit tests
+add_executable(motion_planners_ompl_termination_unit ompl_termination_tests.cpp)
+target_link_libraries(motion_planners_ompl_termination_unit PRIVATE GTest::GTest GTest::Main motion_planners_ompl)
+target_compile_options(motion_planners_ompl_termination_unit PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE}
+                                                                     ${TESSERACT_COMPILE_OPTIONS_PUBLIC})
+target_compile_definitions(motion_planners_ompl_termination_unit PRIVATE ${TESSERACT_COMPILE_DEFINITIONS_PUBLIC})
+target_clang_tidy(motion_planners_ompl_termination_unit ENABLE ${TESSERACT_ENABLE_CLANG_TIDY})
+target_cxx_version(motion_planners_ompl_termination_unit PRIVATE VERSION ${TESSERACT_CXX_VERSION})
+target_code_coverage(
+  motion_planners_ompl_termination_unit
+  PRIVATE
+  ALL
+  EXCLUDE ${COVERAGE_EXCLUDE}
+  ENABLE ${TESSERACT_ENABLE_CODE_COVERAGE})
+add_gtest_discover_tests(motion_planners_ompl_termination_unit)
+add_dependencies(motion_planners_ompl_termination_unit motion_planners_ompl)
+
 # OMPL Constrained Planning Test/Example Program if(NOT OMPL_VERSION VERSION_LESS "1.4.0")
 # add_executable(motion_planners_ompl_constrained_unit ompl_constrained_planner_tests.cpp)
 # target_link_libraries(motion_planners_ompl_constrained_unit PRIVATE Boost::boost Boost::system Boost::program_options

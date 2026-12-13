@@ -10,6 +10,7 @@
 #include <tesseract/collision/cereal_serialization.h>
 
 #include <cereal/cereal.hpp>
+#include <cereal/types/optional.hpp>
 #include <cereal/types/polymorphic.hpp>
 
 namespace tesseract::motion_planners
@@ -142,6 +143,13 @@ void serialize(Archive& ar, SPARSConfigurator& obj)
 }
 
 template <class Archive>
+void serialize(Archive& ar, OMPLCostConvergence& obj)
+{
+  ar(cereal::make_nvp("solutions_window", obj.solutions_window));
+  ar(cereal::make_nvp("epsilon", obj.epsilon));
+}
+
+template <class Archive>
 void serialize(Archive& ar, BITstarConfigurator& obj)
 {
   ar(cereal::base_class<OMPLPlannerConfigurator>(&obj));
@@ -193,6 +201,8 @@ void serialize(Archive& ar, OMPLSolverConfig& obj)
   ar(cereal::make_nvp("simplify_time", obj.simplify_time));
   ar(cereal::make_nvp("optimize", obj.optimize));
   ar(cereal::make_nvp("planners", obj.planners));
+  ar(cereal::make_nvp("cost_threshold", obj.cost_threshold));
+  ar(cereal::make_nvp("cost_convergence", obj.cost_convergence));
 }
 
 template <class Archive>

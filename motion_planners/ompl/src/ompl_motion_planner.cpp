@@ -25,11 +25,22 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <tesseract/common/logging.h>
+#include <ompl/base/OptimizationObjective.h>
+#include <ompl/base/PlannerTerminationCondition.h>
 #include <ompl/base/goals/GoalState.h>
 #include <ompl/base/goals/GoalStates.h>
 #include <ompl/geometric/SimpleSetup.h>
-#include <ompl/tools/multiplan/ParallelPlan.h>
 #include <ompl/util/Console.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <ostream>
+#include <stdexcept>
+#include <thread>
+#include <utility>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/planner_utils.h>
@@ -61,6 +72,13 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 constexpr auto SOLUTION_FOUND{ "Found valid solution" };
 constexpr auto ERROR_INVALID_INPUT{ "Failed invalid input: " };
 constexpr auto ERROR_FAILED_TO_FIND_VALID_SOLUTION{ "Failed to find valid solution: " };
+constexpr auto TERMINATION_PREFIX{ "termination: " };
+constexpr auto ERROR_COST_TERMINATION_REQUIRES_OPTIMIZE{ "cost_threshold/cost_convergence require optimize = true" };
+
+// The deadline of one parallel solve is polled on a separate thread every min(planning time / 100, 0.1 s), as
+// ompl::tools::ParallelPlan::solve(double, ...) does (OMPL 1.7 src/ompl/tools/multiplan/src/ParallelPlan.cpp:82).
+constexpr double DEADLINE_CHECKS_PER_SOLVE{ 100.0 };    // checks per solve (dimensionless), ParallelPlan.cpp:82
+constexpr double MAX_DEADLINE_CHECK_INTERVAL_S{ 0.1 };  // s, ParallelPlan.cpp:82
 
 using CachedSimpleSetups = std::vector<std::shared_ptr<ompl::geometric::SimpleSetup>>;
 using CachedSimpleSetupsPtr = std::shared_ptr<CachedSimpleSetups>;
@@ -113,45 +131,381 @@ bool OMPLMotionPlanner::terminate()
   return false;
 }
 
-std::pair<bool, std::string> parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
-                                          const OMPLSolverConfig& solver_config,
-                                          const unsigned num_output_states)
+namespace
 {
-  std::string reason;
-  simple_setup.setup();
-  auto parallel_plan = std::make_shared<ompl::tools::ParallelPlan>(simple_setup.getProblemDefinition());
+/** @brief Every OMPLTerminationReason in declaration order, for the string conversions */
+constexpr std::array<OMPLTerminationReason, 7> ALL_TERMINATION_REASONS{
+  OMPLTerminationReason::FIRST_SOLUTION,      OMPLTerminationReason::NO_OBJECTIVE,
+  OMPLTerminationReason::OBJECTIVE_SATISFIED, OMPLTerminationReason::COST_THRESHOLD,
+  OMPLTerminationReason::COST_CONVERGED,      OMPLTerminationReason::MAX_SOLUTIONS,
+  OMPLTerminationReason::TIME_LIMIT,
+};
 
+/** @brief The outcome of planning one segment */
+struct ParallelPlanResult
+{
+  bool success{ false };
+  std::string message;
+  /** @brief Why the solve ended; set on success, and on failure when the optimize loop ended */
+  std::optional<OMPLTerminationReason> reason;
+};
+
+/**
+ * @brief Port of ompl::base::CostConvergenceTerminationCondition::processNewSolution
+ * (OMPL 1.7 src/ompl/base/terminationconditions/src/CostConvergenceTerminationCondition.cpp:53-69).
+ *
+ * The OMPL condition is fed by the problem definition's intermediate-solution callback, which only optimizing
+ * planners call. This port is fed by the optimize loop after every solve that returned a solution.
+ */
+class CostConvergenceMonitor
+{
+public:
+  explicit CostConvergenceMonitor(const OMPLCostConvergence& config) : config_(config) {}
+
+  /** @brief Record the best path cost after one solve; true once the moving average converged */
+  bool processNewSolution(double solution_cost)
+  {
+    ++solutions_;
+    const std::size_t solutions = std::min(solutions_, config_.solutions_window);
+    const double new_cost =
+        ((static_cast<double>(solutions) - 1.0) * average_cost_ + solution_cost) / static_cast<double>(solutions);
+    const double cost_lower_threshold = (1.0 - config_.epsilon) * average_cost_;
+    const double cost_upper_threshold = (1.0 + config_.epsilon) * average_cost_;
+    average_cost_ = new_cost;
+
+    return (solutions == config_.solutions_window && average_cost_ > cost_lower_threshold &&
+            average_cost_ < cost_upper_threshold);
+  }
+
+private:
+  OMPLCostConvergence config_;
+  /** @brief Cumulative moving average of the best path costs seen so far (objective cost units) */
+  double average_cost_{ 0.0 };
+  /** @brief Number of solutions seen so far */
+  std::size_t solutions_{ 0 };
+};
+
+/** @brief Whether @p cost is at least as good as @p threshold under @p objective (respects maximizing objectives) */
+bool meetsCostThreshold(const ompl::base::OptimizationObjective& objective, double threshold, ompl::base::Cost cost)
+{
+  return !objective.isCostBetterThan(ompl::base::Cost(threshold), cost);
+}
+
+/**
+ * @brief The objective the planners see while OMPLSolverConfig::cost_threshold is set: the profile's objective,
+ * except that isSatisfied() also accepts a cost that meets the threshold.
+ *
+ * A planner that checks its objective's isSatisfied() inside its own solve (RRTstar, PRMstar, LazyPRMstar, PRM,
+ * SPARS) therefore ends that solve once its best cost meets the threshold, as it would for the objective's own cost
+ * threshold. Every other member forwards to the wrapped objective.
+ */
+class CostThresholdObjective : public ompl::base::OptimizationObjective
+{
+public:
+  CostThresholdObjective(ompl::base::OptimizationObjectivePtr objective, double threshold)
+    : OptimizationObjective(objective->getSpaceInformation()), objective_(std::move(objective)), threshold_(threshold)
+  {
+    description_ = objective_->getDescription();
+    setCostThreshold(objective_->getCostThreshold());
+    if (objective_->hasCostToGoHeuristic())
+    {
+      const ompl::base::OptimizationObjective* wrapped = objective_.get();
+      setCostToGoHeuristic([wrapped](const ompl::base::State* state, const ompl::base::Goal* goal) {
+        return wrapped->costToGo(state, goal);
+      });
+    }
+  }
+
+  bool isSatisfied(ompl::base::Cost c) const override
+  {
+    return objective_->isSatisfied(c) || meetsCostThreshold(*objective_, threshold_, c);
+  }
+
+  bool isCostBetterThan(ompl::base::Cost c1, ompl::base::Cost c2) const override
+  {
+    return objective_->isCostBetterThan(c1, c2);
+  }
+  bool isCostEquivalentTo(ompl::base::Cost c1, ompl::base::Cost c2) const override
+  {
+    return objective_->isCostEquivalentTo(c1, c2);
+  }
+  bool isFinite(ompl::base::Cost cost) const override { return objective_->isFinite(cost); }
+  ompl::base::Cost betterCost(ompl::base::Cost c1, ompl::base::Cost c2) const override
+  {
+    return objective_->betterCost(c1, c2);
+  }
+  ompl::base::Cost stateCost(const ompl::base::State* s) const override { return objective_->stateCost(s); }
+  ompl::base::Cost motionCost(const ompl::base::State* s1, const ompl::base::State* s2) const override
+  {
+    return objective_->motionCost(s1, s2);
+  }
+  ompl::base::Cost controlCost(const ompl::control::Control* c, unsigned int steps) const override
+  {
+    return objective_->controlCost(c, steps);
+  }
+  ompl::base::Cost combineCosts(ompl::base::Cost c1, ompl::base::Cost c2) const override
+  {
+    return objective_->combineCosts(c1, c2);
+  }
+  ompl::base::Cost subtractCosts(ompl::base::Cost c1, ompl::base::Cost c2) const override
+  {
+    return objective_->subtractCosts(c1, c2);
+  }
+  ompl::base::Cost identityCost() const override { return objective_->identityCost(); }
+  ompl::base::Cost infiniteCost() const override { return objective_->infiniteCost(); }
+  ompl::base::Cost initialCost(const ompl::base::State* s) const override { return objective_->initialCost(s); }
+  ompl::base::Cost terminalCost(const ompl::base::State* s) const override { return objective_->terminalCost(s); }
+  bool isSymmetric() const override { return objective_->isSymmetric(); }
+  ompl::base::Cost averageStateCost(unsigned int num_states) const override
+  {
+    return objective_->averageStateCost(num_states);
+  }
+  ompl::base::Cost motionCostHeuristic(const ompl::base::State* s1, const ompl::base::State* s2) const override
+  {
+    return objective_->motionCostHeuristic(s1, s2);
+  }
+  ompl::base::Cost motionCostBestEstimate(const ompl::base::State* s1, const ompl::base::State* s2) const override
+  {
+    return objective_->motionCostBestEstimate(s1, s2);
+  }
+  ompl::base::InformedSamplerPtr allocInformedStateSampler(const ompl::base::ProblemDefinitionPtr& prob_defn,
+                                                           unsigned int max_num_calls) const override
+  {
+    return objective_->allocInformedStateSampler(prob_defn, max_num_calls);
+  }
+  void print(std::ostream& out) const override { objective_->print(out); }
+
+private:
+  ompl::base::OptimizationObjectivePtr objective_;
+  /** @brief OMPLSolverConfig::cost_threshold (objective cost units) */
+  double threshold_;
+};
+
+/** @brief Sets a problem definition's optimization objective, and restores the previous one on destruction */
+class ScopedOptimizationObjective
+{
+public:
+  ScopedOptimizationObjective(ompl::base::ProblemDefinitionPtr pdef,
+                              const ompl::base::OptimizationObjectivePtr& objective)
+    : pdef_(std::move(pdef)), previous_(pdef_->getOptimizationObjective())
+  {
+    pdef_->setOptimizationObjective(objective);
+  }
+  ~ScopedOptimizationObjective() { pdef_->setOptimizationObjective(previous_); }
+  ScopedOptimizationObjective(const ScopedOptimizationObjective&) = delete;
+  ScopedOptimizationObjective& operator=(const ScopedOptimizationObjective&) = delete;
+  ScopedOptimizationObjective(ScopedOptimizationObjective&&) = delete;
+  ScopedOptimizationObjective& operator=(ScopedOptimizationObjective&&) = delete;
+
+private:
+  ompl::base::ProblemDefinitionPtr pdef_;
+  ompl::base::OptimizationObjectivePtr previous_;
+};
+
+/** @brief An error message if the cost termination options of the solver config are inconsistent, else empty */
+std::string checkCostTermination(const OMPLSolverConfig& solver_config)
+{
+  if (!solver_config.optimize && (solver_config.cost_threshold.has_value() || solver_config.cost_convergence))
+    return ERROR_COST_TERMINATION_REQUIRES_OPTIMIZE;
+
+  if (solver_config.cost_threshold.has_value() && !std::isfinite(*solver_config.cost_threshold))
+    return "cost_threshold must be finite";
+
+  if (solver_config.cost_convergence)
+  {
+    if (solver_config.cost_convergence->solutions_window < 1)
+      return "cost_convergence.solutions_window must be at least 1";
+
+    const double epsilon = solver_config.cost_convergence->epsilon;
+    if (!std::isfinite(epsilon) || !(epsilon > 0.0))
+      return "cost_convergence.epsilon must be positive and finite";
+  }
+
+  return {};
+}
+
+/**
+ * @brief Run every planner on its own thread until one of them finds a solution or @p solve_time (s) elapses.
+ *
+ * This is ompl::tools::ParallelPlan::solve(solve_time, 1, max_solutions, false) (OMPL 1.7
+ * src/ompl/tools/multiplan/src/ParallelPlan.cpp:79-167), with these differences:
+ * - Exceptions. ParallelPlan's worker catches ompl::Exception only, logs it and returns, and the other workers keep
+ *   planning; any other exception leaves the worker's thread function, so the process calls std::terminate. Here
+ *   every worker captures any exception, including ompl::Exception, and stops the other workers. The first captured
+ *   exception is rethrown unchanged once all workers have joined, so a planner's ompl::Exception now fails the solve
+ *   even when another planner would have found a plan.
+ * - A thread that cannot be started stops and joins the workers already running, then propagates.
+ * - A planner bound to other space information throws std::runtime_error from parallelPlan (ParallelPlan::addPlanner
+ *   threw ompl::Exception).
+ * - ParallelPlan's OMPL_INFORM/OMPL_WARN/OMPL_DEBUG lines are not logged.
+ *
+ * Path hybridization is not offered: it was disabled here before because it returned a trajectory that starts at
+ * the end state and finishes at the end state.
+ *
+ * @throws Whatever a planner threw on its worker thread
+ */
+ompl::base::PlannerStatus solveInParallel(const ompl::base::ProblemDefinitionPtr& pdef,
+                                          const std::vector<ompl::base::PlannerPtr>& planners,
+                                          double solve_time)
+{
+  if (!pdef->getSpaceInformation()->isSetup())
+    pdef->getSpaceInformation()->setup();
+
+  const ompl::base::PlannerTerminationCondition ptc = ompl::base::timedPlannerTerminationCondition(
+      solve_time, std::min(solve_time / DEADLINE_CHECKS_PER_SOLVE, MAX_DEADLINE_CHECK_INTERVAL_S));
+
+  std::mutex error_mutex;
+  std::exception_ptr first_error;
+
+  std::vector<std::thread> workers;
+  workers.reserve(planners.size());
+  const auto join_all = [&workers]() {
+    for (auto& worker : workers)
+      worker.join();
+  };
+
+  for (const auto& planner : planners)
+  {
+    const auto solve_one = [&planner, &ptc, &error_mutex, &first_error]() {
+      try
+      {
+        // As ParallelPlan with a minimum solution count of 1: the first solution ends every worker
+        if (planner->solve(ptc))
+          ptc.terminate();
+      }
+      catch (...)
+      {
+        {
+          const std::lock_guard<std::mutex> lock(error_mutex);
+          if (!first_error)
+            first_error = std::current_exception();
+        }
+        ptc.terminate();
+      }
+    };
+
+    try
+    {
+      workers.emplace_back(solve_one);
+    }
+    catch (...)
+    {
+      // Could not start a thread: stop and join the workers already running before propagating
+      ptc.terminate();
+      join_all();
+      throw;
+    }
+  }
+
+  join_all();
+
+  if (first_error)
+    std::rethrow_exception(first_error);
+
+  return { pdef->hasSolution(), pdef->hasApproximateSolution() };
+}
+
+ParallelPlanResult failure(std::string message, std::optional<OMPLTerminationReason> reason = std::nullopt)
+{
+  ParallelPlanResult result;
+  result.success = false;
+  result.message = std::move(message);
+  result.reason = reason;
+  return result;
+}
+}  // namespace
+
+std::string toString(OMPLTerminationReason reason)
+{
+  switch (reason)
+  {
+    case OMPLTerminationReason::FIRST_SOLUTION:
+      return "FIRST_SOLUTION";
+    case OMPLTerminationReason::NO_OBJECTIVE:
+      return "NO_OBJECTIVE";
+    case OMPLTerminationReason::OBJECTIVE_SATISFIED:
+      return "OBJECTIVE_SATISFIED";
+    case OMPLTerminationReason::COST_THRESHOLD:
+      return "COST_THRESHOLD";
+    case OMPLTerminationReason::COST_CONVERGED:
+      return "COST_CONVERGED";
+    case OMPLTerminationReason::MAX_SOLUTIONS:
+      return "MAX_SOLUTIONS";
+    case OMPLTerminationReason::TIME_LIMIT:
+      return "TIME_LIMIT";
+  }
+  throw std::invalid_argument("toString: invalid OMPLTerminationReason value " +
+                              std::to_string(static_cast<int>(reason)));
+}
+
+OMPLTerminationReason terminationReasonFromString(const std::string& token)
+{
+  for (const OMPLTerminationReason reason : ALL_TERMINATION_REASONS)
+  {
+    if (toString(reason) == token)
+      return reason;
+  }
+  throw std::invalid_argument("terminationReasonFromString: '" + token + "' names no OMPLTerminationReason");
+}
+
+namespace
+{
+ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
+                                const OMPLSolverConfig& solver_config,
+                                const unsigned num_output_states)
+{
+  if (std::string config_error = checkCostTermination(solver_config); !config_error.empty())
+    return failure(std::string(ERROR_INVALID_INPUT) + config_error);
+
+  simple_setup.setup();
+  const ompl::base::ProblemDefinitionPtr& pdef = simple_setup.getProblemDefinition();
+
+  // The profile's objective. While cost_threshold is set, the planners see it wrapped in a CostThresholdObjective
+  // for this call only, so an optimizing planner can end its own solve at the threshold; the reasons below are
+  // judged against the profile's objective.
+  const ompl::base::OptimizationObjectivePtr profile_objective = pdef->getOptimizationObjective();
+  std::optional<ScopedOptimizationObjective> threshold_objective;
+  if (solver_config.optimize && solver_config.cost_threshold.has_value() && profile_objective)
+    threshold_objective.emplace(
+        pdef, std::make_shared<CostThresholdObjective>(profile_objective, *solver_config.cost_threshold));
+
+  std::vector<ompl::base::PlannerPtr> planners;
+  planners.reserve(solver_config.planners.size());
   for (const auto& configurator : solver_config.planners)
   {
     ompl::base::PlannerPtr planner = configurator->create(simple_setup.getSpaceInformation());
     // Refuse a planner that would skip this SpaceInformation's motion validator (EIT* under continuous collision)
     checkPlannerHonoursMotionValidator(*planner);
-    parallel_plan->addPlanner(planner);
+    if (planner->getSpaceInformation().get() != pdef->getSpaceInformation().get())
+      throw std::runtime_error("OMPLMotionPlanner: planner instance does not match the space information");
+    if (planner->getProblemDefinition().get() != pdef.get())
+      planner->setProblemDefinition(pdef);
+    planners.push_back(std::move(planner));
   }
 
   ompl::base::PlannerStatus status;
+  std::optional<OMPLTerminationReason> reason;
   if (!solver_config.optimize)
   {
     // Solve problem. Results are stored in the response
-    // Disabling hybridization because there is a bug which will return a trajectory that starts at the end state
-    // and finishes at the end state.
-    status =
-        parallel_plan->solve(solver_config.planning_time, 1, static_cast<unsigned>(solver_config.max_solutions), false);
+    status = solveInParallel(pdef, planners, solver_config.planning_time);
+    if (status == ompl::base::PlannerStatus::EXACT_SOLUTION)
+      reason = OMPLTerminationReason::FIRST_SOLUTION;
   }
   else
   {
+    std::optional<CostConvergenceMonitor> convergence;
+    if (solver_config.cost_convergence)
+      convergence.emplace(*solver_config.cost_convergence);
+
     ompl::time::point end = ompl::time::now() + ompl::time::seconds(solver_config.planning_time);
-    const ompl::base::ProblemDefinitionPtr& pdef = simple_setup.getProblemDefinition();
     while (ompl::time::now() < end)
     {
       // Solve problem. Results are stored in the response
-      // Disabling hybridization because there is a bug which will return a trajectory that starts at the end state
-      // and finishes at the end state.
       ompl::base::PlannerStatus localResult =
-          parallel_plan->solve(std::max(ompl::time::seconds(end - ompl::time::now()), 0.0),
-                               1,
-                               static_cast<unsigned>(solver_config.max_solutions),
-                               false);
+          solveInParallel(pdef, planners, std::max(ompl::time::seconds(end - ompl::time::now()), 0.0));
+      // A solve that returned before the deadline ended for a reason of its own, not the time limit
+      const bool returned_before_deadline = ompl::time::now() < end;
       if (localResult)
       {
         if (status != ompl::base::PlannerStatus::EXACT_SOLUTION)
@@ -159,36 +513,66 @@ std::pair<bool, std::string> parallelPlan(ompl::geometric::SimpleSetup& simple_s
 
         if (!pdef->hasOptimizationObjective())
         {
-          reason = "Terminating early since there is no optimization objective specified";
-          TESSERACT_LOG_DEBUG("{}", reason.c_str());
+          reason = OMPLTerminationReason::NO_OBJECTIVE;
           break;
         }
 
-        ompl::base::Cost obj_cost = pdef->getSolutionPath()->cost(pdef->getOptimizationObjective());
+        // The profile's objective when there is one; else the one a planner set on the problem definition
+        const ompl::base::OptimizationObjectivePtr objective =
+            profile_objective ? profile_objective : pdef->getOptimizationObjective();
+        ompl::base::Cost obj_cost = pdef->getSolutionPath()->cost(objective);
         TESSERACT_LOG_DEBUG("Motion Objective Cost: {}", obj_cost.value());
 
-        if (pdef->getOptimizationObjective()->isSatisfied(obj_cost))
+        if (objective->isSatisfied(obj_cost))
         {
-          reason = "Terminating early since solution path satisfies the optimization objective";
-          TESSERACT_LOG_DEBUG("{}", reason.c_str());
+          reason = OMPLTerminationReason::OBJECTIVE_SATISFIED;
+          break;
+        }
+
+        // The cost reasons judge exact solutions only: an approximate solution does not reach the goal. The best
+        // solution is exact whenever one exists (ompl::base::PlannerSolution::operator<).
+        const bool exact = pdef->hasExactSolution();
+
+        // The threshold ends the loop only when the solve itself ended before the deadline: a solve that ran to the
+        // deadline was ended by the time limit, whatever its cost
+        if (solver_config.cost_threshold.has_value() && exact && returned_before_deadline &&
+            meetsCostThreshold(*objective, *solver_config.cost_threshold, obj_cost))
+        {
+          reason = OMPLTerminationReason::COST_THRESHOLD;
+          break;
+        }
+
+        if (convergence && exact && convergence->processNewSolution(obj_cost.value()))
+        {
+          reason = OMPLTerminationReason::COST_CONVERGED;
           break;
         }
 
         if (pdef->getSolutionCount() >= static_cast<std::size_t>(solver_config.max_solutions))
         {
-          reason =
-              "Terminating early since " + std::to_string(solver_config.max_solutions) + " solutions were generated";
-          TESSERACT_LOG_DEBUG("{}", reason.c_str());
+          reason = OMPLTerminationReason::MAX_SOLUTIONS;
           break;
         }
       }
     }
-    if (ompl::time::now() >= end)
-      reason = "Exceeded allowed time";
+
+    if (!reason)
+      reason = OMPLTerminationReason::TIME_LIMIT;
   }
 
+  if (reason)
+    TESSERACT_LOG_DEBUG("OMPL solve ended: {}", toString(*reason));
+
   if (status != ompl::base::PlannerStatus::EXACT_SOLUTION)
-    return std::make_pair(false, std::string(ERROR_FAILED_TO_FIND_VALID_SOLUTION) + reason);
+  {
+    std::string message(ERROR_FAILED_TO_FIND_VALID_SOLUTION);
+    if (reason)
+      message += std::string(TERMINATION_PREFIX) + toString(*reason);
+    return failure(std::move(message), reason);
+  }
+
+  if (!reason)
+    throw std::logic_error("OMPLMotionPlanner: an exact solution was found without a termination reason");
 
   if (solver_config.simplify)
   {
@@ -201,8 +585,13 @@ std::pair<bool, std::string> parallelPlan(ompl::geometric::SimpleSetup& simple_s
   if (simple_setup.getSolutionPath().getStateCount() < num_output_states)
     simple_setup.getSolutionPath().interpolate(num_output_states);
 
-  return std::make_pair(true, "SUCCESS");
+  ParallelPlanResult result;
+  result.success = true;
+  result.message = "SUCCESS";
+  result.reason = reason;
+  return result;
 }
+}  // namespace
 
 long OMPLMotionPlanner::assignTrajectory(tesseract::command_language::CompositeInstruction& output,
                                          boost::uuids::uuid start_uuid,
@@ -303,6 +692,7 @@ PlannerResponse OMPLMotionPlanner::solve(const PlannerRequest& request) const
   unsigned num_output_states = 1;
   long start_index{ 0 };
   std::size_t segment{ 1 };
+  std::vector<std::string> termination_tokens;  // one per planned segment, in program order
   std::reference_wrapper<const tesseract::command_language::InstructionPoly> start_instruction =
       move_instructions.front();
   for (std::size_t i = 1; i < move_instructions.size(); ++i)
@@ -344,14 +734,15 @@ PlannerResponse OMPLMotionPlanner::solve(const PlannerRequest& request) const
     }
 
     // Parallel Plan problem
-    auto status = parallelPlan(*simple_setup, *solver_config, num_output_states);
-    if (!status.first)
+    const ParallelPlanResult status = parallelPlan(*simple_setup, *solver_config, num_output_states);
+    if (!status.success)
     {
       response.successful = false;
-      response.message = status.second;
+      response.message = status.message;
       response.data = std::make_shared<CachedSimpleSetups>(cached_simple_setups);
       return response;
     }
+    termination_tokens.push_back(toString(status.reason.value()));
 
     // Extract Solution
     const std::vector<tesseract::common::JointId>& joint_ids = manip->getJointIds();
@@ -385,6 +776,13 @@ PlannerResponse OMPLMotionPlanner::solve(const PlannerRequest& request) const
 
   response.successful = true;
   response.message = SOLUTION_FOUND;
+  if (!termination_tokens.empty())
+  {
+    response.message += " (" + std::string(TERMINATION_PREFIX) + termination_tokens.front();
+    for (auto it = std::next(termination_tokens.begin()); it != termination_tokens.end(); ++it)
+      response.message += ", " + *it;
+    response.message += ")";
+  }
   response.data = std::make_shared<CachedSimpleSetups>(cached_simple_setups);
   return response;
 }

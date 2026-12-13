@@ -751,6 +751,28 @@ struct convert<std::vector<std::shared_ptr<const tesseract::motion_planners::OMP
   }
 };
 
+//=========================== OMPLCostConvergence ===========================
+template <>
+struct convert<tesseract::motion_planners::OMPLCostConvergence>
+{
+  static Node encode(const tesseract::motion_planners::OMPLCostConvergence& rhs)
+  {
+    Node node;
+    node["solutions_window"] = rhs.solutions_window;
+    node["epsilon"] = rhs.epsilon;
+    return node;
+  }
+
+  static bool decode(const Node& node, tesseract::motion_planners::OMPLCostConvergence& rhs)
+  {
+    if (const YAML::Node& n = node["solutions_window"])
+      rhs.solutions_window = n.as<std::size_t>();
+    if (const YAML::Node& n = node["epsilon"])
+      rhs.epsilon = n.as<double>();
+    return true;
+  }
+};
+
 //=========================== OMPLSolverConfig ===========================
 template <>
 struct convert<tesseract::motion_planners::OMPLSolverConfig>
@@ -765,6 +787,10 @@ struct convert<tesseract::motion_planners::OMPLSolverConfig>
     node["simplify_time"] = rhs.simplify_time;
     node["optimize"] = rhs.optimize;
     node["planners"] = rhs.planners;
+    if (rhs.cost_threshold.has_value())
+      node["cost_threshold"] = *rhs.cost_threshold;
+    if (rhs.cost_convergence)
+      node["cost_convergence"] = *rhs.cost_convergence;
 
     return node;
   }
@@ -784,6 +810,10 @@ struct convert<tesseract::motion_planners::OMPLSolverConfig>
       rhs.optimize = n.as<bool>();
     if (const YAML::Node& n = node["planners"])
       rhs.planners = n.as<std::vector<std::shared_ptr<const tesseract::motion_planners::OMPLPlannerConfigurator>>>();
+    if (const YAML::Node& n = node["cost_threshold"])
+      rhs.cost_threshold = n.as<double>();
+    if (const YAML::Node& n = node["cost_convergence"])
+      rhs.cost_convergence = n.as<tesseract::motion_planners::OMPLCostConvergence>();
     return true;
   }
 };

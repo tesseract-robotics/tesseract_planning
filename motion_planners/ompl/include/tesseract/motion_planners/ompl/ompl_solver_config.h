@@ -24,13 +24,50 @@
 #ifndef TESSERACT_MOTION_PLANNERS_OMPL_OMPL_SOLVER_CONFIG_H
 #define TESSERACT_MOTION_PLANNERS_OMPL_OMPL_SOLVER_CONFIG_H
 
+#include <tesseract/common/macros.h>
+TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
+TESSERACT_COMMON_IGNORE_WARNINGS_POP
+
 #include <tesseract/common/fwd.h>
 
 namespace tesseract::motion_planners
 {
 struct OMPLPlannerConfigurator;
+
+/**
+ * @brief Ends the optimize loop once the best path cost stops improving.
+ *
+ * A port of ompl::base::CostConvergenceTerminationCondition (OMPL 1.7). It keeps a cumulative moving average of the
+ * best path cost over the last @ref solutions_window solutions and ends the loop once @ref solutions_window solutions
+ * were seen and a new solution moves that average by less than a relative @ref epsilon.
+ *
+ * It is fed the best path cost once per solve of the optimize loop that holds an exact solution (approximate
+ * solutions are not fed), not through the problem definition's intermediate-solution callback. A planner that spends
+ * the whole planning time in one solve (for example RRTstar) therefore feeds it once. Like OMPL's condition, it
+ * assumes positive path costs.
+ */
+struct OMPLCostConvergence
+{
+  /**
+   * @brief Number of solutions the moving average spans, and the minimum number before convergence can be declared.
+   * @details Default from OMPL 1.7 CostConvergenceTerminationCondition.h:58. Must be at least 1.
+   */
+  std::size_t solutions_window{ 10 };
+
+  /**
+   * @brief Relative change of the moving average below which the cost has converged (dimensionless fraction).
+   * @details Default from OMPL 1.7 CostConvergenceTerminationCondition.h:59. Must be positive and finite.
+   */
+  double epsilon{ 0.1 };
+
+  bool operator==(const OMPLCostConvergence& rhs) const;
+  bool operator!=(const OMPLCostConvergence& rhs) const;
+};
+
 struct OMPLSolverConfig
 {
   using Ptr = std::shared_ptr<OMPLSolverConfig>;
@@ -85,6 +122,44 @@ struct OMPLSolverConfig
    * This will create a new thread for each planner configurator provided.
    */
   std::vector<std::shared_ptr<const OMPLPlannerConfigurator>> planners;
+
+  /**
+   * @brief End the solve once the best exact solution's cost is at least as good as this value (objective cost
+   * units), and report COST_THRESHOLD.
+   *
+   * "At least as good" uses the objective's own isCostBetterThan, so it also holds for maximizing objectives.
+   * Unset (the default) disables it. Requires @ref optimize; a solve with this set and @ref optimize false fails.
+   *
+   * Where it is checked:
+   * - Inside a planner's own solve. For the duration of the solve, the planners see the profile's objective
+   *   wrapped so that its isSatisfied() also accepts a cost that meets the threshold. A planner that checks
+   *   isSatisfied() while it optimizes (RRTstar, PRMstar, LazyPRMstar, PRM, SPARS) therefore ends its solve as soon
+   *   as its best cost meets the threshold, instead of running to the deadline. The profile's objective is restored
+   *   afterwards. This needs an objective on the profile: without one, only the check below applies.
+   * - After every solve of the optimize loop, for planners that return at their first solution (RRTConnect, RRT,
+   *   ...).
+   *
+   * Reported reasons:
+   * - The objective's own isSatisfied() is checked first and reports OBJECTIVE_SATISFIED, also when the threshold
+   *   holds too.
+   * - Only exact solutions count: an approximate solution never meets the threshold.
+   * - A solve that ran to the deadline reports TIME_LIMIT, even when its solution meets the threshold: the time
+   *   limit, not the threshold, ended it. This is the case for a planner that neither checks isSatisfied() nor
+   *   returns at its first solution.
+   *
+   * Ranking: a planner that reports its solution as optimized marks it so when the wrapped isSatisfied() accepts it,
+   * and OMPL ranks optimized solutions ahead of all others whatever their cost (ompl::base::PlannerSolution::operator<,
+   * OMPL 1.7 ProblemDefinition.cpp:156). With this set and mixed planners, a threshold-meeting solution therefore
+   * ranks ahead of a cheaper one from another planner, and the returned path may not be the cheapest found.
+   */
+  std::optional<double> cost_threshold;
+
+  /**
+   * @brief End the optimize loop once the best path cost converges, see OMPLCostConvergence.
+   *
+   * Unset (the default) disables it. Requires @ref optimize; a solve with this set and @ref optimize false fails.
+   */
+  std::optional<OMPLCostConvergence> cost_convergence;
 
   bool operator==(const OMPLSolverConfig& rhs) const;
   bool operator!=(const OMPLSolverConfig& rhs) const;

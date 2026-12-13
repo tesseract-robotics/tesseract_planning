@@ -904,6 +904,60 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigConversionsUnit)  // NOLINT
   }
 }
 
+TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigCostTerminationConversionsUnit)  // NOLINT
+{
+  {  // Absent by default, in both directions
+    YAML::Node n = YAML::Load(R"(planning_time: 2.0)");
+    auto config = n.as<OMPLSolverConfig>();
+    EXPECT_FALSE(config.cost_threshold.has_value());
+    EXPECT_FALSE(config.cost_convergence.has_value());
+
+    YAML::Node output_n(OMPLSolverConfig{});
+    EXPECT_FALSE(output_n["cost_threshold"]);
+    EXPECT_FALSE(output_n["cost_convergence"]);
+  }
+
+  const std::string yaml_string = R"(
+                                     cost_threshold: 2.5
+                                     cost_convergence:
+                                       solutions_window: 20
+                                       epsilon: 0.05
+                                    )";
+
+  {  // decode
+    YAML::Node n = YAML::Load(yaml_string);
+    auto config = n.as<OMPLSolverConfig>();
+    ASSERT_TRUE(config.cost_threshold.has_value());
+    EXPECT_NEAR(*config.cost_threshold, 2.5, 1e-6);
+    ASSERT_TRUE(config.cost_convergence.has_value());
+    EXPECT_EQ(config.cost_convergence->solutions_window, 20U);
+    EXPECT_NEAR(config.cost_convergence->epsilon, 0.05, 1e-6);
+  }
+
+  {  // decode: an empty cost_convergence map enables convergence with OMPL's defaults
+    YAML::Node n = YAML::Load(R"(cost_convergence: {})");
+    auto config = n.as<OMPLSolverConfig>();
+    ASSERT_TRUE(config.cost_convergence.has_value());
+    EXPECT_EQ(*config.cost_convergence, OMPLCostConvergence{});
+  }
+
+  {  // encode
+    OMPLSolverConfig config;
+    config.cost_threshold = 2.5;
+    config.cost_convergence = OMPLCostConvergence{};
+    config.cost_convergence->solutions_window = 20;
+    config.cost_convergence->epsilon = 0.05;
+
+    YAML::Node output_n(config);
+    EXPECT_NEAR(output_n["cost_threshold"].as<double>(), 2.5, 1e-6);
+    EXPECT_EQ(output_n["cost_convergence"]["solutions_window"].as<std::size_t>(), 20U);
+    EXPECT_NEAR(output_n["cost_convergence"]["epsilon"].as<double>(), 0.05, 1e-6);
+
+    // round trip
+    EXPECT_EQ(output_n.as<OMPLSolverConfig>(), config);
+  }
+}
+
 int main(int argc, char** argv)
 {
   testing::InitGoogleTest(&argc, argv);
