@@ -900,6 +900,54 @@ TEST_F(TesseractPlanningSimplePlannerLVSAssignMoveProfileUnit, SmallParameters_M
   }
 }
 
+/** @brief An unreachable Cartesian target has no IK solution: every state holds the start position */
+TEST_F(TesseractPlanningSimplePlannerLVSAssignMoveProfileUnit, JointCart_UnreachableTarget_HoldsStart)  // NOLINT
+{
+  JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
+  MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  const MoveInstruction instr2 = unreachableMove();
+
+  SimplePlannerLVSAssignMoveProfile profile(3.14, 0.5, 1.57, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  EXPECT_GE(move_instructions.size(), 5);
+  expectAllStatesAt(move_instructions, wp1.getPosition());
+}
+
+/** @brief Neither unreachable seedless Cartesian end has an IK solution: every state holds the current state */
+TEST_F(TesseractPlanningSimplePlannerLVSAssignMoveProfileUnit, CartCart_BothUnreachable_HoldsCurrentState)  // NOLINT
+{
+  const MoveInstruction instr1 = unreachableMove();
+
+  const MoveInstruction instr2 = unreachableMove(Eigen::Vector3d(0, 5, 1));
+
+  SimplePlannerLVSAssignMoveProfile profile(3.14, 0.5, 1.57, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  const Eigen::VectorXd current = env_->getCurrentJointValues(joint_ids_);
+  EXPECT_GE(move_instructions.size(), 5);
+  expectAllStatesAt(move_instructions, current);
+}
+
+/** @brief An unreachable seedless Cartesian start has no IK solution: steps come from the poses alone */
+TEST_F(TesseractPlanningSimplePlannerLVSAssignMoveProfileUnit, CartJoint_UnreachableStart_AssignsTarget)  // NOLINT
+{
+  const MoveInstruction instr1 = unreachableMove();
+
+  JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Constant(7, 0.5) };
+  MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  SimplePlannerLVSAssignMoveProfile profile(3.14, 0.5, 1.57, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  EXPECT_GE(move_instructions.size(), 5);
+  expectAllStatesAt(move_instructions, wp2.getPosition());
+}
+
 /**
  * @brief Main test runner
  *

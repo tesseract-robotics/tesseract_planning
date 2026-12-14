@@ -725,44 +725,26 @@ interpolateCartCartWaypoint(const KinematicGroupInstructionInfo& prev,
     sol = getClosestJointSolution(prev, base, seed);
   }
 
-  Eigen::MatrixXd states;
   if ((j1.size() != 0) && (j2.size() != 0))
   {
     double joint_dist = (j2 - j1).norm();
     int state_steps = int(joint_dist / state_lvs_length) + 1;
     steps = std::max(steps, state_steps);
+  }
 
-    // Check min steps requirement
-    steps = std::max(steps, min_steps);
-    steps = std::min(steps, max_steps);
+  // Check min and max steps requirement
+  steps = std::max(steps, min_steps);
+  steps = std::min(steps, max_steps);
 
-    // Interpolate
+  Eigen::MatrixXd states;
+  if ((j1.size() != 0) && (j2.size() != 0))
     states = interpolate(j1, j2, steps);
-  }
   else if (j1.size() != 0)
-  {
-    // Check min steps requirement
-    steps = std::max(steps, min_steps);
-
-    // Interpolate
     states = j1.replicate(1, steps + 1);
-  }
   else if (j2.size() != 0)
-  {
-    // Check min steps requirement
-    steps = std::max(steps, min_steps);
-
-    // Interpolate
     states = j2.replicate(1, steps + 1);
-  }
   else
-  {
-    // Check min steps requirement
-    steps = std::max(steps, min_steps);
-    steps = std::min(steps, max_steps);
-
     states = seed.replicate(1, steps + 1);
-  }
 
   // Linearly interpolate in cartesian space if linear move
   if (base.instruction.isLinear())
@@ -1348,7 +1330,7 @@ std::array<Eigen::VectorXd, 2> getClosestJointSolution(const KinematicGroupInstr
       }
     }
 
-    results[1] = j1_final;
+    results[1] = j2_final;
   }
 
   return results;

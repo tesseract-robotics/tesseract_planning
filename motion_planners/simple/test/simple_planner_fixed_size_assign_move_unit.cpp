@@ -31,6 +31,7 @@
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/utils.h>
 #include <tesseract/kinematics/kinematic_group.h>
 
 using namespace tesseract::motion_planners;
@@ -667,6 +668,45 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeAssignMoveProfileUnit, DifferentSt
   std::vector<MoveInstructionPoly> move_instructions_linear = profile_linear.generate(
       instr1_linear, instr1_seed, instr2_linear, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions_linear.size(), 20);  // Should use linear_steps
+}
+
+/** @brief An unreachable target after a seedless Cartesian waypoint holds an IK solution of that waypoint */
+TEST_F(TesseractPlanningSimplePlannerFixedSizeAssignMoveProfileUnit,
+       CartCart_UnreachableTarget_HoldsStartSolution)  // NOLINT
+{
+  auto manip = env_->getJointGroup(manip_info_.manipulator);
+  const Eigen::VectorXd& q = far_position_;
+  CartesianWaypoint wp1{ manip->calcFwdKin(q).at(manip_info_.tcp_frame) };
+  MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  const MoveInstruction instr2 = unreachableMove();
+
+  SimplePlannerFixedSizeAssignMoveProfile profile(10, 10);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 10);
+  for (const auto& mi : move_instructions)
+  {
+    const Eigen::Isometry3d pose = manip->calcFwdKin(getJointPosition(mi.getWaypoint())).at(manip_info_.tcp_frame);
+    EXPECT_TRUE(wp1.getTransform().isApprox(pose, 1e-3));
+  }
+}
+
+/** @brief An unreachable Cartesian target has no IK solution: every state holds the start position */
+TEST_F(TesseractPlanningSimplePlannerFixedSizeAssignMoveProfileUnit, JointCart_UnreachableTarget_HoldsStart)  // NOLINT
+{
+  JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
+  MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  const MoveInstruction instr2 = unreachableMove();
+
+  SimplePlannerFixedSizeAssignMoveProfile profile(10, 10);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 10);
+  expectAllStatesAt(move_instructions, wp1.getPosition());
 }
 
 /**

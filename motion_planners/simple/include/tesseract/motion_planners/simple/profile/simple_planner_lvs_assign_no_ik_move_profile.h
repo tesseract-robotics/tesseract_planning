@@ -46,9 +46,13 @@ public:
   using ConstPtr = std::shared_ptr<const SimplePlannerLVSAssignNoIKMoveProfile>;
 
   /**
-   * @brief SimplePlannerFixedSizeAssignMoveProfile
-   * @param freespace_steps The number of steps to use for freespace instruction
-   * @param linear_steps The number of steps to use for linear instruction
+   * @brief SimplePlannerLVSAssignNoIKMoveProfile
+   * @param state_longest_valid_segment_length The maximum joint distance (norm of changes to all joint positions)
+   *between successive steps
+   * @param translation_longest_valid_segment_length The maximum translation distance between successive steps
+   * @param rotation_longest_valid_segment_length The maximum rotational distance between successive steps
+   * @param min_steps The minimum number of steps for the plan
+   * @param max_steps The maximum number of steps for the plan
    */
   SimplePlannerLVSAssignNoIKMoveProfile(double state_longest_valid_segment_length = 5 * M_PI / 180,
                                         double translation_longest_valid_segment_length = 0.1,
