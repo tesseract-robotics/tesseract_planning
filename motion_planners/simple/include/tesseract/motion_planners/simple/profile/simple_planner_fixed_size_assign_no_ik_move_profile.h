@@ -41,7 +41,7 @@ public:
   using ConstPtr = std::shared_ptr<const SimplePlannerFixedSizeAssignNoIKMoveProfile>;
 
   /**
-   * @brief SimplePlannerFixedSizeAssignMoveProfile
+   * @brief SimplePlannerFixedSizeAssignNoIKMoveProfile
    * @param freespace_steps The number of steps to use for freespace instruction
    * @param linear_steps The number of steps to use for linear instruction
    */

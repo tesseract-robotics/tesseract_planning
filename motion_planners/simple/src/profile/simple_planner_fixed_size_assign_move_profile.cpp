@@ -92,25 +92,35 @@ std::vector<tesseract::command_language::MoveInstructionPoly> SimplePlannerFixed
     }
     else
     {
+      Eigen::VectorXd seed;
+      bool prev_has_position = true;
       if (prev.has_cartesian_waypoint)
       {
         const auto& prev_cwp = prev.instruction.getWaypoint().as<tesseract::command_language::CartesianWaypointPoly>();
         if (prev_cwp.hasSeed())
         {
           // Use joint position of cartesian prev_instruction as seed
-          j2 = getClosestJointSolution(base, prev_cwp.getSeed().position);
+          seed = prev_cwp.getSeed().position;
         }
         else
         {
           // Use current env_state as seed
-          j2 = getClosestJointSolution(base, env->getCurrentJointValues(base.manip->getJointIds()));
+          seed = env->getCurrentJointValues(base.manip->getJointIds());
+          prev_has_position = false;
         }
       }
       else
       {
         // Use prev_instruction as seed
-        j2 = getClosestJointSolution(base, prev.extractJointPosition());
+        seed = prev.extractJointPosition();
       }
+      j2 = getClosestJointSolution(base, seed);
+
+      // An unreachable target has no IK solution: hold the previous waypoint, else the seed
+      if (j2.size() == 0 && !prev_has_position)
+        j2 = getClosestJointSolution(prev, seed);
+      if (j2.size() == 0)
+        j2 = seed;
     }
     tesseract::common::enforceLimits<double>(j2, base.manip->getLimits().joint_limits);
   }
