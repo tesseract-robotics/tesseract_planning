@@ -1202,17 +1202,17 @@ Trajectory::Trajectory(const Path& path,
   end_path_velocity = *end;
 
   double after_acceleration = getMinMaxPathAcceleration(0.0, trajectory_.front().path_vel_, true);
-  bool stopped_at_limit_step{ false };
-  while (valid_ && !integrateForward(trajectory_, after_acceleration, stopped_at_limit_step) && valid_)
+  bool stopped_at_step_down{ false };
+  while (valid_ && !integrateForward(trajectory_, after_acceleration, stopped_at_step_down) && valid_)
   {
     double before_acceleration{ NAN };
     TrajectoryStep switching_point;
     // A pass stopped on a step down ends on it. The search looks past its start, so it starts just short of the step,
     // which is then a candidate
     const double search_from =
-        stopped_at_limit_step ? justBelow(trajectory_.back().path_pos_) : trajectory_.back().path_pos_;
+        stopped_at_step_down ? justBelow(trajectory_.back().path_pos_) : trajectory_.back().path_pos_;
     if (getNextSwitchingPoint(
-            search_from, stopped_at_limit_step, switching_point, before_acceleration, after_acceleration))
+            search_from, stopped_at_step_down, switching_point, before_acceleration, after_acceleration))
     {
       break;
     }
@@ -1319,21 +1319,18 @@ Trajectory::Trajectory(const Path& path,
 
 // Returns true if end of path is reached.
 bool Trajectory::getNextSwitchingPoint(double path_pos,
-                                       bool resume_at_limit_step,
+                                       bool resume_at_step_down,
                                        TrajectoryStep& next_switching_point,
                                        double& before_acceleration,
                                        double& after_acceleration)
 {
   TrajectoryStep acceleration_switching_point(path_pos, 0.0);
-  double acceleration_before_acceleration{ NAN };
-  double acceleration_after_acceleration{ NAN };
   bool acceleration_reached_end{ false };
+  bool acceleration_discontinuity{ false };
   do  // NOLINT(cppcoreguidelines-avoid-do-while)
   {
-    acceleration_reached_end = getNextAccelerationSwitchingPoint(acceleration_switching_point.path_pos_,
-                                                                 acceleration_switching_point,
-                                                                 acceleration_before_acceleration,
-                                                                 acceleration_after_acceleration);
+    acceleration_reached_end = getNextAccelerationSwitchingPoint(
+        acceleration_switching_point.path_pos_, acceleration_switching_point, acceleration_discontinuity);
   } while (!acceleration_reached_end &&
            acceleration_switching_point.path_vel_ > getVelocityMaxPathVelocity(acceleration_switching_point.path_pos_));
 
@@ -1344,11 +1341,11 @@ bool Trajectory::getNextSwitchingPoint(double path_pos,
   do  // NOLINT(cppcoreguidelines-avoid-do-while)
   {
     velocity_reached_end = getNextVelocitySwitchingPoint(velocity_switching_point.path_pos_,
-                                                         resume_at_limit_step,
+                                                         resume_at_step_down,
                                                          velocity_switching_point,
                                                          velocity_before_acceleration,
                                                          velocity_after_acceleration);
-    resume_at_limit_step = false;
+    resume_at_step_down = false;
   } while (
       !velocity_reached_end && velocity_switching_point.path_pos_ <= acceleration_switching_point.path_pos_ &&
       (velocity_switching_point.path_vel_ > getAccelerationMaxPathVelocity(velocity_switching_point.path_pos_ - EPS) ||
@@ -1363,8 +1360,17 @@ bool Trajectory::getNextSwitchingPoint(double path_pos,
       (velocity_reached_end || acceleration_switching_point.path_pos_ <= velocity_switching_point.path_pos_))
   {
     next_switching_point = acceleration_switching_point;
-    before_acceleration = acceleration_before_acceleration;
-    after_acceleration = acceleration_after_acceleration;
+    if (acceleration_discontinuity)
+    {
+      leaveDiscontinuity(next_switching_point, before_acceleration, after_acceleration);
+    }
+    else
+    {
+      // Off a discontinuity the limit curve is continuous at the switching point and not differentiable, and both
+      // passes leave it at zero path acceleration (Kunz and Stilman 2012, Section VII-A.2)
+      before_acceleration = 0.0;
+      after_acceleration = 0.0;
+    }
     return false;
   }
 
@@ -1376,14 +1382,13 @@ bool Trajectory::getNextSwitchingPoint(double path_pos,
 
 bool Trajectory::getNextAccelerationSwitchingPoint(double path_pos,
                                                    TrajectoryStep& next_switching_point,
-                                                   double& before_acceleration,
-                                                   double& after_acceleration)
+                                                   bool& discontinuity)
 {
   double switching_path_pos = path_pos;
   double switching_path_vel{ NAN };
   while (true)
   {
-    bool discontinuity{ false };
+    discontinuity = false;
     switching_path_pos = path_.getNextSwitchingPoint(switching_path_pos, discontinuity);
 
     if (switching_path_pos > path_.getLength() - EPS)
@@ -1400,19 +1405,19 @@ bool Trajectory::getNextAccelerationSwitchingPoint(double path_pos,
     const auto [h_before, h_after] = readOffsets(switching_path_pos);
     if (discontinuity)
     {
-      // At a limit step the limits are read exactly on each side of it, the side before it ending just short of it, so
-      // the switching velocity is within the velocity limit at the step; elsewhere the acceleration curve is read
-      // inside each side. The path accelerations are read inside each side: a joint whose tangent vanishes at a limit
-      // step, as where a joint reverses at a split blend's middle, drops out of the bounds read there, though its
-      // constraint holds arbitrarily close to it
+      // The switching velocity is the smaller of the limits on each side at the discontinuity itself, the side before
+      // it ending just short of it (Kunz and Stilman 2012, (38)): read inside a side, a steep curve lies above its
+      // value at the discontinuity. At a limit step these are the limits of the combined curve, so the switching
+      // velocity is within the velocity limit at the step; elsewhere those of the acceleration curve, whose switching
+      // points on the velocity curve the velocity search finds. The path accelerations are left to leaveDiscontinuity,
+      // which also lowers the switching velocity where the first steps of the passes from it need that
       const bool limit_step = path_.isLimitStep(switching_path_pos);
-      const double before_path_vel = limit_step ? getMaxPathVelocity(justBelow(switching_path_pos)) :
-                                                  getAccelerationMaxPathVelocity(switching_path_pos - h_before);
-      const double after_path_vel = limit_step ? getMaxPathVelocity(switching_path_pos) :
-                                                 getAccelerationMaxPathVelocity(switching_path_pos + h_after);
+      const double just_before = justBelow(switching_path_pos);
+      const double before_path_vel =
+          limit_step ? getMaxPathVelocity(just_before) : getAccelerationMaxPathVelocity(just_before);
+      const double after_path_vel =
+          limit_step ? getMaxPathVelocity(switching_path_pos) : getAccelerationMaxPathVelocity(switching_path_pos);
       switching_path_vel = std::min(before_path_vel, after_path_vel);
-      before_acceleration = getMinMaxPathAcceleration(switching_path_pos - h_before, switching_path_vel, false);
-      after_acceleration = getMinMaxPathAcceleration(switching_path_pos + h_after, switching_path_vel, true);
       if (limit_step)
       {
         // Kunz & Stilman (38) on the combined limit curve: a step up is a switching point where the side before it is
@@ -1452,8 +1457,6 @@ bool Trajectory::getNextAccelerationSwitchingPoint(double path_pos,
     else
     {
       switching_path_vel = getAccelerationMaxPathVelocity(switching_path_pos);
-      before_acceleration = 0.0;
-      after_acceleration = 0.0;
 
       if (getAccelerationMaxPathVelocityDeriv(switching_path_pos - h_before, h_before) < 0.0 &&
           getAccelerationMaxPathVelocityDeriv(switching_path_pos + h_after, h_after) > 0.0)
@@ -1516,10 +1519,233 @@ inline StepEnd stepEnd(double start_pos,
   end.own_pos = forward && segment_end != nullptr && end.pos == *segment_end ? justBelow(end.pos) : end.pos;
   return end;
 }
+
+/**
+ * @brief Narrow an admitted and an excluded value to neighbouring doubles and return the admitted one
+ * @details A trial value is admitted where its margin is at least zero; the admitted value passed in is taken as
+ * admitted whatever its margin. Trial values are taken by false position on the two margins; where a trial falls on
+ * the side of the one before it, the margin of the end it leaves in place is halved (the Illinois method: Dowell and
+ * Jarratt, "A modified regula falsi method for computing the root of an equation", BIT 11, 1971, Section 2). The
+ * excluded value passed in counts as the trial before the first. A trial is the midpoint instead where a margin is not
+ * finite, as that of an end not tried, where false position gives no value strictly between the two, and where the two
+ * trials before it did not halve the distance between the two values: that distance therefore halves at least every
+ * three trials, whatever the margins are. A value returned other than the admitted one passed in was tried and found
+ * admitted
+ */
+template <typename Margin>
+double
+narrowToAdmitted(double admitted, double admitted_margin, double excluded, double excluded_margin, const Margin& margin)
+{
+  bool latest_admitted = false;
+  double reference_distance = std::abs(excluded - admitted);
+  int trials_since_reference = 0;
+  while (true)
+  {
+    const double midpoint = 0.5 * (admitted + excluded);
+    if (midpoint == admitted || midpoint == excluded)
+      return admitted;
+
+    double trial = midpoint;
+    const bool halve = trials_since_reference == 2 && std::abs(excluded - admitted) > 0.5 * reference_distance;
+    if (!halve && std::isfinite(admitted_margin) && std::isfinite(excluded_margin) && admitted_margin > excluded_margin)
+    {
+      const double false_position =
+          admitted + ((excluded - admitted) * (admitted_margin / (admitted_margin - excluded_margin)));
+      if ((admitted < false_position && false_position < excluded) ||
+          (excluded < false_position && false_position < admitted))
+        trial = false_position;
+    }
+
+    const double trial_margin = margin(trial);
+    if (trial_margin >= 0.0)
+    {
+      if (latest_admitted)
+        excluded_margin *= 0.5;
+      admitted = trial;
+      admitted_margin = trial_margin;
+      latest_admitted = true;
+    }
+    else
+    {
+      if (!latest_admitted)
+        admitted_margin *= 0.5;
+      excluded = trial;
+      excluded_margin = trial_margin;
+      latest_admitted = false;
+    }
+
+    ++trials_since_reference;
+    if (trials_since_reference == 3 || std::abs(excluded - admitted) <= 0.5 * reference_distance)
+    {
+      reference_distance = std::abs(excluded - admitted);
+      trials_since_reference = 0;
+    }
+  }
+}
 }  // namespace
 
+double
+Trajectory::firstStepAcceleration(double path_pos, double path_vel, bool forward, const PathRead& start, double& margin)
+{
+  double start_min{ 0 };
+  double start_max{ 0 };
+  boundPathAcceleration(start.tangent, start.curvature, start.scale, path_vel, start_min, start_max);
+  if (start_min > start_max)
+  {
+    margin = start_max - start_min;
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+
+  // The step's end is the one the pass takes: stepEnd over one time step to the next segment end in the step's
+  // direction, read on the step's own segment
+  const std::vector<double>& segment_ends = path_.getSegmentEnds();
+  const double* segment_end = nullptr;
+  if (forward)
+  {
+    const auto it = std::upper_bound(segment_ends.begin(), segment_ends.end(), path_pos);
+    if (it != segment_ends.end())
+      segment_end = &*it;
+  }
+  else
+  {
+    const auto it = std::lower_bound(segment_ends.begin(), segment_ends.end(), path_pos);
+    if (it != segment_ends.begin())
+      segment_end = &*std::prev(it);
+  }
+  double end_min{ 0 };
+  double end_max{ 0 };
+  bool before_path_start{ false };
+  const auto read_end = [&](double acceleration) {
+    const StepEnd end = stepEnd(path_pos, path_vel, acceleration, time_step_, forward, segment_end, path_);
+    before_path_start = !forward && end.pos < 0.0;
+    if (!before_path_start)
+      getPathAccelerationBounds(end.own_pos, end.vel, end_min, end_max);
+  };
+
+  // A step runs in its pass's direction, as the path position increases with time (Kunz and Stilman 2012, Section V-B;
+  // Pham and Pham 2018, Section II-A), so its end's velocity is at least zero. A step that turns back before its time
+  // is over is excluded whatever the bounds at its end admit. to_rest is the acceleration that ends a step of the whole
+  // time step at rest, one double nearer to zero where rounding leaves that end below rest. A step that a segment end
+  // cuts short can stay above rest beyond to_rest; the search leaves those accelerations out
+  const auto turns_back = [&](double acceleration) {
+    return stepEnd(path_pos, path_vel, acceleration, time_step_, forward, segment_end, path_).vel < 0.0;
+  };
+  double to_rest = forward ? -path_vel / time_step_ : path_vel / time_step_;
+  if (turns_back(to_rest))
+    to_rest = std::nextafter(to_rest, 0.0);
+
+  // The extreme is the pass's bound at the start: the maximum forward, the minimum backward. Where even that turns the
+  // step back, every acceleration within the bounds at the start does. The opposite end of the search is the other
+  // bound at the start, or to_rest where that bound turns the step back. The end admits an acceleration on a side where
+  // it lies within the end's bound on that side, its margin there being how far within
+  const double extreme = forward ? start_max : start_min;
+  if (turns_back(extreme))
+  {
+    margin = forward ? extreme - to_rest : to_rest - extreme;
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  const double start_opposite = forward ? start_min : start_max;
+  const double opposite = turns_back(start_opposite) ? to_rest : start_opposite;
+  const auto admits_extreme = [&](double a) { return forward ? end_max >= a : end_min <= a; };
+  const auto admits_opposite = [&](double a) { return forward ? end_min <= a : end_max >= a; };
+  const auto extreme_margin = [&](double a) { return forward ? end_max - a : a - end_min; };
+  const auto opposite_margin = [&](double a) { return forward ? a - end_min : end_max - a; };
+
+  // To first order in the time step, the accelerations within the bounds at the end, taken where each leads, form an
+  // interval: the end's maximum less the acceleration falls as the acceleration rises, and the acceleration less the
+  // end's minimum rises. Near a vanishing tangent component, where the bounds change fast along the path, that can
+  // fail. The pass's extreme within the bounds at the start is taken where the end admits it; otherwise the bound of
+  // that interval on its side is searched for, to neighbouring doubles, between the extreme and the opposite end.
+  // Whatever the search finds, an acceleration it returns was read at the step's end and lies within the bounds at both
+  // of its ends. A backward step that ends before the path's start has no end to read: the least acceleration ends it
+  // furthest back, so only the first trial can end there
+  double acceleration = extreme;
+  read_end(acceleration);
+  if (before_path_start)
+  {
+    margin = std::numeric_limits<double>::infinity();
+    return acceleration;
+  }
+  if (!admits_extreme(acceleration))
+  {
+    const double excluded_margin = extreme_margin(acceleration);
+    read_end(opposite);
+    margin = extreme_margin(opposite);
+    if (!admits_extreme(opposite))
+      return std::numeric_limits<double>::quiet_NaN();
+    acceleration = narrowToAdmitted(opposite, margin, extreme, excluded_margin, [&](double trial) {
+      read_end(trial);
+      return extreme_margin(trial);
+    });
+    read_end(acceleration);
+  }
+  margin = opposite_margin(acceleration);
+  return admits_opposite(acceleration) ? acceleration : std::numeric_limits<double>::quiet_NaN();
+}
+
+void Trajectory::leaveDiscontinuity(TrajectoryStep& switching_point,
+                                    double& before_acceleration,
+                                    double& after_acceleration)
+{
+  // A step's constant acceleration must lie within the bounds at both of its ends (Pham and Pham 2018, (22)). On the
+  // limit curve the bounds at a discontinuity can admit a single acceleration, which the bounds at the end of a step
+  // from there exclude at any step length; where a joint's tangent vanishes there, the joint drops out of the bounds
+  // at the discontinuity and binds only along the step. The switching velocity is lowered, to neighbouring doubles,
+  // towards the highest from which both the backward and the forward step admit one. The search takes the admitted
+  // velocities to run from rest up to that one: for a step of fixed path length the constraints at both of its ends
+  // are convex in the squared velocity and the acceleration, so the admitted velocities form an interval (Pham and
+  // Pham 2018, Section III-A, (22)), and under kinematic limits rest lies in it; for a step of fixed time, whose end
+  // moves with the velocity and the acceleration, that holds to first order. Whatever the premise, a velocity the
+  // search returns above rest was tried and admits both first steps. Both are steps of the full time step: (22)
+  // constrains a node over the grid interval next to it, and the interval the passes integrate at is the time step. A
+  // shorter first step can admit a higher velocity, but neither paper gives its length. The velocity found therefore
+  // depends on the time step
+  const double path_pos = switching_point.path_pos_;
+
+  // The bounds at the start of a first step change with the velocity only, so the path is read there once: on the
+  // side the step lies on, below the segment end for the backward step
+  const auto read_start = [&](double start_pos) {
+    PathRead start;
+    start.scale = readPath(start_pos, true);
+    start.tangent = tangent_buffer_;
+    start.curvature = curvature_buffer_;
+    return start;
+  };
+  const PathRead backward_start = read_start(justBelow(path_pos));
+  const PathRead forward_start = read_start(path_pos);
+
+  // A velocity's margin is the backward step's where that step admits no acceleration, else the forward step's
+  // where that one admits none, else the lesser of the two. The accelerations of the first steps it evaluated are
+  // left in before_acceleration and after_acceleration, the forward one only where the backward step admits one
+  const auto margin_at = [&](double path_vel) {
+    double before_margin{ 0 };
+    double after_margin{ 0 };
+    before_acceleration = firstStepAcceleration(path_pos, path_vel, false, backward_start, before_margin);
+    if (std::isnan(before_acceleration))
+      return before_margin;
+    after_acceleration = firstStepAcceleration(path_pos, path_vel, true, forward_start, after_margin);
+    return std::isnan(after_acceleration) ? after_margin : std::min(before_margin, after_margin);
+  };
+  const auto admits_none = [&] { return std::isnan(before_acceleration) || std::isnan(after_acceleration); };
+
+  const double margin = margin_at(switching_point.path_vel_);
+  if (admits_none())
+  {
+    // Rest is not tried before the search, so it starts without a margin there
+    switching_point.path_vel_ =
+        narrowToAdmitted(0.0, std::numeric_limits<double>::quiet_NaN(), switching_point.path_vel_, margin, margin_at);
+    margin_at(switching_point.path_vel_);
+    // Where not even rest admits both first steps, the passes leave from rest at the bounds read there on each side
+    if (admits_none())
+    {
+      before_acceleration = getMinMaxPathAcceleration(justBelow(path_pos), switching_point.path_vel_, false);
+      after_acceleration = getMinMaxPathAcceleration(path_pos, switching_point.path_vel_, true);
+    }
+  }
+}
+
 bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
-                                               bool resume_at_limit_step,
+                                               bool resume_at_step_down,
                                                TrajectoryStep& next_switching_point,
                                                double& before_acceleration,
                                                double& after_acceleration)
@@ -1531,13 +1757,16 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
   // Start the scan one step past path_pos, so the switching point it brackets lies past path_pos and a search that
   // resumes from it advances. Where the two slopes agree to rounding, as under very high velocity limits, path_pos
   // itself could otherwise stop the scan and bracket a switching point behind it.
-  // Resuming just short of a limit step, whether the scan starts on a sink is read past the step, bit for bit as the
-  // acceleration search's rule reads that side, so that a sink there shorter than a scan step is not passed
+  // Resuming just short of a step down on which the forward pass stopped, whether the scan starts on a sink is read
+  // past the step, so that a sink there shorter than a scan step is not passed. At a limit step this is bit for bit
+  // the read the acceleration search's rule makes on that side; at a segment end that is no limit step, where the
+  // acceleration curve steps down, the acceleration search tests the end by (38) on the acceleration curve, and this
+  // read only decides where the velocity scan starts
   const double ahead = std::nextafter(path_pos, std::numeric_limits<double>::infinity());
-  bool start = resume_at_limit_step ? getMinMaxPhaseSlope(ahead + EPS, getVelocityMaxPathVelocity(ahead), false) >=
-                                          getVelocityMaxPathVelocityDeriv(ahead + (2.0 * EPS)) :
-                                      getMinMaxPhaseSlope(path_pos, getVelocityMaxPathVelocity(path_pos), false) >=
-                                          getVelocityMaxPathVelocityDeriv(path_pos);
+  bool start = resume_at_step_down ? getMinMaxPhaseSlope(ahead + EPS, getVelocityMaxPathVelocity(ahead), false) >=
+                                         getVelocityMaxPathVelocityDeriv(ahead + (2.0 * EPS)) :
+                                     getMinMaxPhaseSlope(path_pos, getVelocityMaxPathVelocity(path_pos), false) >=
+                                         getVelocityMaxPathVelocityDeriv(path_pos);
   // Whether the scan stops at s: the curve was a sink at or before s, and at s it is a source or singular
   const auto stops = [&](double s) {
     const double phase_slope = getMinMaxPhaseSlope(s, getVelocityMaxPathVelocity(s), false);
@@ -1607,11 +1836,10 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
   // scan for (40) brackets such a jump as it would a zero. A segment end in the bracket is the switching point, by
   // (41)-(42) (Kunz and Stilman 2012, Section VII-B.2), or lies within the search's accuracy of a zero of (40). Only a
   // segment end past the search's start counts, so a search that resumes from it advances. A lookup at the segment end
-  // reads the segment after it, so the accelerations are read EPS inside each side, as at the discontinuities the
-  // acceleration search finds. As a backstop, the velocity limit steps in the bracket are skipped: the scan brackets no
-  // velocity limit step, except where a step lies exactly on a previous grid sample and grid_pos - step_size rounds one
-  // ulp below it; then the search must not return the step, which the acceleration search's rule for the combined limit
-  // curve owns
+  // reads the segment after it, so the accelerations are read EPS inside each side. As a backstop, the velocity limit
+  // steps in the bracket are skipped: the scan brackets no velocity limit step, except where a step lies exactly on a
+  // previous grid sample and grid_pos - step_size rounds one ulp below it; then the search must not return the step,
+  // which the acceleration search's rule for the combined limit curve owns
   const std::vector<double>& segment_ends = path_.getSegmentEnds();
   auto segment_end =
       std::upper_bound(segment_ends.begin(), segment_ends.end(), std::max(start_path_pos, before_path_pos));
@@ -1636,9 +1864,9 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
 // Returns true if end of path is reached
 bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
                                   double acceleration,
-                                  bool& stopped_at_limit_step)
+                                  bool& stopped_at_step_down)
 {
-  stopped_at_limit_step = false;
+  stopped_at_step_down = false;
   double path_pos = trajectory.back().path_pos_;
   double path_vel = trajectory.back().path_vel_;
 
@@ -1673,8 +1901,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
     // The step's constant acceleration, the maximum at its start, must not exceed the maximum at its end either (Kunz
     // and Stilman 2012, (21)-(23)): where it does, the step is taken again at the maximum at its end. The end is read
     // on the step's own segment. Where the bounds there admit no acceleration ((24) fails: above the acceleration limit
-    // curve, Section VII), the step is kept and left to the hit check below, which reads the step's own segment only at
-    // a limit step
+    // curve, Section VII), the step is kept and left to the hit check below, which reads the acceleration curve on the
+    // step's own segment
     const double end_pos = own_pos;
     const double end_vel = path_vel;
     const double end_acceleration = getMinMaxPathAcceleration(end_pos, end_vel, true);
@@ -1686,7 +1914,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
 
     // A step clipped onto a limit step lies on the segment before it, whose limits it keeps, while the limit step's
     // position reads the segment after it
-    const bool on_limit_step = segment_end != nullptr && path_pos == *segment_end && path_.isLimitStep(path_pos);
+    const bool on_segment_end = segment_end != nullptr && path_pos == *segment_end;
+    const bool on_limit_step = on_segment_end && path_.isLimitStep(path_pos);
     const double limit_pos = on_limit_step ? justBelow(path_pos) : path_pos;
 
     // The step that reaches the end ends on it, within the limits there, so the backward pass from the end joins a step
@@ -1726,10 +1955,17 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
     trajectory.emplace_back(path_pos, path_vel);
 
     // After the clamp, a step still above the limit after a step down ends the forward pass, which keeps the step, so
-    // that the forward pass reaches the limit step and a backward pass from there or later meets it below that step
-    if (on_limit_step && path_vel > getMaxPathVelocity(path_pos))
+    // that the forward pass reaches the limit step and a backward pass from there or later meets it below that step.
+    // So does a step that ends on a join within the limit curve before it, on or below the velocity curve the clamp
+    // reads and the acceleration curve of its own segment, but above the acceleration curve after it: the pass is above
+    // the curve at the join (Kunz and Stilman 2012, Section VI, step 2), which the hit check, reading the step's own
+    // segment, does not see, and the search for the next switching point starts just short of the join. A step that
+    // ends there above the velocity curve, whose clamp was refused, is left to the hit check
+    if ((on_limit_step && path_vel > getMaxPathVelocity(path_pos)) ||
+        (on_segment_end && !on_limit_step && path_vel > getAccelerationMaxPathVelocity(path_pos) &&
+         path_vel <= getAccelerationMaxPathVelocity(own_pos) && path_vel <= getVelocityMaxPathVelocity(limit_pos)))
     {
-      stopped_at_limit_step = true;
+      stopped_at_step_down = true;
       return false;
     }
 
@@ -1746,7 +1982,7 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
       return true;
     }
 
-    if (path_vel > getAccelerationMaxPathVelocity(limit_pos) || path_vel > getVelocityMaxPathVelocity(limit_pos))
+    if (path_vel > getAccelerationMaxPathVelocity(own_pos) || path_vel > getVelocityMaxPathVelocity(limit_pos))
     {
       // Find more accurate intersection with max-velocity curve using bisection
       TrajectoryStep overshoot = trajectory.back();
@@ -1790,8 +2026,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
         trajectory.emplace_back(before, before_path_vel);
 
       // Nothing in this step is read past the segment it lies on: the curve the bisection crossed is read no further
-      // than limit_pos either
-      const double curve_pos = std::min(after, limit_pos);
+      // than own_pos either
+      const double curve_pos = std::min(after, own_pos);
       if (getAccelerationMaxPathVelocity(curve_pos) < getVelocityMaxPathVelocity(curve_pos))
       {
         // Steps that cross a discontinuity end on it, so reaching it counts as passing it. Past the last discontinuity
@@ -2113,25 +2349,45 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
   end_trajectory_ = trajectory;
 }
 
-double Trajectory::getMinMaxPathAcceleration(double path_position, double path_velocity, bool max)
+void Trajectory::getPathAccelerationBounds(double path_position,
+                                           double path_velocity,
+                                           double& min_acceleration,
+                                           double& max_acceleration) const
 {
   const LimitScale scale = readPath(path_position, true);
-  const Eigen::VectorXd& config_deriv = tangent_buffer_;
-  const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
-  double factor = max ? 1.0 : -1.0;
-  double max_path_acceleration = std::numeric_limits<double>::max();
+  boundPathAcceleration(tangent_buffer_, curvature_buffer_, scale, path_velocity, min_acceleration, max_acceleration);
+}
+
+void Trajectory::boundPathAcceleration(const Eigen::VectorXd& tangent,
+                                       const Eigen::VectorXd& curvature,
+                                       const LimitScale& scale,
+                                       double path_velocity,
+                                       double& min_acceleration,
+                                       double& max_acceleration) const
+{
+  double upper = std::numeric_limits<double>::max();
+  double lower = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
     // !almostEqualRelativeAndAbs(c, 0.0, eps) for the finite c a tangent has
-    if (std::abs(config_deriv[i]) > std::numeric_limits<double>::epsilon())
+    if (std::abs(tangent[i]) > std::numeric_limits<double>::epsilon())
     {
-      max_path_acceleration =
-          std::min(max_path_acceleration,
-                   ((max_acceleration_[i] * scale.acceleration) / std::abs(config_deriv[i])) -
-                       (factor * config_deriv2[i] * path_velocity * path_velocity / config_deriv[i]));
+      const double limit = (max_acceleration_[i] * scale.acceleration) / std::abs(tangent[i]);
+      const double centripetal = curvature[i] * path_velocity * path_velocity / tangent[i];
+      upper = std::min(upper, limit - centripetal);
+      lower = std::min(lower, limit + centripetal);
     }
   }
-  return factor * max_path_acceleration;
+  min_acceleration = -lower;
+  max_acceleration = upper;
+}
+
+double Trajectory::getMinMaxPathAcceleration(double path_position, double path_velocity, bool max)
+{
+  double min_acceleration{ 0 };
+  double max_acceleration{ 0 };
+  getPathAccelerationBounds(path_position, path_velocity, min_acceleration, max_acceleration);
+  return max ? max_acceleration : min_acceleration;
 }
 
 double Trajectory::getMinMaxPhaseSlope(double path_position, double path_velocity, bool max)

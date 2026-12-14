@@ -288,7 +288,9 @@ public:
    * @param path Path that will be parameterized
    * @param max_velocity Maximum velocity per joint, one per path dimension, none negative
    * @param max_acceleration Maximum acceleration per joint, one per path dimension, none negative
-   * @param time_step Time step used when integrating forward and backward
+   * @param time_step Time step used when integrating forward and backward. At a discontinuity of the limit curve the
+   * first steps of both passes last this long, or up to a nearer segment end, so a longer time step can lower the path
+   * velocity there
    * @param start_path_velocity The path velocity the trajectory starts at
    * @param end_path_velocity The path velocity the trajectory ends at
    * @details Invalid if the time step is not positive, a limit's size is not the path's dimension, the path velocity
@@ -384,33 +386,82 @@ private:
   };
 
   /**
-   * @param resume_at_limit_step Whether path_pos lies just short of a limit step on which the forward pass stopped
+   * @param resume_at_step_down Whether path_pos lies just short of a step down of the limit curve on which the forward
+   * pass stopped: a limit step, or a segment end where the acceleration limit curve steps down
    * @return True at the end of the path
    */
   bool getNextSwitchingPoint(double path_pos,
-                             bool resume_at_limit_step,
+                             bool resume_at_step_down,
                              TrajectoryStep& next_switching_point,
                              double& before_acceleration,
                              double& after_acceleration);
-  bool getNextAccelerationSwitchingPoint(double path_pos,
-                                         TrajectoryStep& next_switching_point,
-                                         double& before_acceleration,
-                                         double& after_acceleration);
-  /** @param resume_at_limit_step As for getNextSwitchingPoint */
+  /**
+   * @param discontinuity Set if the switching point found lies on a discontinuity of the limit curve (Kunz and Stilman
+   * 2012, (38)), whose velocity and accelerations leaveDiscontinuity sets
+   */
+  bool getNextAccelerationSwitchingPoint(double path_pos, TrajectoryStep& next_switching_point, bool& discontinuity);
+  /** @brief A read of the path at one position: its tangent, its curvature and the limit factors there */
+  struct PathRead
+  {
+    Eigen::VectorXd tangent;
+    Eigen::VectorXd curvature;
+    LimitScale scale;
+  };
+  /**
+   * @brief The constant acceleration of the first step of a pass from path_pos at path_vel, searched for as the
+   * extreme, the greatest forward and the least backward, that lies within the bounds at both of the step's ends and
+   * does not turn the step back
+   * @details The search takes the accelerations the step's end admits to form an interval, which holds to first order
+   * in the time step. A backward step that ends before the path's start has no end to read: it is admitted at the
+   * minimum at its start, unless that turns it back
+   * @param start The path read at the step's start, on the side the step lies on
+   * @param margin Set to a signed slack, at least zero exactly where an acceleration is returned; its size only steers
+   * leaveDiscontinuity's search
+   * @return The acceleration the search finds, which lies within the bounds read at both of the step's ends; NaN where
+   * it finds none
+   */
+  double firstStepAcceleration(double path_pos, double path_vel, bool forward, const PathRead& start, double& margin);
+  /**
+   * @brief Set the accelerations of the first steps of both passes from a switching point at a discontinuity, lowering
+   * its velocity, where they admit none, by a search towards the highest from which both admit an acceleration
+   * within the bounds at both of their ends. A velocity it finds above rest admits both; the steps are of the full
+   * time step, so that velocity depends on it. Where not even rest admits both, the switching point is left at rest
+   * with the bounds read there on each side
+   */
+  void leaveDiscontinuity(TrajectoryStep& switching_point, double& before_acceleration, double& after_acceleration);
+  /** @param resume_at_step_down As for getNextSwitchingPoint */
   bool getNextVelocitySwitchingPoint(double path_pos,
-                                     bool resume_at_limit_step,
+                                     bool resume_at_step_down,
                                      TrajectoryStep& next_switching_point,
                                      double& before_acceleration,
                                      double& after_acceleration);
   /**
    * @brief Integrate forward from the trajectory's last step, at the maximum acceleration and along the velocity curve
-   * @param stopped_at_limit_step Set if the pass stopped on a step down of the limit curve: its last step then lies on
-   * the step, above the limit after it
+   * @param stopped_at_step_down Set if the pass stopped on a step down of the limit curve, at a limit step or at a
+   * segment end where the acceleration limit curve steps down: its last step then lies on the step, above the limit
+   * after it and, at a segment end that is no limit step, within the acceleration limit curve before it and not
+   * above the velocity limit curve there
    * @return True at the end of the path or on an invalid trajectory; false where the next switching point is needed
    */
-  bool integrateForward(std::list<TrajectoryStep>& trajectory, double acceleration, bool& stopped_at_limit_step);
+  bool integrateForward(std::list<TrajectoryStep>& trajectory, double acceleration, bool& stopped_at_step_down);
   void
   integrateBackward(std::list<TrajectoryStep>& start_trajectory, double path_pos, double path_vel, double acceleration);
+  /**
+   * @brief Read the least and the greatest path acceleration within the joint acceleration limits at a path position
+   * and velocity, in one pass over the joints. Above the acceleration limit curve the least exceeds the greatest
+   */
+  void getPathAccelerationBounds(double path_position,
+                                 double path_velocity,
+                                 double& min_acceleration,
+                                 double& max_acceleration) const;
+  /** @brief The bounds getPathAccelerationBounds reads, from the tangent, curvature and limit factors of a read */
+  void boundPathAcceleration(const Eigen::VectorXd& tangent,
+                             const Eigen::VectorXd& curvature,
+                             const LimitScale& scale,
+                             double path_velocity,
+                             double& min_acceleration,
+                             double& max_acceleration) const;
+  /** @brief One of the two bounds getPathAccelerationBounds reads */
   double getMinMaxPathAcceleration(double path_position, double path_velocity, bool max);
   double getMinMaxPhaseSlope(double path_position, double path_velocity, bool max);
   double getAccelerationMaxPathVelocity(double path_pos) const;
