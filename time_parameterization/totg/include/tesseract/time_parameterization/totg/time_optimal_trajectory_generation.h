@@ -388,13 +388,17 @@ private:
   /**
    * @param resume_at_step_down Whether path_pos lies just short of a step down of the limit curve on which the forward
    * pass stopped: a limit step, or a segment end where the acceleration limit curve steps down
+   * @param zero_tangent Set if the switching point found is one where a joint's tangent vanishes, off a discontinuity
+   * of the limit curve (Kunz and Stilman 2012, (39)), where before_acceleration and after_acceleration are zero, the
+   * only acceleration that conforms with the phase plane's vector field there (Section VII-A.2); cleared otherwise
    * @return True at the end of the path
    */
   bool getNextSwitchingPoint(double path_pos,
                              bool resume_at_step_down,
                              TrajectoryStep& next_switching_point,
                              double& before_acceleration,
-                             double& after_acceleration);
+                             double& after_acceleration,
+                             bool& zero_tangent);
   /**
    * @param discontinuity Set if the switching point found lies on a discontinuity of the limit curve (Kunz and Stilman
    * 2012, (38)), whose velocity and accelerations leaveDiscontinuity sets
@@ -437,15 +441,33 @@ private:
                                      double& after_acceleration);
   /**
    * @brief Integrate forward from the trajectory's last step, at the maximum acceleration and along the velocity curve
+   * @details A step whose ends share no acceleration within their bounds (Pham and Pham 2018, (22)) is halved until
+   * they do, until its end lies above the acceleration limit curve, which is left to the hit check, or until it no
+   * longer leaves its start, when it is taken at the full time step, with no more guarantee than an unhalved step
    * @param stopped_at_step_down Set if the pass stopped on a step down of the limit curve, at a limit step or at a
    * segment end where the acceleration limit curve steps down: its last step then lies on the step, above the limit
    * after it and, at a segment end that is no limit step, within the acceleration limit curve before it and not
    * above the velocity limit curve there
+   * @param from_zero_tangent Whether the trajectory's last step is a switching point for which getNextSwitchingPoint
+   * set zero_tangent: the pass's first step is then not halved
    * @return True at the end of the path or on an invalid trajectory; false where the next switching point is needed
    */
-  bool integrateForward(std::list<TrajectoryStep>& trajectory, double acceleration, bool& stopped_at_step_down);
-  void
-  integrateBackward(std::list<TrajectoryStep>& start_trajectory, double path_pos, double path_vel, double acceleration);
+  bool integrateForward(std::list<TrajectoryStep>& trajectory,
+                        double acceleration,
+                        bool& stopped_at_step_down,
+                        bool from_zero_tangent);
+  /**
+   * @brief Integrate backward from path_pos at the minimum acceleration until the pass meets start_trajectory
+   * @details Steps are halved as in integrateForward; an end above the acceleration limit curve is left to the
+   * crossing test before the next step
+   * @param from_zero_tangent Whether path_pos is a switching point for which getNextSwitchingPoint set zero_tangent:
+   * the pass's first step is then not halved
+   */
+  void integrateBackward(std::list<TrajectoryStep>& start_trajectory,
+                         double path_pos,
+                         double path_vel,
+                         double acceleration,
+                         bool from_zero_tangent);
   /**
    * @brief Read the least and the greatest path acceleration within the joint acceleration limits at a path position
    * and velocity, in one pass over the joints. Above the acceleration limit curve the least exceeds the greatest

@@ -173,7 +173,7 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, test2)  // NOLINT
 
   Trajectory trajectory(Path(waypoints, 100.0), max_velocities, max_accelerations, 10.0);
   EXPECT_TRUE(trajectory.isValid());
-  EXPECT_DOUBLE_EQ(1924.6042415457462, trajectory.getDuration());
+  EXPECT_DOUBLE_EQ(1924.5551569984393, trajectory.getDuration());
 
   // Test start matches
   PathData path_data = trajectory.getPathData(0);
@@ -4289,6 +4289,52 @@ TEST_F(TimeOptimalTrajectoryGenerationUnit, firstStepsFromASwitchingPointAtAJoin
     ASSERT_TRUE(trajectory.isValid());
     EXPECT_LT(worstAccelerationInSteps(path, trajectory, program.a, program.time_step), 1.01);
   }
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, integrationStepsWhoseEndsShareNoAccelerationKeepTheLimits)  // NOLINT
+{
+  // Random programs without limit factors in which a full integration step ends where the bounds admit accelerations,
+  // but none that the bounds at its start admit too, so no constant acceleration keeps the limits at both of its ends
+  // (Pham and Pham 2018, (22)). Such a step is halved until its ends share one, so that no step overshoots the limits
+  // by more than the integration's error inside it
+  std::vector<Program> programs(2);
+  programs[0].waypoints.resize(4, 2);
+  programs[0].waypoints << 0, 0, 0.16440484032476166, -0.071362769662576084, -0.13051509551950413, 0.051393665117696372,
+      0.18104008227685031, 0.11504686397409915;
+  programs[0].max_velocity = Eigen::Vector2d(1.0399743732301807, 1.4525149046913437);
+  programs[0].max_acceleration = Eigen::Vector2d(0.69633022335893779, 1.3971354254820061);
+  programs[1].waypoints.resize(7, 2);
+  programs[1].waypoints << 0, 0, -0.1449248493953971, 0.064156167184252502, 0.24674733071092395, -0.21686343774653749,
+      -0.079672187469311179, 0.020901135252946346, -0.35783034954764326, 0.19665583384436064, -0.39755642998129648,
+      0.39951412034509592, -0.14310201134778117, 0.61907448719109337;
+  programs[1].max_velocity = Eigen::Vector2d(0.53553938954852387, 0.80770473082770811);
+  programs[1].max_acceleration = Eigen::Vector2d(1.2077383573160803, 0.60712579122486776);
+  expectValidWithinAccelerationLimits(programs);
+}
+
+TEST_F(TimeOptimalTrajectoryGenerationUnit, passesFromAZeroTangentSwitchingPointKeepTheLimits)  // NOLINT
+{
+  // A random program with limit factors and tight blends whose passes leave switching points where a joint's tangent
+  // vanishes (Kunz and Stilman 2012, (39)). On the limit curve the bounds are not continuous there, admitting an
+  // interval of accelerations at the point and a single one next to it (Section VII-A.2), so a shorter step does not
+  // bring its ends' bounds together: the first step of each pass from such a point is not halved, even where its ends
+  // share no acceleration
+  const std::list<Eigen::VectorXd> waypoints{ Eigen::Vector2d(0, 0),
+                                              Eigen::Vector2d(0.15051397487126383, 0.15929000869710139),
+                                              Eigen::Vector2d(2.2173429758964858e-11, 0.31858001739420277),
+                                              Eigen::Vector2d(0.15051398081993433, 0.47787002609130413),
+                                              Eigen::Vector2d(6.9583856787680531e-07, 0.63716003478840555) };
+  const std::vector<LimitScale> scales{ { 0.34999999999999998, 1 },
+                                        { 1, 0.5 },
+                                        { 1, 0.34999999999999998 },
+                                        { 0.69999999999999996, 1 },
+                                        { 0.34999999999999998, 0.20000000000000001 } };
+  const Eigen::Vector2d v(1.4484682511651386, 0.83111788942120635);
+  const Eigen::Vector2d a(0.62984134215967247, 0.62484731691909379);
+  const Path path(waypoints, 0.02, scales);
+  const Trajectory trajectory(path, v, a, 0.0005);
+  ASSERT_TRUE(trajectory.isValid());
+  EXPECT_LT(worstAccelerationInSteps(path, trajectory, a, 0.0005), 1.01);
 }
 
 TEST_F(TimeOptimalTrajectoryGenerationUnit, tightBlendOvershootFallsWithTheSquareOfTheTimeStep)  // NOLINT
