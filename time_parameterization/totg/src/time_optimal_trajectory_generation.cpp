@@ -103,6 +103,9 @@ namespace tesseract::time_parameterization
 {
 namespace
 {
+/** @brief The largest double below value */
+inline double justBelow(double value) { return std::nextafter(value, -std::numeric_limits<double>::infinity()); }
+
 /** @brief The circular arc that blends a corner: it leaves the corner distance back along start_direction */
 struct CornerBlend
 {
@@ -1207,8 +1210,7 @@ Trajectory::Trajectory(const Path& path,
     // A pass stopped on a step down ends on it. The search looks past its start, so it starts just short of the step,
     // which is then a candidate
     const double search_from =
-        stopped_at_limit_step ? std::nextafter(trajectory_.back().path_pos_, -std::numeric_limits<double>::infinity()) :
-                                trajectory_.back().path_pos_;
+        stopped_at_limit_step ? justBelow(trajectory_.back().path_pos_) : trajectory_.back().path_pos_;
     if (getNextSwitchingPoint(
             search_from, stopped_at_limit_step, switching_point, before_acceleration, after_acceleration))
     {
@@ -1404,10 +1406,8 @@ bool Trajectory::getNextAccelerationSwitchingPoint(double path_pos,
       // step, as where a joint reverses at a split blend's middle, drops out of the bounds read there, though its
       // constraint holds arbitrarily close to it
       const bool limit_step = path_.isLimitStep(switching_path_pos);
-      const double before_path_vel =
-          limit_step ?
-              getMaxPathVelocity(std::nextafter(switching_path_pos, -std::numeric_limits<double>::infinity())) :
-              getAccelerationMaxPathVelocity(switching_path_pos - h_before);
+      const double before_path_vel = limit_step ? getMaxPathVelocity(justBelow(switching_path_pos)) :
+                                                  getAccelerationMaxPathVelocity(switching_path_pos - h_before);
       const double after_path_vel = limit_step ? getMaxPathVelocity(switching_path_pos) :
                                                  getAccelerationMaxPathVelocity(switching_path_pos + h_after);
       switching_path_vel = std::min(before_path_vel, after_path_vel);
@@ -1467,6 +1467,57 @@ bool Trajectory::getNextAccelerationSwitchingPoint(double path_pos,
   return false;
 }
 
+namespace
+{
+/** @brief The end of an integration step */
+struct StepEnd
+{
+  double pos{ 0 };
+  double vel{ 0 };
+  /** @brief The end of the step before it is ended on a segment end or the path's end, on the same line */
+  double whole_pos{ 0 };
+  double whole_vel{ 0 };
+  /** @brief pos as read on the step's own segment: just below pos for a forward step that ends on a segment end */
+  double own_pos{ 0 };
+};
+
+/**
+ * @brief The end of a step of constant acceleration that lasts step_time from start_pos at start_vel, forward along
+ * the path or backward
+ * @details A forward step that passes segment_end, or else reaches the end of path, ends there; a backward step that
+ * reaches segment_end ends there. A backward step is not ended at the path's start
+ * @param segment_end The first segment end past start_pos in the step's direction, null where there is none
+ * @param path Read only for its length, and only by a forward step that does not pass segment_end
+ */
+inline StepEnd stepEnd(double start_pos,
+                       double start_vel,
+                       double acceleration,
+                       double step_time,
+                       bool forward,
+                       const double* segment_end,
+                       const Path& path)
+{
+  const double signed_time = forward ? step_time : -step_time;
+  StepEnd end;
+  end.whole_vel = start_vel + (signed_time * acceleration);
+  end.whole_pos = start_pos + (signed_time * 0.5 * (start_vel + end.whole_vel));
+  end.pos = end.whole_pos;
+  end.vel = end.whole_vel;
+  std::optional<double> clip_pos;
+  if (segment_end != nullptr && (forward ? end.pos > *segment_end : end.pos <= *segment_end))
+    clip_pos = *segment_end;
+  else if (forward && end.pos >= path.getLength())
+    clip_pos = path.getLength();
+  if (clip_pos)
+  {
+    end.vel = start_vel + (*clip_pos - start_pos) * (end.whole_vel - start_vel) / (end.whole_pos - start_pos);
+    end.pos = *clip_pos;
+  }
+  end.own_pos = forward && segment_end != nullptr && end.pos == *segment_end ? justBelow(end.pos) : end.pos;
+  return end;
+}
+}  // namespace
+
 bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
                                                bool resume_at_limit_step,
                                                TrajectoryStep& next_switching_point,
@@ -1512,7 +1563,7 @@ bool Trajectory::getNextVelocitySwitchingPoint(double path_pos,
     for (double limit_step = path_.getNextVelocityLimitStep(grid_pos); !stopped && limit_step <= next_grid_pos;
          limit_step = path_.getNextVelocityLimitStep(limit_step))
     {
-      const double left_limit = std::nextafter(limit_step, -std::numeric_limits<double>::infinity());
+      const double left_limit = justBelow(limit_step);
       if (lower_path_pos < left_limit && stops(left_limit))
       {
         stopped = true;
@@ -1607,19 +1658,15 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
 
     // Every step that crosses a discontinuity ends on it, so none goes on with the acceleration of the segment before,
     // and none ends just past it, which would add an almost identical step in the next run
-    // (https://github.com/ros-planning/moveit/issues/1665). The step that crosses the end of the path ends there
+    // (https://github.com/ros-planning/moveit/issues/1665). The step that crosses the end of the path ends there.
+    // own_pos is the step's end as read on the step's own segment: just below a segment end the step ends on
+    const double* segment_end = next_discontinuity != switching_points.end() ? &next_discontinuity->first : nullptr;
+    double own_pos{ 0 };
     const auto take_step = [&](double step_acceleration) {
-      path_vel = old_path_vel + (time_step_ * step_acceleration);
-      path_pos = old_path_pos + (time_step_ * 0.5 * (old_path_vel + path_vel));
-      double clip_pos{ path_pos };
-      if (next_discontinuity != switching_points.end() && path_pos > next_discontinuity->first)
-        clip_pos = next_discontinuity->first;
-      else if (path_pos >= path_.getLength())
-        clip_pos = path_.getLength();
-      else
-        return;
-      path_vel = old_path_vel + (clip_pos - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
-      path_pos = clip_pos;
+      const StepEnd end = stepEnd(old_path_pos, old_path_vel, step_acceleration, time_step_, true, segment_end, path_);
+      path_pos = end.pos;
+      path_vel = end.vel;
+      own_pos = end.own_pos;
     };
     take_step(acceleration);
 
@@ -1628,9 +1675,7 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
     // on the step's own segment. Where the bounds there admit no acceleration ((24) fails: above the acceleration limit
     // curve, Section VII), the step is kept and left to the hit check below, which reads the step's own segment only at
     // a limit step
-    const bool on_discontinuity = next_discontinuity != switching_points.end() && path_pos == next_discontinuity->first;
-    const double end_pos =
-        on_discontinuity ? std::nextafter(path_pos, -std::numeric_limits<double>::infinity()) : path_pos;
+    const double end_pos = own_pos;
     const double end_vel = path_vel;
     const double end_acceleration = getMinMaxPathAcceleration(end_pos, end_vel, true);
     if (end_acceleration < acceleration && getMinMaxPathAcceleration(end_pos, end_vel, false) <= end_acceleration)
@@ -1641,10 +1686,8 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory,
 
     // A step clipped onto a limit step lies on the segment before it, whose limits it keeps, while the limit step's
     // position reads the segment after it
-    const bool on_limit_step = next_discontinuity != switching_points.end() && path_pos == next_discontinuity->first &&
-                               path_.isLimitStep(path_pos);
-    const double limit_pos =
-        on_limit_step ? std::nextafter(path_pos, -std::numeric_limits<double>::infinity()) : path_pos;
+    const bool on_limit_step = segment_end != nullptr && path_pos == *segment_end && path_.isLimitStep(path_pos);
+    const double limit_pos = on_limit_step ? justBelow(path_pos) : path_pos;
 
     // The step that reaches the end ends on it, within the limits there, so the backward pass from the end joins a step
     // that keeps them, also where the path ends moving
@@ -1892,17 +1935,14 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
       while (prev_discontinuity != switching_points.rend() &&
              (prev_discontinuity->first >= old_path_pos || !prev_discontinuity->second))
         ++prev_discontinuity;
+      const double* segment_end = prev_discontinuity != switching_points.rend() ? &prev_discontinuity->first : nullptr;
       const auto take_step = [&](double step_acceleration) {
-        path_vel = old_path_vel - (time_step_ * step_acceleration);
-        path_pos = old_path_pos - (time_step_ * 0.5 * (path_vel + old_path_vel));
+        const StepEnd end =
+            stepEnd(old_path_pos, old_path_vel, step_acceleration, time_step_, false, segment_end, path_);
+        path_pos = end.pos;
+        path_vel = end.vel;
         // Taken from the whole step: the clipped one lies on the same line, and can be too short to give it accurately
-        slope = (old_path_vel - path_vel) / (old_path_pos - path_pos);
-        if (prev_discontinuity != switching_points.rend() && path_pos <= prev_discontinuity->first)
-        {
-          path_vel = old_path_vel +
-                     (prev_discontinuity->first - old_path_pos) * (path_vel - old_path_vel) / (path_pos - old_path_pos);
-          path_pos = prev_discontinuity->first;
-        }
+        slope = (old_path_vel - end.whole_vel) / (old_path_pos - end.whole_pos);
       };
       take_step(acceleration);
 
@@ -1926,9 +1966,7 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
 
       // A step that lands on the segment end takes the next acceleration below it too
       const double acceleration_pos =
-          prev_discontinuity != switching_points.rend() && path_pos == prev_discontinuity->first ?
-              std::nextafter(path_pos, -std::numeric_limits<double>::infinity()) :
-              path_pos;
+          segment_end != nullptr && path_pos == *segment_end ? justBelow(path_pos) : path_pos;
       // The next step's minimum is the one read at this step's lower end, where that end still lies where it was read
       acceleration = end_acceleration && acceleration_pos == end_pos && path_vel == end_vel ?
                          *end_acceleration :
@@ -2371,7 +2409,7 @@ PathData Trajectory::getPathData(double time) const
   // step, the position read is the largest below it, in the segment that side lies in
   if (previous != trajectory_.begin() && time == previous->time_ && path_.isLimitStep(previous->path_pos_))
   {
-    const double below = std::nextafter(previous->path_pos_, -std::numeric_limits<double>::infinity());
+    const double below = justBelow(previous->path_pos_);
     if (accelerationFromBefore(path_.getLimitScale(below), path_.getLimitScale(previous->path_pos_)))
     {
       const auto before = std::prev(previous);
@@ -2394,8 +2432,7 @@ PathData Trajectory::getPathData(double time) const
 
   // Keep the position on the step, below its end, so the path is read in the segment the step lies in
   if (it->path_pos_ > previous->path_pos_)
-    data.path_pos = std::clamp(
-        data.path_pos, previous->path_pos_, std::nextafter(it->path_pos_, -std::numeric_limits<double>::infinity()));
+    data.path_pos = std::clamp(data.path_pos, previous->path_pos_, justBelow(it->path_pos_));
   data.time = time;
   data.prev_path_pos = previous->path_pos_;
   data.prev_path_vel = previous->path_vel_;
