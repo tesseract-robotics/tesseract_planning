@@ -43,92 +43,87 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing.h>
 #include <tesseract/time_parameterization/ruckig/ruckig_trajectory_smoothing_profiles.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
+#include <tesseract/command_language/composite_instruction.h>
+#include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/common/kinematic_limits.h>
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/kinematics/joint_group.h>
 #include <tesseract/environment/environment.h>
 
+// Ruckig is linked statically. Hide the code its headers instantiate here, so that another Ruckig loaded in the same
+// process neither binds to it nor replaces it. Include the standard headers Ruckig uses first: library functions
+// declared hidden do not link.
+#include <algorithm>
+#include <array>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <exception>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <vector>
+#ifdef __GNUC__
+#pragma GCC visibility push(hidden)
+#endif
 #include <ruckig/input_parameter.hpp>
 #include <ruckig/ruckig.hpp>
 #include <ruckig/trajectory.hpp>
+#ifdef __GNUC__
+#pragma GCC visibility pop
+#endif
 
 namespace tesseract::time_parameterization
 {
-RuckigTrajectorySmoothing::RuckigTrajectorySmoothing(std::string name) : TimeParameterization(std::move(name)) {}
-
-#ifdef WITH_ONLINE_CLIENT
-bool RuckigTrajectorySmoothing::compute(TrajectoryContainer& trajectory,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_velocity,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_acceleration,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_jerk,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_velocity_scaling_factors,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_acceleration_scaling_factors,
-                                        const Eigen::Ref<const Eigen::VectorXd>& max_jerk_scaling_factors) const
+namespace
 {
-  if (trajectory.size() < 2)
-    return true;
-
-  if (max_velocity.size() != trajectory.dof() || max_acceleration.size() != trajectory.dof())
-    return false;
-
-  // Create input parameters
-  const std::size_t end_index = trajectory.size() - 1;
-  ruckig::InputParameter<trajectory.dof()> input;
-
-  input.max_velocity = std::vector<double>(max_velocity.data(), max_velocity.data() + max_velocity.rows());
-  input.max_acceleration =
-      std::vector<double>(max_acceleration.data(), max_acceleration.data() + max_acceleration.rows());
-  //  input.max_jerk = {4.0, 3.0, 2.0};
-
-  {  // Set start position
-    const Eigen::VectorXd& position = trajectory.getPosition(static_cast<Eigen::Index>(0));
-    const Eigen::VectorXd& velocity = trajectory.getVelocity(static_cast<Eigen::Index>(0));
-    const Eigen::VectorXd& accleration = trajectory.getAcceleration(static_cast<Eigen::Index>(0));
-
-    input.current_position = std::vector<double>(position.data(), position.data() + position.rows());
-
-    if (velocity.rows() != 0)
-      input.current_velocity = std::vector<double>(velocity.data(), velocity.data() + velocity.rows());
-
-    if (accleration.rows() != 0)
-      input.current_acceleration = std::vector<double>(accleration.data(), accleration.data() + accleration.rows());
+/** @brief Name a Ruckig result */
+std::string toString(ruckig::Result result)
+{
+  switch (result)
+  {
+    case ruckig::Result::Working:
+      return "Working (the segment does not fit in one time step)";
+    case ruckig::Result::Finished:
+      return "Finished";
+    case ruckig::Result::Error:
+      return "Error";
+    case ruckig::Result::ErrorInvalidInput:
+      return "ErrorInvalidInput";
+    case ruckig::Result::ErrorTrajectoryDuration:
+      return "ErrorTrajectoryDuration";
+    case ruckig::Result::ErrorPositionalLimits:
+      return "ErrorPositionalLimits";
+    case ruckig::Result::ErrorZeroLimits:
+      return "ErrorZeroLimits";
+    case ruckig::Result::ErrorExecutionTimeCalculation:
+      return "ErrorExecutionTimeCalculation";
+    case ruckig::Result::ErrorSynchronizationCalculation:
+      return "ErrorSynchronizationCalculation";
   }
-
-  {  // Set end position
-    const Eigen::VectorXd& position = trajectory.getPosition(static_cast<Eigen::Index>(end_index));
-    const Eigen::VectorXd& velocity = trajectory.getVelocity(static_cast<Eigen::Index>(end_index));
-    const Eigen::VectorXd& accleration = trajectory.getAcceleration(static_cast<Eigen::Index>(end_index));
-
-    input.target_position = std::vector<double>(position.data(), position.data() + position.rows());
-
-    if (velocity.rows() != 0)
-      input.target_velocity = std::vector<double>(velocity.data(), velocity.data() + velocity.rows());
-
-    if (accleration.rows() != 0)
-      input.target_acceleration = std::vector<double>(accleration.data(), accleration.data() + accleration.rows());
-  }
-
-  // Add intermediate positions
-  for (std::size_t j = 1; j < trajectory.size() - 1; j++)
-    input.intermediate_positions.push_back(std::vector<double>(position.data(), position.data() + position.rows()));
-
-  // We don't need to pass the control rate (cycle time) when using only offline features
-  ruckig::Ruckig<trajectory.dof()> otg;
-  ruckig::Trajectory<trajectory.dof()> trajectory;
-
-  // Calculate the trajectory in an offline manner (outside of the control loop)
-  ruckig::Result result = otg.calculate(input, trajectory);
-  if (result != ruckig::Result::Finished)
-    return false;
+  return "unknown";
 }
-#else
+}  // namespace
+
+RuckigTrajectorySmoothing::RuckigTrajectorySmoothing(std::string name) : TimeParameterization(std::move(name)) {}
 
 void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_input,
                         InstructionsTrajectory& trajectory,
                         Eigen::Index current_index,
                         Eigen::Index next_index,
+                        const Eigen::Ref<const Eigen::VectorXd>& min_velocity,
                         const Eigen::Ref<const Eigen::VectorXd>& max_velocity,
+                        const Eigen::Ref<const Eigen::VectorXd>& min_acceleration,
                         const Eigen::Ref<const Eigen::VectorXd>& max_acceleration)
 {
   // Set current state
@@ -137,17 +132,16 @@ void getNextRuckigInput(ruckig::InputParameter<ruckig::DynamicDOFs>& ruckig_inpu
   Eigen::VectorXd& current_accleration = trajectory.getAcceleration(current_index);
 
   // clamp due to small numerical errors
-  current_velocity = current_velocity.array().min(max_velocity.array()).max((-1.0 * max_velocity).array());
-  current_accleration =
-      current_accleration.array().min(max_acceleration.array()).max((-1.0 * max_acceleration).array());
+  current_velocity = current_velocity.array().min(max_velocity.array()).max(min_velocity.array());
+  current_accleration = current_accleration.array().min(max_acceleration.array()).max(min_acceleration.array());
 
   const Eigen::VectorXd& next_position = trajectory.getPosition(next_index);
   Eigen::VectorXd& next_velocity = trajectory.getVelocity(next_index);
   Eigen::VectorXd& next_accleration = trajectory.getAcceleration(next_index);
 
   // clamp due to small numerical errors
-  next_velocity = next_velocity.array().min(max_velocity.array()).max((-1.0 * max_velocity).array());
-  next_accleration = next_accleration.array().min(max_acceleration.array()).max((-1.0 * max_acceleration).array());
+  next_velocity = next_velocity.array().min(max_velocity.array()).max(min_velocity.array());
+  next_accleration = next_accleration.array().min(max_acceleration.array()).max(min_acceleration.array());
 
   // Update input
   ruckig_input.current_position =
@@ -197,8 +191,9 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
                                         const tesseract::environment::Environment& env,
                                         const tesseract::common::ProfileDictionary& profiles) const
 {
-  // Create data structures for checking for plan profile overrides
-  auto flattened = composite_instruction.flatten(tesseract::command_language::moveFilter);
+  // Smooth a copy, so that the program is unchanged on failure
+  tesseract::command_language::CompositeInstruction smoothed{ composite_instruction };
+  auto flattened = smoothed.flatten(tesseract::command_language::moveFilter);
   if (flattened.size() < 2)
     return true;
 
@@ -215,6 +210,23 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   if (!ci_profile)
     throw std::runtime_error("RuckigTrajectorySmoothing: Invalid composite profile");
 
+  // A fraction of 1 or less never reaches the maximum factor, and a maximum of 1 or less runs no pass
+  if (!std::isfinite(ci_profile->duration_extension_fraction) || !(ci_profile->duration_extension_fraction > 1))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: duration_extension_fraction must be finite and greater than 1, "
+                        "got {}.",
+                        ci_profile->duration_extension_fraction);
+    return false;
+  }
+
+  if (!std::isfinite(ci_profile->max_duration_extension_factor) || !(ci_profile->max_duration_extension_factor > 1))
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: max_duration_extension_factor must be finite and greater than 1, "
+                        "got {}.",
+                        ci_profile->max_duration_extension_factor);
+    return false;
+  }
+
   if (ci_profile->override_limits)
   {
     velocity_limits = ci_profile->velocity_limits;
@@ -224,7 +236,120 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   if (velocity_limits.rows() != jg->numJoints() || acceleration_limits.rows() != jg->numJoints() ||
       jerk_limits.rows() != jg->numJoints())
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: the velocity, acceleration and jerk limits have {}, {} and {} rows "
+                        "for a group of {} joints.",
+                        velocity_limits.rows(),
+                        acceleration_limits.rows(),
+                        jerk_limits.rows(),
+                        jg->numJoints());
     return false;
+  }
+
+  // Ruckig's jerk limit is symmetric: take the tighter side
+  const Eigen::VectorXd max_jerk = (-jerk_limits.col(0)).cwiseMin(jerk_limits.col(1));
+
+  // The checks are written as negations, so that NaN fails them
+  const std::vector<tesseract::common::JointId>& joint_ids = jg->getJointIds();
+  for (Eigen::Index j = 0; j < jg->numJoints(); ++j)
+  {
+    const std::string& joint = joint_ids[static_cast<std::size_t>(j)].name();
+    if (!(velocity_limits(j, 0) < 0) || !(velocity_limits(j, 1) > 0))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' velocity limits [{}, {}] must satisfy lower < 0 < "
+                          "upper.",
+                          joint,
+                          velocity_limits(j, 0),
+                          velocity_limits(j, 1));
+      return false;
+    }
+
+    if (!(acceleration_limits(j, 0) <= 0) || !(acceleration_limits(j, 1) >= 0))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' acceleration limits [{}, {}] must satisfy lower <= 0 "
+                          "<= upper.",
+                          joint,
+                          acceleration_limits(j, 0),
+                          acceleration_limits(j, 1));
+      return false;
+    }
+
+    if (jerk_limits(j, 1) < 0)
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' upper jerk limit {} is negative, which means unset. "
+                          "Set a jerk limit, or +inf for none.",
+                          joint,
+                          jerk_limits(j, 1));
+      return false;
+    }
+
+    if (!(jerk_limits(j, 0) <= 0) || !(jerk_limits(j, 1) >= 0))
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' jerk limits [{}, {}] must satisfy lower <= 0 <= "
+                          "upper.",
+                          joint,
+                          jerk_limits(j, 0),
+                          jerk_limits(j, 1));
+      return false;
+    }
+
+    // Without a jerk limit, Ruckig cannot plan these joints and fails the whole segment
+    if (std::isinf(max_jerk(j)))
+    {
+      if (acceleration_limits(j, 0) == 0 || acceleration_limits(j, 1) == 0)
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' has a zero acceleration limit and no jerk limit.",
+                            joint);
+        return false;
+      }
+
+      if (!acceleration_limits.row(j).allFinite() && !velocity_limits.row(j).allFinite())
+      {
+        TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: joint '{}' has an infinite velocity limit, an infinite "
+                            "acceleration limit and no jerk limit.",
+                            joint);
+        return false;
+      }
+    }
+  }
+
+  // Ruckig indexes every waypoint state by the group's joints
+  for (std::size_t i = 0; i < flattened.size(); ++i)
+  {
+    const auto& swp = flattened[i]
+                          .get()
+                          .as<tesseract::command_language::MoveInstructionPoly>()
+                          .getWaypoint()
+                          .as<tesseract::command_language::StateWaypointPoly>();
+    if (swp.getPosition().size() != jg->numJoints() || swp.getVelocity().size() != jg->numJoints() ||
+        swp.getAcceleration().size() != jg->numJoints())
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint {} has {} positions, {} velocities and {} "
+                          "accelerations for a group of {} joints.",
+                          i,
+                          swp.getPosition().size(),
+                          swp.getVelocity().size(),
+                          swp.getAcceleration().size(),
+                          jg->numJoints());
+      return false;
+    }
+
+    // Waypoints without joint ids are taken to be in the group's order
+    if (!swp.getJointIds().empty() && swp.getJointIds() != joint_ids)
+    {
+      TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint {} joint ids differ from group '{}' in name or order.",
+                          i,
+                          manip_info.manipulator);
+      return false;
+    }
+  }
+
+  InstructionsTrajectory trajectory(flattened);
+  if (!trajectory.isTimeStrictlyIncreasing())
+  {
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: waypoint times must be strictly increasing.");
+    return false;
+  }
 
   // Create input parameters
   const auto dof = static_cast<std::size_t>(jg->numJoints());
@@ -251,12 +376,7 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   ruckig_input.max_acceleration = std::vector<double>(max_scaled_acceleration.data(),
                                                       max_scaled_acceleration.data() + max_scaled_acceleration.rows());
 
-  if (!(jerk_limits.col(1).array() < 0).all())
-  {
-    const Eigen::VectorXd max_scaled_jerk = jerk_limits.col(1);  // max_jerk.array() * max_jerk_scaling_factors.array();
-    ruckig_input.max_jerk =
-        std::vector<double>(max_scaled_jerk.data(), max_scaled_jerk.data() + max_scaled_jerk.rows());
-  }
+  ruckig_input.max_jerk = std::vector<double>(max_jerk.data(), max_jerk.data() + max_jerk.rows());
 
   // Get origina data
   std::vector<Eigen::VectorXd> original_velocities;
@@ -267,11 +387,12 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
   original_accelerations.reserve(num_waypoints);
   original_duration_from_previous.resize(static_cast<Eigen::Index>(num_waypoints));
 
-  InstructionsTrajectory trajectory(flattened);
   original_velocities.push_back(trajectory.getVelocity(0));
   original_accelerations.push_back(trajectory.getAcceleration(0));
-  original_duration_from_previous[0] = trajectory.getTimeFromStart(0);
-  double previous_time = original_duration_from_previous[0];
+  // Durations are measured from the first waypoint's time, which stays fixed
+  const double start_time = trajectory.getTimeFromStart(0);
+  original_duration_from_previous[0] = 0;
+  double previous_time = start_time;
   for (Eigen::Index i = 1; i < static_cast<Eigen::Index>(num_waypoints); ++i)
   {
     original_velocities.push_back(trajectory.getVelocity(i));
@@ -294,6 +415,8 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   // Smooth trajectory
   ruckig::Result ruckig_result{};
+  Eigen::Index failed_segment{ 0 };
+  double failed_duration_extension_factor{ 1 };
   double duration_extension_factor{ 1 };
   bool smoothing_complete{ false };
   while ((duration_extension_factor < ci_profile->max_duration_extension_factor) && !smoothing_complete)
@@ -301,8 +424,14 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
     for (Eigen::Index waypoint_idx = 0; waypoint_idx < static_cast<Eigen::Index>(num_waypoints) - 1; ++waypoint_idx)
     {
       // Get Next Input
-      getNextRuckigInput(
-          ruckig_input, trajectory, waypoint_idx, waypoint_idx + 1, max_scaled_velocity, max_scaled_acceleration);
+      getNextRuckigInput(ruckig_input,
+                         trajectory,
+                         waypoint_idx,
+                         waypoint_idx + 1,
+                         min_scaled_velocity,
+                         max_scaled_velocity,
+                         min_scaled_acceleration,
+                         max_scaled_acceleration);
 
       // Run Ruckig
       ruckig_result = ruckig_ptr->update(ruckig_input, ruckig_output);
@@ -316,10 +445,12 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
       // Extend the trajectory duration if Ruckig could not reach the waypoint successfully
       if (ruckig_result != ruckig::Result::Finished)
       {
+        failed_segment = waypoint_idx;
+        failed_duration_extension_factor = duration_extension_factor;
         duration_extension_factor *= ci_profile->duration_extension_fraction;
         Eigen::VectorXd new_duration_from_previous = original_duration_from_previous;
 
-        double time_from_start = original_duration_from_previous(0);
+        double time_from_start = start_time;
         for (Eigen::Index time_stretch_idx = 1; time_stretch_idx < static_cast<Eigen::Index>(num_waypoints);
              ++time_stretch_idx)
         {
@@ -353,11 +484,21 @@ bool RuckigTrajectorySmoothing::compute(tesseract::command_language::CompositeIn
 
   if (ruckig_result != ruckig::Result::Finished)
   {
-    TESSERACT_LOG_ERROR("Ruckig trajectory smoothing failed. Ruckig error code: {}", static_cast<int>(ruckig_result));
+    TESSERACT_LOG_ERROR("RuckigTrajectorySmoothing: segment from waypoint {} to {} failed with Ruckig result {} ({}) "
+                        "at duration extension factor {}.",
+                        failed_segment,
+                        failed_segment + 1,
+                        toString(ruckig_result),
+                        static_cast<int>(ruckig_result),
+                        failed_duration_extension_factor);
     return false;
   }
 
+  // Write the smoothed states into the program's own instructions
+  InstructionsTrajectory result(composite_instruction.flatten(tesseract::command_language::moveFilter));
+  for (Eigen::Index i = 0; i < trajectory.size(); ++i)
+    result.setData(i, trajectory.getVelocity(i), trajectory.getAcceleration(i), trajectory.getTimeFromStart(i));
+
   return true;
 }
-#endif
 }  // namespace tesseract::time_parameterization
