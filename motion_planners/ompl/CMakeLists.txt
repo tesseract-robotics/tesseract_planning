@@ -1,5 +1,13 @@
 find_package(ompl REQUIRED)
 
+# EIT* was added in OMPL 1.7.0. The check is separate from find_package because OMPL's version file only accepts a
+# requested version of the same major version, so find_package(ompl 1.7) would reject OMPL 2.
+set(OMPL_MIN_VERSION 1.7.0)
+if(ompl_VERSION VERSION_LESS OMPL_MIN_VERSION)
+  message(FATAL_ERROR "OMPL >= ${OMPL_MIN_VERSION} is required, found ${ompl_VERSION} in ${ompl_DIR}. "
+                      "On Ubuntu, install ros-humble-ompl (jammy) or ros-jazzy-ompl (noble) and source its setup.bash.")
+endif()
+
 link_directories(BEFORE ${OMPL_LIBRARY_DIRS})
 
 # OMPL Freespace Planning Interface
@@ -53,6 +61,13 @@ if(OMPL_VERSION VERSION_LESS "1.4.0")
   target_compile_definitions(motion_planners_ompl PUBLIC OMPL_LESS_1_4_0=ON)
 endif()
 
+# The ROS OMPL packages install outside the default library search path, so the installed library must record it
+set(OMPL_LINUX_DEPENDS "libompl-dev")
+if(ompl_DIR MATCHES "^/opt/ros/([a-z]+)/")
+  set(OMPL_LINUX_DEPENDS "ros-${CMAKE_MATCH_1}-ompl")
+  set_target_properties(motion_planners_ompl PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
+endif()
+
 # Mark cpp header files for installation
 install(DIRECTORY include/tesseract DESTINATION include COMPONENT motion_planners_ompl)
 
@@ -74,6 +89,6 @@ if(TESSERACT_PACKAGE)
     VERSION ${pkg_extracted_version}
     DESCRIPTION "Tesseract motion planners ompl components"
     COMPONENT_DEPENDS motion_planners motion_planners_simple
-    LINUX_DEPENDS "libompl-dev"
+    LINUX_DEPENDS ${OMPL_LINUX_DEPENDS}
     WINDOWS_DEPENDS "ompl")
 endif()
