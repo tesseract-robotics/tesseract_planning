@@ -976,7 +976,7 @@ CompositeInstruction createEITstarProgram(const EITstarProblem& problem,
  */
 EITstarProblem createEITstarProblem(
     tesseract::collision::CollisionEvaluatorType collision_type,
-    std::shared_ptr<OMPLRealVectorMoveProfile> move_profile = std::make_shared<OMPLRealVectorMoveProfile>())
+    const std::shared_ptr<OMPLRealVectorMoveProfile>& move_profile = std::make_shared<OMPLRealVectorMoveProfile>())
 {
   EITstarProblem problem;
   auto locator = std::make_shared<tesseract::common::GeneralResourceLocator>();
