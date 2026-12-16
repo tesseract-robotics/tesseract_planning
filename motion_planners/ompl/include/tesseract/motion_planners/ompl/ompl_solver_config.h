@@ -52,8 +52,8 @@ struct OMPLPlannerConfigurator;
  *   EITstar.cpp:1064-1069); each reports only solutions that reach the goal. So an anytime planner that spends the
  *   whole planning time in one solve is cut short once its cost converges.
  * - After a solve in which no planner reported a solution, the best exact path cost, once. This feeds the planners
- *   that report nothing (SBL, EST, LBKPIECE1, BKPIECE1, KPIECE1, BiTRRT, RRT, RRTConnect, TRRT, PRM, PRMstar,
- *   LazyPRMstar, SPARS). A solution already reported in that solve is not fed again.
+ *   that report nothing (SBL, EST, LBKPIECE1, BKPIECE1, KPIECE1, BiTRRT, RRT, RRTConnect, TRRT, SPARS, and before
+ *   OMPL 2.0.3 also PRM, PRMstar and LazyPRMstar). A solution already reported in that solve is not fed again.
  *
  * While it is set, the problem definition's intermediate-solution callback is replaced for the solve by one that feeds
  * this test and then calls the callback set before; that callback is restored afterwards, also when the solve throws.
