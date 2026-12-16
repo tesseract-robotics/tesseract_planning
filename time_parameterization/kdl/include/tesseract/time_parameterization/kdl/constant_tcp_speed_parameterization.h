@@ -39,6 +39,14 @@ namespace tesseract::time_parameterization
  * path is curved. Joints of the chain from the working frame to the TCP frame that are not in the manipulator's joint
  * group, including mimic joints, hold their current environment values, matching the joint group's forward kinematics,
  * e.g. a positioner parked while the arm works on the part it carries (see RelativeTCPKinematics).
+ *
+ * Joint velocities and accelerations follow the straight joint-space line between waypoints, for any number of joints:
+ * a joint that does not move over a segment has zero velocity and acceleration. The TCP covers each chord in the time
+ * the profile gives it, so on a curved relative TCP path, where the TCP travels the longer arc, its speed at a waypoint
+ * exceeds the profile speed by the ratio of arc to chord, e.g. 0.04% for 0.1 rad steps about a fixed axis.
+ *
+ * compute() returns false if the joints move between two waypoints while the TCP does not move relative to the working
+ * frame, because such a motion has no TCP path length to time it with.
  */
 class ConstantTCPSpeedParameterization : public TimeParameterization
 {
