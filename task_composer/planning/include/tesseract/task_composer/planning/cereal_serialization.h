@@ -25,6 +25,7 @@ void serialize(Archive& ar, ContactCheckProfile& obj)
   ar(cereal::base_class<tesseract::common::Profile>(&obj));
   ar(cereal::make_nvp("contact_manager_config", obj.contact_manager_config));
   ar(cereal::make_nvp("collision_check_config", obj.collision_check_config));
+  ar(cereal::make_nvp("margin_relaxation", obj.margin_relaxation));
 }
 
 template <class Archive>

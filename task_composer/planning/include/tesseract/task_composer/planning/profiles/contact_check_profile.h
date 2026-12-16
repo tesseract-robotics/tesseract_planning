@@ -53,8 +53,21 @@ struct TESSERACT_TASK_COMPOSER_PLANNING_NODES_EXPORT ContactCheckProfile : publi
   /** @brief The contact manager config */
   tesseract::collision::ContactManagerConfig contact_manager_config;
 
-  /** @brief The collision check config */
+  /**
+   * @brief The collision check config
+   * @details The exit condition defaults to CollisionCheckExitType::FIRST: the check stops at the first invalid step
+   * and the contact check tasks report only that one. Set ONE_PER_STEP to get every invalid step.
+   */
   tesseract::collision::CollisionCheckConfig collision_check_config;
+
+  /**
+   * @brief The length by which the collision margins are reduced for this check, default 0
+   * @details A trajectory planned at margin m is validated at max(0, m - margin_relaxation). Margins that are zero or
+   * negative are left unchanged. With the default of zero the trajectory is validated at the configured margin. To
+   * give a step such as blending a budget while keeping the validated clearance at m, plan at m + r and set
+   * margin_relaxation to r.
+   */
+  double margin_relaxation{ 0 };
 
   bool operator==(const ContactCheckProfile& rhs) const;
   bool operator!=(const ContactCheckProfile& rhs) const;
