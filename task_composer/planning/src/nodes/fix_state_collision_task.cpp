@@ -155,6 +155,7 @@ bool moveWaypointFromCollisionTrajopt(tesseract::command_language::WaypointPoly&
   pci.basic_info.use_time = false;
 
   // Apply solver settings
+  pci.basic_info.convex_solver = sco::ModelType::OSQP;
   auto config = std::make_unique<sco::OSQPModelConfig>();
   config->settings = profile.osqp_settings;
   config->update_workspace = profile.update_workspace;
