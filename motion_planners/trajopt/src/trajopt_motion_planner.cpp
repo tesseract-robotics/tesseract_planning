@@ -38,7 +38,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/motion_planners/trajopt/profile/trajopt_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_move_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_composite_profile.h>
-#include <tesseract/motion_planners/trajopt/profile/trajopt_osqp_solver_profile.h>
+#include <tesseract/motion_planners/trajopt/profile/trajopt_default_solver_profile.h>
 #include <tesseract/motion_planners/utils.h>
 #include <tesseract/motion_planners/planner_utils.h>
 
@@ -207,7 +207,7 @@ TrajOptMotionPlanner::createProblem(const PlannerRequest& request) const
 
   // Apply Solver parameters
   TrajOptSolverProfile::ConstPtr solver_profile = request.profiles->getProfile<TrajOptSolverProfile>(
-      name_, request.instructions.getProfile(name_), std::make_shared<TrajOptOSQPSolverProfile>());
+      name_, request.instructions.getProfile(name_), createTrajOptDefaultSolverProfile());
   if (!solver_profile)
     throw std::runtime_error("TrajOptMotionPlanner: Invalid profile");
 
