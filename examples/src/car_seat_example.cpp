@@ -28,6 +28,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/examples/car_seat_example.h>
+#include "default_solver_profiles.h"
 
 #include <tesseract/common/allowed_collision_matrix.h>
 #include <tesseract/common/profile_dictionary.h>
@@ -65,10 +66,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_composite_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_move_profile.h>
-#include <tesseract/motion_planners/trajopt/profile/trajopt_osqp_solver_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_composite_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_move_profile.h>
-#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_osqp_solver_profile.h>
 #include <tesseract/motion_planners/utils.h>
 
 #include <tesseract/visualization/visualization.h>
@@ -303,7 +302,7 @@ bool CarSeatExample::run()
     trajopt_ifopt_move_profile->joint_cost_config.enabled = false;
     trajopt_ifopt_move_profile->joint_constraint_config.enabled = true;
 
-    auto trajopt_ifopt_solver_profile = std::make_shared<TrajOptIfoptOSQPSolverProfile>();
+    auto trajopt_ifopt_solver_profile = createTrajOptIfoptSolverProfile();
     trajopt_ifopt_solver_profile->opt_params.max_iter = 200;
     trajopt_ifopt_solver_profile->opt_params.min_approx_improve = 1e-3;
     trajopt_ifopt_solver_profile->opt_params.min_trust_box_size = 1e-3;
@@ -334,7 +333,7 @@ bool CarSeatExample::run()
     trajopt_move_profile->joint_cost_config.enabled = false;
     trajopt_move_profile->joint_constraint_config.enabled = true;
 
-    auto trajopt_solver_profile = std::make_shared<TrajOptOSQPSolverProfile>();
+    auto trajopt_solver_profile = createTrajOptSolverProfile();
     trajopt_solver_profile->opt_params.max_iter = 200;
     trajopt_solver_profile->opt_params.min_approx_improve = 1e-3;
     trajopt_solver_profile->opt_params.min_trust_box_size = 1e-3;

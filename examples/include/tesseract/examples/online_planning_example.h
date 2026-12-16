@@ -117,7 +117,7 @@ private:
   std::vector<tesseract::common::JointId> joint_ids_;
   std::shared_ptr<trajopt_sqp::QPProblem> nlp_;
 
-  void updateAndPlotTrajectory(const Eigen::VectorXd& osqp_vals);
+  void updateAndPlotTrajectory(const Eigen::VectorXd& solution_vals);
 };
 }  // namespace tesseract::examples
 
