@@ -9,13 +9,14 @@ ENV DEBIAN_FRONTEND noninteractive
 USER root
 
 # Install the dependency repositories
+# Ubuntu's libompl-dev is 1.5.2; the ROS packages provide the OMPL >= 1.7 that tesseract_planning requires
 RUN apt update -y -qq \
   && if [[ $(lsb_release -cs) != noble ]] ; then \
     apt install -y --no-install-recommends software-properties-common \
     && add-apt-repository -y ppa:levi-armstrong/tesseract-robotics \
-    && apt install -y libompl-dev taskflow \
+    && apt install -y ros-humble-ompl taskflow \
   ; else \
-    apt install -y libompl-dev libtaskflow-cpp-dev \
+    apt install -y ros-jazzy-ompl libtaskflow-cpp-dev \
   ; fi
 
 # Install the dependency repositories
@@ -31,6 +32,7 @@ RUN --mount=type=tmpfs,target=${WORKSPACE_DIR} --mount=type=bind,target=${WORKSP
   && rosdep install \
     --from-paths ${WORKSPACE_DIR}/src \
     -iry \
+  && source /opt/ros/$([[ $(lsb_release -cs) == noble ]] && echo jazzy || echo humble)/setup.bash \
   && source /opt/tesseract/install/setup.bash \
   && source /opt/trajopt/install/setup.bash \
   && colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release \
