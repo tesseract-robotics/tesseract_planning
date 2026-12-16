@@ -37,6 +37,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <cmath>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -522,6 +523,162 @@ ompl::base::PlannerStatus solveInParallel(const ompl::base::ProblemDefinitionPtr
   return { pdef->hasSolution(), pdef->hasApproximateSolution() };
 }
 
+/** @brief What running the planners on one segment produced */
+struct SolveOutcome
+{
+  ompl::base::PlannerStatus status;
+  /** @brief The criterion, first solution or missing objective that ended the solve; unset when the budget ran out */
+  std::optional<OMPLTerminationReason> reason;
+  /** @brief Whether the last solve returned at or after the planning_time deadline */
+  bool ran_to_deadline{ false };
+};
+
+/** @brief Run the planners once, ending at the first solution or the deadline @p end */
+SolveOutcome solveOnce(const ompl::base::ProblemDefinitionPtr& pdef,
+                       const std::vector<ompl::base::PlannerPtr>& planners,
+                       const OMPLSolverConfig& solver_config,
+                       const ompl::time::point& end)
+{
+  SolveOutcome outcome;
+  outcome.status = solveInParallel(pdef, planners, solver_config.planning_time);
+  outcome.ran_to_deadline = ompl::time::now() >= end;
+  if (outcome.status == ompl::base::PlannerStatus::EXACT_SOLUTION)
+    outcome.reason = OMPLTerminationReason::FIRST_SOLUTION;
+  return outcome;
+}
+
+/**
+ * @brief The convergence test of one optimize loop, fed through the problem definition's intermediate-solution callback
+ * while this exists. The callback set before is chained, and restored on destruction.
+ */
+struct ConvergenceTest
+{
+  ConvergenceTest(const ompl::base::ProblemDefinitionPtr& pdef, const OMPLCostConvergence& config)
+    : monitor(config), callback(pdef, monitor)
+  {
+  }
+
+  CostConvergenceMonitor monitor;
+  ScopedConvergenceCallback callback;
+};
+
+/** @brief The convergence test @p solver_config asks for, or nullptr */
+std::unique_ptr<ConvergenceTest> createConvergenceTest(const ompl::base::ProblemDefinitionPtr& pdef,
+                                                       const OMPLSolverConfig& solver_config)
+{
+  if (!solver_config.cost_convergence)
+    return nullptr;
+  return std::make_unique<ConvergenceTest>(pdef, *solver_config.cost_convergence);
+}
+
+/**
+ * @brief Judge the best exact solution after a solve against the criteria, strongest first (see OMPLTerminationReason)
+ * @param objective The objective @p cost is priced with
+ * @param cost The cost of the best exact solution (objective cost units)
+ * @param cost_converged Whether the convergence test holds
+ * @param solution_count The number of solutions the problem definition holds
+ * @param solve_ran_to_deadline Whether the solve returned at or after the deadline
+ * @return The first criterion that holds, if any
+ */
+std::optional<OMPLTerminationReason> judgeSolution(const OMPLSolverConfig& solver_config,
+                                                   const ompl::base::OptimizationObjective& objective,
+                                                   ompl::base::Cost cost,
+                                                   bool cost_converged,
+                                                   std::size_t solution_count,
+                                                   bool solve_ran_to_deadline)
+{
+  if (objective.isSatisfied(cost))
+    return OMPLTerminationReason::OBJECTIVE_SATISFIED;
+
+  if (solver_config.cost_threshold.has_value() && meetsCostThreshold(objective, *solver_config.cost_threshold, cost))
+    return OMPLTerminationReason::COST_THRESHOLD;
+
+  if (cost_converged)
+    return OMPLTerminationReason::COST_CONVERGED;
+
+  // The count ends the loop only between solves: a solve that ran to the deadline was not ended by it. An anytime
+  // planner (AIT*, EIT*) files every improvement into the problem definition, so its one solve can hold
+  // max_solutions solutions by the time the deadline ends it.
+  if (!solve_ran_to_deadline && solution_count >= static_cast<std::size_t>(solver_config.max_solutions))
+    return OMPLTerminationReason::MAX_SOLUTIONS;
+
+  return std::nullopt;
+}
+
+/**
+ * @brief Solve repeatedly until the best solution meets a criterion or the deadline @p end passes.
+ *
+ * After every solve the best solution is judged by judgeSolution: the first criterion that holds ends the loop and is
+ * the reason, whether or not that solve ran to the deadline. Only exact solutions meet a criterion: an approximate
+ * solution does not reach the goal, and the best solution is exact whenever one exists
+ * (ompl::base::PlannerSolution::operator<).
+ *
+ * @param profile_objective The profile's objective, which solutions are judged against; may be nullptr
+ */
+SolveOutcome solveUntilCriterion(const ompl::base::ProblemDefinitionPtr& pdef,
+                                 const std::vector<ompl::base::PlannerPtr>& planners,
+                                 const OMPLSolverConfig& solver_config,
+                                 const ompl::base::OptimizationObjectivePtr& profile_objective,
+                                 const ompl::time::point& end)
+{
+  // While cost_convergence is set, the planners that report intermediate solutions feed the convergence test, and a
+  // solve also ends once the test converges
+  const std::unique_ptr<ConvergenceTest> convergence = createConvergenceTest(pdef, solver_config);
+  std::function<bool()> stop_early;
+  if (convergence)
+    stop_early = [&monitor = convergence->monitor]() { return monitor.converged(); };
+
+  SolveOutcome outcome;
+  while (ompl::time::now() < end)
+  {
+    if (convergence)
+      convergence->monitor.beginSolve();
+
+    const ompl::base::PlannerStatus local_result =
+        solveInParallel(pdef, planners, std::max(ompl::time::seconds(end - ompl::time::now()), 0.0), stop_early);
+    outcome.ran_to_deadline = ompl::time::now() >= end;
+    if (!local_result)
+      continue;
+
+    if (outcome.status != ompl::base::PlannerStatus::EXACT_SOLUTION)
+      outcome.status = local_result;
+
+    if (!pdef->hasOptimizationObjective())
+    {
+      outcome.reason = OMPLTerminationReason::NO_OBJECTIVE;
+      return outcome;
+    }
+
+    if (!pdef->hasExactSolution())
+    {
+      // Converged ends every later solve at once, so the loop would spin to the deadline without a solution
+      if (convergence && convergence->monitor.converged())
+        throw std::runtime_error(ERROR_CONVERGED_WITHOUT_EXACT_SOLUTION);
+      continue;
+    }
+
+    // The profile's objective when there is one; else the one a planner set on the problem definition
+    const ompl::base::OptimizationObjectivePtr objective =
+        profile_objective ? profile_objective : pdef->getOptimizationObjective();
+    const ompl::base::Cost obj_cost = pdef->getSolutionPath()->cost(objective);
+    TESSERACT_LOG_DEBUG("Motion Objective Cost: {}", obj_cost.value());
+
+    // A solve whose planners reported no intermediate solution feeds its best cost here
+    if (convergence)
+      convergence->monitor.processSolveSolution(obj_cost.value());
+
+    outcome.reason = judgeSolution(solver_config,
+                                   *objective,
+                                   obj_cost,
+                                   convergence && convergence->monitor.converged(),
+                                   pdef->getSolutionCount(),
+                                   outcome.ran_to_deadline);
+    if (outcome.reason)
+      return outcome;
+  }
+  return outcome;
+}
+
 ParallelPlanResult failure(std::string message, std::optional<SegmentTermination> termination = std::nullopt)
 {
   ParallelPlanResult result;
@@ -600,101 +757,17 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
     planners.push_back(std::move(planner));
   }
 
-  ompl::base::PlannerStatus status;
-  std::optional<OMPLTerminationReason> reason;
-  // Whether the last solve returned at or after the planning_time deadline
-  bool solve_ran_to_deadline{ false };
   const ompl::time::point end = ompl::time::now() + ompl::time::seconds(solver_config.planning_time);
-  if (!solver_config.optimize)
-  {
-    // Solve problem. Results are stored in the response
-    status = solveInParallel(pdef, planners, solver_config.planning_time);
-    solve_ran_to_deadline = ompl::time::now() >= end;
-    if (status == ompl::base::PlannerStatus::EXACT_SOLUTION)
-      reason = OMPLTerminationReason::FIRST_SOLUTION;
-  }
-  else
-  {
-    // While cost_convergence is set, the planners that report intermediate solutions feed the convergence test
-    // through the problem definition's callback, and a solve also ends once the test converges. The callback set
-    // before is chained, and restored on every exit from this function.
-    std::optional<CostConvergenceMonitor> convergence;
-    std::optional<ScopedConvergenceCallback> convergence_callback;
-    std::function<bool()> stop_early;
-    if (solver_config.cost_convergence)
-    {
-      convergence.emplace(*solver_config.cost_convergence);
-      convergence_callback.emplace(pdef, *convergence);
-      stop_early = [&convergence]() { return convergence->converged(); };
-    }
-
-    // After every solve the loop judges the best solution against the criteria, strongest first (see
-    // OMPLTerminationReason): the first that holds ends the loop and is the reason, whether or not that solve ran to
-    // the deadline. Only exact solutions meet a criterion: an approximate solution does not reach the goal, and the
-    // best solution is exact whenever one exists (ompl::base::PlannerSolution::operator<).
-    while (ompl::time::now() < end)
-    {
-      if (convergence)
-        convergence->beginSolve();
-
-      // Solve problem. Results are stored in the response
-      ompl::base::PlannerStatus localResult =
-          solveInParallel(pdef, planners, std::max(ompl::time::seconds(end - ompl::time::now()), 0.0), stop_early);
-      solve_ran_to_deadline = ompl::time::now() >= end;
-      if (!localResult)
-        continue;
-
-      if (status != ompl::base::PlannerStatus::EXACT_SOLUTION)
-        status = localResult;
-
-      if (!pdef->hasOptimizationObjective())
-      {
-        reason = OMPLTerminationReason::NO_OBJECTIVE;
-        break;
-      }
-
-      if (!pdef->hasExactSolution())
-      {
-        // Converged ends every later solve at once, so the loop would spin to the deadline without a solution
-        if (convergence && convergence->converged())
-          throw std::runtime_error(ERROR_CONVERGED_WITHOUT_EXACT_SOLUTION);
-        continue;
-      }
-
-      // The profile's objective when there is one; else the one a planner set on the problem definition
-      const ompl::base::OptimizationObjectivePtr objective =
-          profile_objective ? profile_objective : pdef->getOptimizationObjective();
-      const ompl::base::Cost obj_cost = pdef->getSolutionPath()->cost(objective);
-      TESSERACT_LOG_DEBUG("Motion Objective Cost: {}", obj_cost.value());
-
-      // A solve whose planners reported no intermediate solution feeds its best cost here
-      if (convergence)
-        convergence->processSolveSolution(obj_cost.value());
-
-      if (objective->isSatisfied(obj_cost))
-        reason = OMPLTerminationReason::OBJECTIVE_SATISFIED;
-      else if (solver_config.cost_threshold.has_value() &&
-               meetsCostThreshold(*objective, *solver_config.cost_threshold, obj_cost))
-        reason = OMPLTerminationReason::COST_THRESHOLD;
-      else if (convergence && convergence->converged())
-        reason = OMPLTerminationReason::COST_CONVERGED;
-      // The count ends the loop only between solves: a solve that ran to the deadline was not ended by it. An anytime
-      // planner (AIT*, EIT*) files every improvement into the problem definition, so its one solve can hold
-      // max_solutions solutions by the time the deadline ends it.
-      else if (!solve_ran_to_deadline &&
-               pdef->getSolutionCount() >= static_cast<std::size_t>(solver_config.max_solutions))
-        reason = OMPLTerminationReason::MAX_SOLUTIONS;
-
-      if (reason)
-        break;
-    }
-  }
+  // Solve problem. Results are stored in the response
+  const SolveOutcome outcome = solver_config.optimize ?
+                                   solveUntilCriterion(pdef, planners, solver_config, profile_objective, end) :
+                                   solveOnce(pdef, planners, solver_config, end);
 
   // deadline_reached, as OMPLMotionPlanner::solve defines it: the budget had run out when the solve ended, because the
   // last solve ran to the deadline or the work after it (pricing the solution) used up the rest
   std::optional<SegmentTermination> termination;
-  if (reason)
-    termination = SegmentTermination::ended(*reason, solve_ran_to_deadline || ompl::time::now() >= end);
+  if (outcome.reason)
+    termination = SegmentTermination::ended(*outcome.reason, outcome.ran_to_deadline || ompl::time::now() >= end);
   else if (solver_config.optimize)
     // The optimize loop ran out of budget without the best solution meeting any criterion, or without an exact one
     termination = SegmentTermination::timeLimit();
@@ -702,7 +775,7 @@ ParallelPlanResult parallelPlan(ompl::geometric::SimpleSetup& simple_setup,
   if (termination)
     TESSERACT_LOG_DEBUG("OMPL solve ended: {}", termination->token());
 
-  if (status != ompl::base::PlannerStatus::EXACT_SOLUTION)
+  if (outcome.status != ompl::base::PlannerStatus::EXACT_SOLUTION)
   {
     std::string message(ERROR_FAILED_TO_FIND_VALID_SOLUTION);
     if (termination)

@@ -43,6 +43,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <cmath>
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
+#include <optional>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/types.h>
@@ -927,18 +928,17 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigCostTerminationConversionsUnit
   {  // decode
     YAML::Node n = YAML::Load(yaml_string);
     auto config = n.as<OMPLSolverConfig>();
-    ASSERT_TRUE(config.cost_threshold.has_value());
-    EXPECT_NEAR(*config.cost_threshold, 2.5, 1e-6);
-    ASSERT_TRUE(config.cost_convergence.has_value());
-    EXPECT_EQ(config.cost_convergence->solutions_window, 20U);
-    EXPECT_NEAR(config.cost_convergence->epsilon, 0.05, 1e-6);
+    EXPECT_EQ(config.cost_threshold, std::optional<double>(2.5));
+    OMPLCostConvergence expected;
+    expected.solutions_window = 20;
+    expected.epsilon = 0.05;
+    EXPECT_EQ(config.cost_convergence, std::optional<OMPLCostConvergence>(expected));
   }
 
   {  // decode: an empty cost_convergence map enables convergence with OMPL's defaults
     YAML::Node n = YAML::Load(R"(cost_convergence: {})");
     auto config = n.as<OMPLSolverConfig>();
-    ASSERT_TRUE(config.cost_convergence.has_value());
-    EXPECT_EQ(*config.cost_convergence, OMPLCostConvergence{});
+    EXPECT_EQ(config.cost_convergence, std::optional<OMPLCostConvergence>(OMPLCostConvergence{}));
   }
 
   {  // encode

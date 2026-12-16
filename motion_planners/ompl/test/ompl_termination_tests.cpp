@@ -883,8 +883,9 @@ TEST(OMPLTermination, DefaultsUnchanged)  // NOLINT
 
   if constexpr (SEED_REACHES_PLANNER)
   {
-    ASSERT_TRUE(DEFAULT_CONFIG_REFERENCE.has_value()) << "No DefaultsUnchanged reference is recorded for "
-                                                      << STANDARD_LIBRARY << ". " << RECORD_REFERENCE_INSTRUCTIONS;
+    if (!DEFAULT_CONFIG_REFERENCE.has_value())
+      FAIL() << "No DefaultsUnchanged reference is recorded for " << STANDARD_LIBRARY << ". "
+             << RECORD_REFERENCE_INSTRUCTIONS;
     const JointStates& reference = *DEFAULT_CONFIG_REFERENCE;
 
     EXPECT_EQ(ompl::RNG::getSeed(), SEED);
@@ -1159,7 +1160,8 @@ TEST(OMPLTermination, CostConvergenceFeedsFirstSolutionPlannerOncePerSolve)  // 
   profile->solver_config.planners = { configurator };
   profile->solver_config.planning_time = GENEROUS_PLANNING_TIME_S;
   profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
-  profile->solver_config.cost_convergence = OMPLCostConvergence{};
+  const OMPLCostConvergence convergence;
+  profile->solver_config.cost_convergence = convergence;
 
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(createRequest(env, profile));
@@ -1167,9 +1169,7 @@ TEST(OMPLTermination, CostConvergenceFeedsFirstSolutionPlannerOncePerSolve)  // 
   EXPECT_EQ(response.message, expectedMessage("COST_CONVERGED", BEFORE_DEADLINE));
 
   const std::vector<double>& costs = *configurator->costs;
-  const std::optional<std::size_t> step = convergenceStep(costs, *profile->solver_config.cost_convergence);
-  ASSERT_TRUE(step.has_value());
-  EXPECT_EQ(*step, costs.size());
+  EXPECT_EQ(convergenceStep(costs, convergence), std::optional<std::size_t>(costs.size()));
 
   // One solution per solve, so the problem holds as many solutions as there were feeds
   const auto cached = std::static_pointer_cast<CachedSimpleSetups>(response.data);
@@ -1560,9 +1560,10 @@ TEST(OMPLTermination, SolverConfigCostTerminationEqualityAndSerialization)  // N
 
     auto set = std::make_shared<OMPLRealVectorMoveProfile>();
     set->solver_config.cost_threshold = PATH_LENGTH_THRESHOLD_RAD;
-    set->solver_config.cost_convergence = OMPLCostConvergence{};
-    set->solver_config.cost_convergence->solutions_window = 2 * convergence.solutions_window;
-    set->solver_config.cost_convergence->epsilon = 2 * convergence.epsilon;
+    OMPLCostConvergence set_convergence;
+    set_convergence.solutions_window = 2 * convergence.solutions_window;
+    set_convergence.epsilon = 2 * convergence.epsilon;
+    set->solver_config.cost_convergence = set_convergence;
     testProfileSerialization(set, "ompl_move_profile_cost_termination_set");
   }
 }
