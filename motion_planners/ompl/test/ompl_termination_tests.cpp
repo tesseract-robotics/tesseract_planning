@@ -25,6 +25,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <ompl/base/objectives/StateCostIntegralObjective.h>
 #include <ompl/geometric/PathGeometric.h>
 #include <ompl/geometric/SimpleSetup.h>
+#include <ompl/geometric/planners/informedtrees/EITstar.h>
 #include <ompl/geometric/planners/rrt/RRTConnect.h>
 #include <ompl/util/Exception.h>
 #include <ompl/util/RandomNumbers.h>
@@ -92,14 +93,20 @@ constexpr double SEED_ROTATION_SEGMENT_LENGTH_RAD = 3.14;
 constexpr int SEED_STEPS_PER_SEGMENT = 10;
 
 /**
- * @brief A planning time (s) the deadline cannot be the reason for: the default solve of this problem takes
- * 0.08 s (three runs at a648382, macOS arm64), so 30 s leaves a factor of ~375
+ * @brief A planning time (s) the deadline cannot be the reason for. The default solve of this problem takes 0.08 s
+ * (macOS arm64, release) and took 38 s in the worst run seen (debug with coverage, emulated, overloaded cores)
  */
-constexpr double GENEROUS_PLANNING_TIME_S = 30.0;
+constexpr double GENEROUS_PLANNING_TIME_S = 300.0;
+
+/** @brief OMPLSolverConfig's shipped planning time (s) */
+constexpr double DEFAULT_PLANNING_TIME_S = 5.0;
+/** @brief OMPLSolverConfig's shipped max_solutions */
+constexpr int DEFAULT_MAX_SOLUTIONS = 10;
 
 /**
  * @brief A planning time (s) the optimize loop runs out: with max_solutions unreachable and no cost termination, only
- * the deadline can end it. 1 s is ~12x the 0.08 s the default solve takes, so solutions exist when it ends.
+ * the deadline can end it. A test that needs a solution when it ends uses a planner that finds its first one whatever
+ * the deadline (SolvesDespiteDeadlinePlanner), so that the result does not depend on the speed of the machine.
  */
 constexpr double SHORT_PLANNING_TIME_S = 1.0;
 
@@ -109,7 +116,7 @@ constexpr int UNREACHABLE_MAX_SOLUTIONS = std::numeric_limits<int>::max();
 /*
  * The anytime-planner tests converge on the second improvement EIT* or AIT* reports, whatever the two costs are. How
  * many improvements a run reports depends on its first path: one that starts near the optimum may report no fifth
- * improvement within GENEROUS_PLANNING_TIME_S. OMPL's default OMPLCostConvergence (window 10) therefore cannot be the
+ * improvement within 30 s. OMPL's default OMPLCostConvergence (window 10) therefore cannot be the
  * test of the in-solve feed here.
  */
 /** @brief Convergence window for the anytime-planner tests: the fewest reports OMPL's rule can converge on */
@@ -467,6 +474,60 @@ public:
   }
 };
 
+/**
+ * @brief RRTConnect that finds its first exact solution whatever the deadline, and observes it from then on. A test of
+ * a solve that ends at the deadline with a solution in hand then holds on a machine of any speed.
+ */
+class SolvesDespiteDeadlinePlanner : public ompl::geometric::RRTConnect
+{
+public:
+  using ompl::geometric::RRTConnect::RRTConnect;
+
+  ompl::base::PlannerStatus solve(const ompl::base::PlannerTerminationCondition& ptc) override
+  {
+    if (pdef_->hasExactSolution())
+      return ompl::geometric::RRTConnect::solve(ptc);
+    return ompl::geometric::RRTConnect::solve(ompl::base::exactSolnPlannerTerminationCondition(pdef_));
+  }
+};
+
+/** @brief Creates SolvesDespiteDeadlinePlanner */
+struct SolvesDespiteDeadlineConfigurator : public OMPLPlannerConfigurator
+{
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override
+  {
+    return std::make_shared<SolvesDespiteDeadlinePlanner>(std::move(si));
+  }
+  OMPLPlannerType getType() const override { return OMPLPlannerType::RRTConnect; }
+};
+
+/**
+ * @brief EIT* that finds its first exact solution whatever the deadline, then improves it until the deadline, all in
+ * one solve
+ */
+class SolvesDespiteDeadlineEITstar : public ompl::geometric::EITstar
+{
+public:
+  explicit SolvesDespiteDeadlineEITstar(const ompl::base::SpaceInformationPtr& si) : EITstar(si) {}
+
+  ompl::base::PlannerStatus solve(const ompl::base::PlannerTerminationCondition& ptc) override
+  {
+    if (!pdef_->hasExactSolution())
+      ompl::geometric::EITstar::solve(ompl::base::exactSolnPlannerTerminationCondition(pdef_));
+    return ompl::geometric::EITstar::solve(ptc);
+  }
+};
+
+/** @brief Creates SolvesDespiteDeadlineEITstar */
+struct SolvesDespiteDeadlineEITstarConfigurator : public OMPLPlannerConfigurator
+{
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override
+  {
+    return std::make_shared<SolvesDespiteDeadlineEITstar>(si);
+  }
+  OMPLPlannerType getType() const override { return OMPLPlannerType::EITstar; }
+};
+
 /** @brief How often (ms) RunsToDeadlinePlanner polls the termination condition once it holds a solution */
 constexpr int DEADLINE_POLL_INTERVAL_MS = 1;
 
@@ -474,14 +535,14 @@ constexpr int DEADLINE_POLL_INTERVAL_MS = 1;
  * @brief RRTConnect that keeps its solve running until the termination condition fires, as a planner does that
  * neither checks the objective nor stops at its first solution
  */
-class RunsToDeadlinePlanner : public ompl::geometric::RRTConnect
+class RunsToDeadlinePlanner : public SolvesDespiteDeadlinePlanner
 {
 public:
-  using ompl::geometric::RRTConnect::RRTConnect;
+  using SolvesDespiteDeadlinePlanner::SolvesDespiteDeadlinePlanner;
 
   ompl::base::PlannerStatus solve(const ompl::base::PlannerTerminationCondition& ptc) override
   {
-    const ompl::base::PlannerStatus status = ompl::geometric::RRTConnect::solve(ptc);
+    const ompl::base::PlannerStatus status = SolvesDespiteDeadlinePlanner::solve(ptc);
     while (!ptc)
       std::this_thread::sleep_for(std::chrono::milliseconds(DEADLINE_POLL_INTERVAL_MS));
     return status;
@@ -726,7 +787,7 @@ enum class Obstacle
 /**
  * @brief The lbr_iiwa_14_r820, by default with a thin box between START_STATE and END_STATE.
  *
- * Obstacle::NONE is for RRTstar: with the box it put no goal state in its tree within GENEROUS_PLANNING_TIME_S
+ * Obstacle::NONE is for RRTstar: with the box it put no goal state in its tree within 30 s
  * (5486 states, k-nearest 607, macOS arm64), so it never holds an exact solution there.
  */
 Environment::Ptr createEnvironment(Obstacle obstacle = Obstacle::BOX)
@@ -813,6 +874,17 @@ std::shared_ptr<Profile> createProfile()
   return profile;
 }
 
+/**
+ * @brief Check the shipped limits of @p config, then raise its planning time to GENEROUS_PLANNING_TIME_S: a slow
+ * machine (debug build with coverage, loaded cores) does not reach DEFAULT_MAX_SOLUTIONS in DEFAULT_PLANNING_TIME_S
+ */
+void checkDefaultLimitsAndExtendPlanningTime(OMPLSolverConfig& config)
+{
+  EXPECT_EQ(config.planning_time, DEFAULT_PLANNING_TIME_S);
+  EXPECT_EQ(config.max_solutions, DEFAULT_MAX_SOLUTIONS);
+  config.planning_time = GENEROUS_PLANNING_TIME_S;
+}
+
 /** @brief Round-trip @p profile through every cereal archive under the archive name @p name */
 void testProfileSerialization(const std::shared_ptr<OMPLRealVectorMoveProfile>& profile, const std::string& name)
 {
@@ -861,13 +933,14 @@ TEST(OMPLTermination, DefaultsUnchanged)  // NOLINT
   ASSERT_EQ(profile->solver_config, default_config);
   EXPECT_FALSE(profile->solver_config.cost_threshold.has_value());
   EXPECT_FALSE(profile->solver_config.cost_convergence.has_value());
+  checkDefaultLimitsAndExtendPlanningTime(profile->solver_config);
 
   PlannerRequest request = createRequest(env, profile);
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
   PlannerResponse response = planner.solve(request);
   ASSERT_TRUE(response.successful) << response.message;
 
-  // Default config: optimize with a path length objective until max_solutions (10) solutions exist
+  // Default config: optimize with a path length objective until DEFAULT_MAX_SOLUTIONS solutions exist
   EXPECT_EQ(response.message, expectedMessage("MAX_SOLUTIONS", BEFORE_DEADLINE));
 
   const auto moves = response.results.flatten(&moveFilter);
@@ -902,10 +975,11 @@ TEST(OMPLTermination, DefaultsUnchanged)  // NOLINT
 
 TEST(OMPLTermination, DefaultProfileConfigUnchanged)  // NOLINT
 {
-  // The default profile as shipped: both new options unset, and the plan ends as before, on max_solutions
+  // The default profile: both new options unset, and the plan ends as before, on max_solutions
   auto profile = std::make_shared<OMPLRealVectorMoveProfile>();
   EXPECT_FALSE(profile->solver_config.cost_threshold.has_value());
   EXPECT_FALSE(profile->solver_config.cost_convergence.has_value());
+  checkDefaultLimitsAndExtendPlanningTime(profile->solver_config);
 
   auto env = createEnvironment();
   OMPLMotionPlanner planner(OMPL_DEFAULT_NAMESPACE);
@@ -998,7 +1072,7 @@ TEST(OMPLTermination, ApproximateSolutionNeverMeetsCostThreshold)  // NOLINT
 TEST(OMPLTermination, UnreachableCostThresholdReportsTimeLimit)  // NOLINT
 {
   auto env = createEnvironment();
-  auto profile = createProfile();
+  auto profile = createProfile<OMPLRealVectorMoveProfile, SolvesDespiteDeadlineConfigurator>();
   profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
   profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
   profile->solver_config.cost_threshold = UNREACHABLE_PATH_LENGTH_THRESHOLD_RAD;
@@ -1025,7 +1099,7 @@ TEST(OMPLTermination, CostThresholdRespectsMaximizingObjective)  // NOLINT
   }
 
   {  // No path is this long, so under maximization no solution meets it
-    auto profile = createProfile<MaximizePathLengthProfile>();
+    auto profile = createProfile<MaximizePathLengthProfile, SolvesDespiteDeadlineConfigurator>();
     profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
     profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
     profile->solver_config.cost_threshold = MAXIMIZING_UNREACHABLE_THRESHOLD_RAD;
@@ -1313,7 +1387,7 @@ TEST(OMPLTermination, AnytimePlannerSolutionCountAtDeadlineReportsTimeLimit)  //
   // solution count reaching max_solutions inside that solve is bookkeeping, not the loop stopping on the count: with
   // no criterion set, the reason is TIME_LIMIT.
   auto env = createEnvironment();
-  auto profile = createProfile<OMPLRealVectorMoveProfile, EITstarConfigurator>();
+  auto profile = createProfile<OMPLRealVectorMoveProfile, SolvesDespiteDeadlineEITstarConfigurator>();
   profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
   profile->solver_config.max_solutions = ANYTIME_REACHABLE_MAX_SOLUTIONS;
 
@@ -1333,7 +1407,7 @@ TEST(OMPLTermination, AnytimePlannerSolutionCountAtDeadlineReportsTimeLimit)  //
 TEST(OMPLTermination, TimeLimitReported)  // NOLINT
 {
   auto env = createEnvironment();
-  auto profile = createProfile();
+  auto profile = createProfile<OMPLRealVectorMoveProfile, SolvesDespiteDeadlineConfigurator>();
   profile->solver_config.planning_time = SHORT_PLANNING_TIME_S;
   profile->solver_config.max_solutions = UNREACHABLE_MAX_SOLUTIONS;
 
