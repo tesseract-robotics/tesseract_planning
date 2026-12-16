@@ -27,6 +27,12 @@ jobs:
       fail-fast: false
       matrix:
         distro: [jammy, noble]
+        # Ubuntu's libompl-dev is 1.5.2; the ROS packages provide the OMPL >= 1.7 that tesseract_planning requires
+        include:
+          - distro: jammy
+            ros_distro: humble
+          - distro: noble
+            ros_distro: jazzy
     container:
       image: ghcr.io/tesseract-robotics/trajopt:${{ matrix.distro }}-master
       env:
@@ -43,7 +49,7 @@ jobs:
         run: |
           apt update
           apt upgrade -y
-          apt install -y wget libompl-dev
+          apt install -y wget ros-${{ matrix.ros_distro }}-ompl
       - name: Install Depends (non-noble)
         if: ${{ matrix.distro != 'noble' }}
         shell: bash
@@ -60,7 +66,7 @@ jobs:
       - name: Build and Tests
         uses: tesseract-robotics/colcon-action@v16
         with:
-          before-script: source /opt/tesseract/install/setup.bash && source /opt/trajopt/install/setup.bash
+          before-script: source /opt/ros/${{ matrix.ros_distro }}/setup.bash && source /opt/tesseract/install/setup.bash && source /opt/trajopt/install/setup.bash
           ccache-prefix: unstable-${{ matrix.distro }}
           vcs-file: dependencies_unstable.repos
           upstream-args: --cmake-args -DCMAKE_BUILD_TYPE=Release
