@@ -380,8 +380,16 @@ void addMimicFingers(tesseract::environment::Environment& env)
 using TwistFunction = std::function<Eigen::Matrix<double, 6, 1>(const Eigen::VectorXd&, const Eigen::VectorXd&)>;
 
 /**
- * @brief Check that the TCP moves relative to the working frame at max_vel at every waypoint in the cruise phase of the
- * profile, with the twist along the waypoint velocity
+ * @brief Length of a circular arc over the length of its chord
+ * @param angle The angle of the arc [rad], not zero
+ */
+double arcOverChord(double angle) { return 0.5 * angle / std::sin(0.5 * angle); }
+
+/**
+ * @brief Check the speed of the TCP relative to the working frame at every waypoint in the cruise phase of the profile,
+ * with the twist along the waypoint velocity
+ * @details The program must sweep a single revolute joint, so the TCP moves on a circle. The profile moves along the
+ * chords at max_vel, and the joint covers the arc in the same time.
  */
 void checkCruisingSpeed(const CompositeInstruction& program,
                         const TwistFunction& twist_at,
@@ -399,7 +407,8 @@ void checkCruisingSpeed(const CompositeInstruction& program,
     ++num_cruising;
     SCOPED_TRACE("waypoint " + std::to_string(i));
     const Eigen::Matrix<double, 6, 1> twist = twist_at(swp.getPosition(), swp.getVelocity());
-    EXPECT_NEAR(twist.head<3>().norm(), max_vel, FD_TOL);
+    const double step = (swp.getPosition() - stateAt(program, i - 1).getPosition()).norm();
+    EXPECT_NEAR(twist.head<3>().norm(), max_vel * arcOverChord(step), FD_TOL);
   }
   EXPECT_GT(num_cruising, 0);
 }
@@ -789,8 +798,8 @@ TEST_F(ConstantTCPSpeedParameterizationUnit, RotatingTableWorkingFrame)  // NOLI
     const Eigen::Matrix<double, 6, 1> twist = finiteDifferenceTwist(
         *jg, swp.getPosition(), swp.getVelocity(), manip.working_frame, manip.tcp_frame, Eigen::Isometry3d::Identity());
 
-    // Along a chord the TCP moves at the commanded speed, turning delta over the chord length
-    EXPECT_NEAR(twist.head<3>().norm(), max_vel, FD_TOL);
+    // The profile moves along a chord at the commanded speed, while the TCP covers the arc and turns by delta
+    EXPECT_NEAR(twist.head<3>().norm(), max_vel * arcOverChord(delta), FD_TOL);
     EXPECT_NEAR(twist.tail<3>().norm(), max_vel * delta / chord, FD_TOL);
   }
   EXPECT_GT(num_cruising, 0);
@@ -798,8 +807,9 @@ TEST_F(ConstantTCPSpeedParameterizationUnit, RotatingTableWorkingFrame)  // NOLI
 
 TEST_F(ConstantTCPSpeedParameterizationUnit, TCPOffsetJacobianDerivative)  // NOLINT
 {
-  // At constant path speed along a line the commanded task acceleration is zero, so the joint accelerations must
-  // satisfy J * q_ddot + J_dot * q_dot = 0 with J and J_dot both taken at the TCP, not at the flange
+  // At constant path speed joint_1 turns at a constant rate, so the TCP moves on a circle about the z axis of base_link
+  // and J * q_ddot + J_dot * q_dot is its centripetal acceleration, with J and J_dot both taken at the TCP, not at the
+  // flange
   tesseract::common::ManipulatorInfo manip = manip_;
   Eigen::Isometry3d tcp_offset = Eigen::Isometry3d::Identity();
   tcp_offset.translation() = Eigen::Vector3d(0.1, 0.05, 0.3);
@@ -837,7 +847,11 @@ TEST_F(ConstantTCPSpeedParameterizationUnit, TCPOffsetJacobianDerivative)  // NO
     const Eigen::VectorXd jac_dot_q_dot = (jac_plus - jac_minus) * q_dot / (2.0 * FD_STEP);
 
     const Eigen::VectorXd task_acc = jac * swp.getAcceleration() + jac_dot_q_dot;
-    EXPECT_NEAR(task_acc.norm(), 0.0, FD_TOL);
+    const Eigen::Vector3d tcp = relativeTCPPose(*jg, q, manip.working_frame, manip.tcp_frame, tcp_offset).translation();
+    const double rate = q_dot[jointIndex(*jg, "joint_1")];
+    Eigen::VectorXd centripetal_acc = Eigen::VectorXd::Zero(6);
+    centripetal_acc.head<2>() = -rate * rate * tcp.head<2>();
+    EXPECT_NEAR((task_acc - centripetal_acc).norm(), 0.0, FD_TOL);
   }
   EXPECT_GT(num_cruising, 0);
 }
@@ -1041,6 +1055,162 @@ TEST_F(ConstantTCPSpeedParameterizationUnit, MimicJointsHeldOnChain)  // NOLINT
   ASSERT_TRUE(time_parameterization.compute(program, *env_, profiles));
   ASSERT_TRUE(checkForVelocityAndAcceleration(program));
   checkCruisingSpeed(program, *jg, manip, max_vel, max_acc);
+}
+
+/** @brief Agreement of joint velocities and accelerations with the joint path [rad/s, m/s, rad/s^2, m/s^2] */
+constexpr double JOINT_PATH_TOL = 1e-9;
+
+/**
+ * @brief Check that the joint velocities and accelerations are those of the piecewise linear joint path
+ * @details At every interior waypoint both are multiples of the joint step of the segment ending there, so a joint that
+ * does not move has zero velocity and acceleration. In the cruise phase the velocity is the joint step over the time
+ * step, and the acceleration is zero.
+ */
+void checkJointPathDynamics(const CompositeInstruction& program, double max_vel, double max_acc)
+{
+  const double t_final = stateAt(program, program.size() - 1).getTime();
+  std::size_t num_cruising = 0;
+  for (std::size_t i = 1; i + 1 < program.size(); ++i)
+  {
+    SCOPED_TRACE("waypoint " + std::to_string(i));
+    const auto& previous = stateAt(program, i - 1);
+    const auto& swp = stateAt(program, i);
+    const Eigen::VectorXd step = swp.getPosition() - previous.getPosition();
+    const Eigen::VectorXd direction = step.normalized();
+    const Eigen::VectorXd& vel = swp.getVelocity();
+    const Eigen::VectorXd& acc = swp.getAcceleration();
+
+    EXPECT_GT(vel.dot(direction), 0.0);
+    EXPECT_NEAR((vel - vel.dot(direction) * direction).norm(), 0.0, JOINT_PATH_TOL);
+    EXPECT_NEAR((acc - acc.dot(direction) * direction).norm(), 0.0, JOINT_PATH_TOL);
+
+    if (!isCruising(previous.getTime(), t_final, max_vel, max_acc) ||
+        !isCruising(swp.getTime(), t_final, max_vel, max_acc))
+      continue;
+
+    ++num_cruising;
+    EXPECT_NEAR((vel - step / (swp.getTime() - previous.getTime())).norm(), 0.0, JOINT_PATH_TOL);
+    EXPECT_NEAR(acc.norm(), 0.0, JOINT_PATH_TOL);
+  }
+  EXPECT_GT(num_cruising, 0);
+}
+
+/** @brief Time a program at max_vel and max_acc, and check its dynamics against the joint path */
+void checkTimedJointPath(CompositeInstruction program,
+                         const tesseract::environment::Environment& env,
+                         const tesseract::common::ManipulatorInfo& manip)
+{
+  const std::string name{ "ConstantTCPSpeedParameterizationJointPath" };
+  const double max_vel = 0.1;
+  const double max_acc = 0.5;
+  program.setManipulatorInfo(manip);
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name, DEFAULT_PROFILE_KEY, createProfile(max_vel, 1.0, max_acc, 5.0));
+
+  ConstantTCPSpeedParameterization time_parameterization(name);
+  ASSERT_TRUE(time_parameterization.compute(program, env, profiles));
+  ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+  checkJointPathDynamics(program, max_vel, max_acc);
+}
+
+TEST(ConstantTCPSpeedParameterizationJointPath, ExternalPositioner)  // NOLINT
+{
+  // Two prismatic and six revolute joints: the minimum-norm solution of J * q_dot = x_dot moves all of them
+  auto env = createPositionerEnvironment();
+  const tesseract::common::ManipulatorInfo manip("full_manipulator", "positioner_tool0", "tool0");
+  auto jg = env->getJointGroup(manip.manipulator);
+  const Eigen::VectorXd q0 = irb2400Configuration(*jg);
+  for (const std::string joint : { "positioner_joint_1", "positioner_joint_2" })
+  {
+    SCOPED_TRACE(joint);
+    checkTimedJointPath(createJointSweep(*jg, q0, joint, -0.25, 0.25, 10), *env, manip);
+  }
+}
+
+TEST(ConstantTCPSpeedParameterizationJointPath, SevenAxisArm)  // NOLINT
+{
+  auto locator = std::make_shared<tesseract::common::GeneralResourceLocator>();
+  auto env = std::make_shared<tesseract::environment::Environment>();
+  const std::filesystem::path urdf_path(
+      locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.urdf")->getFilePath());
+  const std::filesystem::path srdf_path(
+      locator->locateResource("package://tesseract/support/urdf/lbr_iiwa_14_r820.srdf")->getFilePath());
+  ASSERT_TRUE(env->init(urdf_path, srdf_path, locator));
+
+  const tesseract::common::ManipulatorInfo manip("manipulator", "base_link", "tool0");
+  auto jg = env->getJointGroup(manip.manipulator);
+  Eigen::VectorXd q0(7);
+  q0 << 0.3, 0.5, 0.2, -1.2, 0.3, 0.8, 0.1;
+  for (const std::string joint : { "joint_a1", "joint_a3", "joint_a5" })
+  {
+    SCOPED_TRACE(joint);
+    const double center = q0[jointIndex(*jg, joint)];
+    checkTimedJointPath(createJointSweep(*jg, q0, joint, center - 0.2, center + 0.2, 10), *env, manip);
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, JointPathSixAxisArm)  // NOLINT
+{
+  auto jg = env_->getJointGroup(manip_.manipulator);
+  const Eigen::VectorXd q0 = irb2400Configuration(*jg);
+  checkTimedJointPath(createJointSweep(*jg, q0, "joint_1", -0.1, 0.3, 10), *env_, manip_);
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, JointPathRepeatedWaypoint)  // NOLINT
+{
+  // A repeated waypoint adds no path length, so it gets the time and the dynamics of the waypoint it repeats
+  auto jg = env_->getJointGroup(manip_.manipulator);
+  const CompositeInstruction sweep = createJointSweep(*jg, irb2400Configuration(*jg), "joint_1", -0.1, 0.3, 10);
+
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+  ConstantTCPSpeedParameterization time_parameterization(name_);
+
+  for (const std::size_t repeated : { std::size_t{ 0 }, std::size_t{ 5 }, std::size_t{ 10 } })
+  {
+    SCOPED_TRACE("repeated waypoint " + std::to_string(repeated));
+    CompositeInstruction program;
+    for (std::size_t i = 0; i < sweep.size(); ++i)
+    {
+      program.push_back(sweep.at(i));
+      if (i == repeated)
+        program.push_back(sweep.at(i));
+    }
+    program.setManipulatorInfo(manip_);
+    ASSERT_TRUE(time_parameterization.compute(program, *env_, profiles));
+
+    const auto& first = stateAt(program, repeated);
+    const auto& second = stateAt(program, repeated + 1);
+    EXPECT_NEAR(first.getTime(), second.getTime(), TIME_TOL);
+    EXPECT_TRUE(first.getVelocity().allFinite());
+    EXPECT_NEAR((first.getVelocity() - second.getVelocity()).norm(), 0.0, JOINT_PATH_TOL);
+    EXPECT_TRUE(second.getAcceleration().allFinite());
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, JointMotionWithoutTCPMotionFails)  // NOLINT
+{
+  // The table is not between the working frame and the TCP, so a table motion has no TCP path length to time it with
+  addTurntable(*env_);
+  const tesseract::common::ManipulatorInfo manip(TURNTABLE_GROUP, "base_link", "tool0");
+  auto jg = env_->getJointGroup(manip.manipulator);
+  const Eigen::VectorXd q0 = irb2400Configuration(*jg);
+
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+  ConstantTCPSpeedParameterization time_parameterization(name_);
+
+  // The whole path, and one segment after an arm motion
+  CompositeInstruction table_only = createJointSweep(*jg, q0, "table_joint", 0.0, 1.0, 2);
+  table_only.setManipulatorInfo(manip);
+  EXPECT_FALSE(time_parameterization.compute(table_only, *env_, profiles));
+
+  CompositeInstruction arm_then_table = createJointSweep(*jg, q0, "joint_1", -0.1, 0.1, 5);
+  StateWaypoint table_moved{ jg->getJointIds(), stateAt(arm_then_table, 5).getPosition() };
+  table_moved.getPosition()[jointIndex(*jg, "table_joint")] = 0.5;
+  arm_then_table.push_back(MoveInstruction(table_moved, MoveInstructionType::FREESPACE));
+  arm_then_table.setManipulatorInfo(manip);
+  EXPECT_FALSE(time_parameterization.compute(arm_then_table, *env_, profiles));
 }
 
 TEST_F(ConstantTCPSpeedParameterizationUnit, RelativeTCPKinematicsErrors)  // NOLINT
