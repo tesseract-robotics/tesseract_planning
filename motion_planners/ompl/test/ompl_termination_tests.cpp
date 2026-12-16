@@ -132,10 +132,10 @@ OMPLCostConvergence anytimeConvergence()
 }
 
 /**
- * @brief A max_solutions EIT* collects within SHORT_PLANNING_TIME_S on this problem: it files each reported
- * improvement into the problem definition, and reports 7 within the first 0.72 s (see ANYTIME_SOLUTIONS_WINDOW)
+ * @brief A max_solutions every successful EIT* solve reaches: it files each improvement into the problem definition,
+ * the first one included, so the count does not depend on the speed of the machine or the plan
  */
-constexpr int ANYTIME_REACHABLE_MAX_SOLUTIONS = 5;
+constexpr int ANYTIME_REACHABLE_MAX_SOLUTIONS = 1;
 
 /**
  * @brief A path length (rad, joint space) every RRTConnect solution of this problem beats. The straight line from
@@ -199,9 +199,9 @@ constexpr const char* RECORD_REFERENCE_INSTRUCTIONS = "Record one: check out tes
  * references for DefaultsUnchanged, one per standard library. OMPL hands every RNG its seed from a process-wide
  * generator through std::uniform_int_distribution (OMPL 1.7 RandomNumbers.cpp:113) and samples through
  * std::uniform_real_distribution and std::normal_distribution. The standard fixes the engines but not the
- * distribution algorithms, so libc++, libstdc++ and the MSVC STL plan different (equally valid) paths on the same
- * seed, and each needs its own recording. A standard library without one fails DefaultsUnchanged with
- * RECORD_REFERENCE_INSTRUCTIONS.
+ * distribution algorithms, so each standard library plans a different (equally valid) path on the same seed and needs
+ * its own recording. A standard library without one fails DefaultsUnchanged with RECORD_REFERENCE_INSTRUCTIONS, except
+ * where SEED_REACHES_PLANNER is false and no recording is possible.
  */
 #if defined(_LIBCPP_VERSION)
 constexpr auto STANDARD_LIBRARY{ "libc++" };
@@ -281,16 +281,101 @@ const std::optional<JointStates> DEFAULT_CONFIG_REFERENCE = JointStates{
 };
 #elif defined(__GLIBCXX__)
 constexpr auto STANDARD_LIBRARY{ "libstdc++" };
-/** @brief libstdc++ reference: not recorded yet */
-const std::optional<JointStates> DEFAULT_CONFIG_REFERENCE = std::nullopt;
+/**
+ * @brief libstdc++ reference. How it was generated: the commit before the termination-reason change, with a copy of
+ * DefaultsUnchanged that printed every state with printf("%.17g"), run three times as the only test of a fresh process
+ * after ompl::RNG::setSeed(SEED); all three runs printed identical states. The same recorder reproduces the libc++
+ * reference on macOS arm64. Built Release with g++ 11.4.0 against ros-humble-ompl 1.7.0 on Ubuntu jammy x86_64
+ * (ghcr.io/tesseract-robotics/trajopt:jammy-master).
+ */
+const std::optional<JointStates> DEFAULT_CONFIG_REFERENCE = JointStates{
+  { -0.5, 0.5, 0, -1.3348, 0, 1.4959, 0 },
+  { -0.79959628815884165,
+    0.50430983770603,
+    0.12002801307778557,
+    -1.1229754802908838,
+    -0.36529237310625479,
+    1.1232743038745838,
+    0.25992548082949229 },
+  { -1.0991925763176833,
+    0.5086196754120601,
+    0.24005602615557114,
+    -0.91115096058176759,
+    -0.73058474621250957,
+    0.75064860774916753,
+    0.51985096165898459 },
+  { -1.3987888644765247,
+    0.51292951311809021,
+    0.36008403923335675,
+    -0.6993264408726515,
+    -1.0958771193187644,
+    0.37802291162375123,
+    0.77977644248847688 },
+  { -1.6983851526353664,
+    0.5172393508241202,
+    0.48011205231114229,
+    -0.4875019211635353,
+    -1.4611694924250191,
+    0.0053972154983350507,
+    1.0397019233179692 },
+  { -0.95408914309578752,
+    0.42420166001792964,
+    -0.023702180066986323,
+    -0.58467517371432942,
+    -1.3936003069385212,
+    -0.066457322233007293,
+    1.1508767771526929 },
+  { -0.20979313355620866,
+    0.33116396921173907,
+    -0.52751641244511494,
+    -0.68184842626512365,
+    -1.3260311214520231,
+    -0.13831185996434964,
+    1.2620516309874166 },
+  { 0.53450287598337021,
+    0.23812627840554845,
+    -1.0313306448232438,
+    -0.77902167881591777,
+    -1.2584619359655251,
+    -0.21016639769569201,
+    1.3732264848221403 },
+  { 0.52300191732224677,
+    0.3254175189370323,
+    -0.68755376321549588,
+    -0.96428111921061177,
+    -0.83897462397701683,
+    0.35852240153620529,
+    0.91548432321476025 },
+  { 0.51150095866112344,
+    0.41270875946851615,
+    -0.343776881607748,
+    -1.1495405596053059,
+    -0.41948731198850842,
+    0.92721120076810259,
+    0.45774216160738013 },
+  { 0.5, 0.5, 0, -1.3348, 0, 1.4959, 0 },
+};
 #elif defined(_MSC_VER) && defined(_CPPLIB_VER)
 constexpr auto STANDARD_LIBRARY{ "MSVC STL" };
-/** @brief MSVC STL reference: not recorded yet */
+/** @brief No reference: see SEED_REACHES_PLANNER */
 const std::optional<JointStates> DEFAULT_CONFIG_REFERENCE = std::nullopt;
 #else
 constexpr auto STANDARD_LIBRARY{ "an unrecognized standard library" };
 /** @brief No reference: the standard library is not one of libc++, libstdc++ and the MSVC STL */
 const std::optional<JointStates> DEFAULT_CONFIG_REFERENCE = std::nullopt;
+#endif
+
+/**
+ * @brief Whether ompl::RNG::setSeed in this executable seeds the planners, so that a plan is repeatable.
+ *
+ * Not with MSVC: OMPL exports no symbols for a DLL there, so it is a static library, and this executable and the
+ * planner library each hold their own copy of OMPL's seed generator. setSeed reaches only the executable's copy. Three
+ * recordings (MSVC 19.44, vcpkg OMPL 1.7.0, each a fresh process) gave three different plans.
+ */
+#if defined(_MSC_VER)
+constexpr bool SEED_REACHES_PLANNER{ false };
+#else
+constexpr bool SEED_REACHES_PLANNER{ true };
 #endif
 
 /** @brief The error ThrowingStateCostObjective throws, distinct from every type the planner throws itself */
@@ -768,14 +853,9 @@ std::string expectedMessage(const std::string& token, bool deadline_reached)
 // matches the reference only when this is the first planning in its process (ctest runs each test in its own).
 // It plans with a single planner: the default profile runs two RRTConnect threads that race, so their plan cannot be
 // compared state by state. DefaultProfileConfigUnchanged covers the two-planner default profile.
+// Where SEED_REACHES_PLANNER is false the path differs on every run, so only what holds for every plan is checked.
 TEST(OMPLTermination, DefaultsUnchanged)  // NOLINT
 {
-  ASSERT_TRUE(DEFAULT_CONFIG_REFERENCE.has_value())
-      << "No DefaultsUnchanged reference is recorded for " << STANDARD_LIBRARY << ". " << RECORD_REFERENCE_INSTRUCTIONS;
-  const JointStates& reference = *DEFAULT_CONFIG_REFERENCE;
-
-  EXPECT_EQ(ompl::RNG::getSeed(), SEED);
-
   auto env = createEnvironment();
   auto profile = createProfile();
   OMPLSolverConfig default_config;
@@ -793,14 +873,31 @@ TEST(OMPLTermination, DefaultsUnchanged)  // NOLINT
   EXPECT_EQ(response.message, expectedMessage("MAX_SOLUTIONS", BEFORE_DEADLINE));
 
   const auto moves = response.results.flatten(&moveFilter);
-  ASSERT_EQ(moves.size(), reference.size());
-  for (std::size_t i = 0; i < moves.size(); ++i)
-  {
-    const Eigen::VectorXd& q = getJointPosition(moves[i].get().as<MoveInstructionPoly>().getWaypoint());
-    ASSERT_EQ(q.size(), static_cast<Eigen::Index>(reference[i].size()));
+  const auto expect_state = [&moves](std::size_t i, const auto& expected) {
+    const Eigen::VectorXd& q = getJointPosition(moves[i].get().template as<MoveInstructionPoly>().getWaypoint());
+    ASSERT_EQ(q.size(), static_cast<Eigen::Index>(expected.size()));
     for (Eigen::Index j = 0; j < q.size(); ++j)
-      EXPECT_NEAR(q[j], reference[i][static_cast<std::size_t>(j)], REFERENCE_TOLERANCE_RAD)
+      EXPECT_NEAR(q[j], expected[static_cast<std::size_t>(j)], REFERENCE_TOLERANCE_RAD)
           << "state " << i << ", joint " << j;
+  };
+
+  if constexpr (SEED_REACHES_PLANNER)
+  {
+    ASSERT_TRUE(DEFAULT_CONFIG_REFERENCE.has_value()) << "No DefaultsUnchanged reference is recorded for "
+                                                      << STANDARD_LIBRARY << ". " << RECORD_REFERENCE_INSTRUCTIONS;
+    const JointStates& reference = *DEFAULT_CONFIG_REFERENCE;
+
+    EXPECT_EQ(ompl::RNG::getSeed(), SEED);
+    ASSERT_EQ(moves.size(), reference.size());
+    for (std::size_t i = 0; i < moves.size(); ++i)
+      expect_state(i, reference[i]);
+  }
+  else
+  {
+    // The path is interpolated to the seed program's states when it has fewer
+    ASSERT_GE(moves.size(), static_cast<std::size_t>(SEED_STEPS_PER_SEGMENT + 1));
+    expect_state(0, START_STATE);
+    expect_state(moves.size() - 1, END_STATE);
   }
 }
 
