@@ -21,6 +21,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/motion_planners/trajopt_ifopt/trajopt_ifopt_motion_planner.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_move_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_composite_profile.h>
+#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_solver_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_osqp_solver_profile.h>
 #ifdef TRAJOPT_SQP_HAS_PIQP
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_piqp_solver_profile.h>
@@ -107,6 +108,18 @@ std::vector<TrajOptIfoptSolverProfile::ConstPtr> solverProfiles()
   return profiles;
 }
 }  // namespace
+
+// The default solver profile is PIQP when trajopt_sqp was built with it, else OSQP
+TEST(TesseractPlanningTrajOptIfoptDefaultSolverProfile, MatchesBuiltSolver)  // NOLINT
+{
+  TrajOptIfoptSolverProfile::Ptr profile = createTrajOptIfoptDefaultSolverProfile();
+  ASSERT_NE(profile, nullptr);
+#ifdef TRAJOPT_SQP_HAS_PIQP
+  EXPECT_NE(std::dynamic_pointer_cast<TrajOptIfoptPIQPSolverProfile>(profile), nullptr);
+#else
+  EXPECT_NE(std::dynamic_pointer_cast<TrajOptIfoptOSQPSolverProfile>(profile), nullptr);
+#endif
+}
 
 // Fixed StateWaypoints start and mid with the joint constraint and cost disabled: nothing but the variable bounds
 // holds them. The mid state is off the start-goal line, so smoothing pulls it.

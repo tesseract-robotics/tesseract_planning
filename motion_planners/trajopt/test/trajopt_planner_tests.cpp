@@ -51,6 +51,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/motion_planners/trajopt/cereal_serialization.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_move_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_composite_profile.h>
+#include <tesseract/motion_planners/trajopt/profile/trajopt_default_solver_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_osqp_solver_profile.h>
 #ifdef TRAJOPT_SCO_HAS_PIQP
 #include <tesseract/motion_planners/trajopt/profile/trajopt_piqp_solver_profile.h>
@@ -71,16 +72,6 @@ using namespace tesseract::motion_planners;
 using namespace tesseract::command_language;
 
 static const std::string TRAJOPT_DEFAULT_NAMESPACE = "TrajOptMotionPlannerTask";
-
-/** @brief The solver profile the planning tests solve with: PIQP when trajopt_sco was built with it, else OSQP */
-static std::shared_ptr<TrajOptSolverProfile> makeDefaultSolverProfile()
-{
-#ifdef TRAJOPT_SCO_HAS_PIQP
-  return std::make_shared<TrajOptPIQPSolverProfile>();
-#else
-  return std::make_shared<TrajOptOSQPSolverProfile>();
-#endif
-}
 
 class TesseractPlanningTrajoptUnit : public ::testing::Test
 {
@@ -136,7 +127,7 @@ protected:
     move_profile->cartesian_cost_config.enabled = cartesian_as_cost;
     move_profile->cartesian_constraint_config.enabled = !cartesian_as_cost;
     auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-    auto solver_profile = makeDefaultSolverProfile();
+    auto solver_profile = createTrajOptDefaultSolverProfile();
 
     auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
     profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "TEST_PROFILE", move_profile);
@@ -179,6 +170,18 @@ bool objectIsType(Base unit)
 }
 
 }  // namespace tesseract_tests
+
+// The default solver profile is PIQP when trajopt_sco was built with it, else OSQP
+TEST(TesseractPlanningTrajoptDefaultSolverProfile, MatchesBuiltSolver)  // NOLINT
+{
+  TrajOptSolverProfile::Ptr profile = createTrajOptDefaultSolverProfile();
+  ASSERT_NE(profile, nullptr);
+#ifdef TRAJOPT_SCO_HAS_PIQP
+  EXPECT_NE(std::dynamic_pointer_cast<TrajOptPIQPSolverProfile>(profile), nullptr);
+#else
+  EXPECT_NE(std::dynamic_pointer_cast<TrajOptOSQPSolverProfile>(profile), nullptr);
+#endif
+}
 
 // Test that the boolean flags are adding the correct costs for smoothing and collision
 TEST_F(TesseractPlanningTrajoptUnit, TrajoptPlannerBooleanFlagsJointJoint)  // NOLINT
@@ -298,7 +301,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointJoint)  // NOLINT
   // Create Profiles
   auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
@@ -384,7 +387,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceJointCart)  // NOLINT
   // Create Profiles
   auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
@@ -471,7 +474,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceCartJoint)  // NOLINT
   // Create Profiles
   auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
@@ -556,7 +559,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptFreespaceCartCart)  // NOLINT
   // Create Profiles
   auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
@@ -641,7 +644,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptPlannerBooleanFlagsCartCart)  // NOL
   // Create Profiles
   auto move_profile = std::make_shared<TrajOptDefaultMoveProfile>();
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
@@ -728,7 +731,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptArrayJointConstraint)  // NOLINT
   move_profile->joint_cost_config.enabled = false;
   move_profile->joint_constraint_config.enabled = true;
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
@@ -789,7 +792,7 @@ TEST_F(TesseractPlanningTrajoptUnit, TrajoptArrayJointCost)  // NOLINT
   move_profile->joint_constraint_config.enabled = false;
 
   auto composite_profile = std::make_shared<TrajOptDefaultCompositeProfile>();
-  auto solver_profile = makeDefaultSolverProfile();
+  auto solver_profile = createTrajOptDefaultSolverProfile();
 
   // Profile Dictionary
   auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();

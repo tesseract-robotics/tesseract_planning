@@ -20,6 +20,7 @@ add_library(
   src/profile/trajopt_profile.cpp
   src/profile/trajopt_default_move_profile.cpp
   src/profile/trajopt_default_composite_profile.cpp
+  src/profile/trajopt_default_solver_profile.cpp
   src/profile/trajopt_osqp_solver_profile.cpp)
 add_library(tesseract::motion_planners_trajopt ALIAS motion_planners_trajopt)
 if(NOT WIN32 AND NOT APPLE)
