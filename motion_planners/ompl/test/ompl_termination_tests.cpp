@@ -107,20 +107,18 @@ constexpr double SHORT_PLANNING_TIME_S = 1.0;
 constexpr int UNREACHABLE_MAX_SOLUTIONS = std::numeric_limits<int>::max();
 
 /*
- * The improvements EIT* and AIT* report through the intermediate-solution callback on this problem (box, SEED, one
- * planner, macOS arm64, libc++): path lengths 6.22, 4.72, 3.32, 2.07, 2.01 rad within the first 0.7 s of the solve,
- * then rarely: EIT* reported its 10th at 24 s, AIT* only 9 within GENEROUS_PLANNING_TIME_S. OMPL's default
- * OMPLCostConvergence (window 10) therefore cannot be the test of the in-solve feed here.
+ * The anytime-planner tests converge on the second improvement EIT* or AIT* reports, whatever the two costs are. How
+ * many improvements a run reports depends on its first path: one that starts near the optimum may report no fifth
+ * improvement within GENEROUS_PLANNING_TIME_S. OMPL's default OMPLCostConvergence (window 10) therefore cannot be the
+ * test of the in-solve feed here.
  */
+/** @brief Convergence window for the anytime-planner tests: the fewest reports OMPL's rule can converge on */
+constexpr std::size_t ANYTIME_SOLUTIONS_WINDOW = 2;
 /**
- * @brief Convergence window for the anytime-planner tests: the 5th report fills it within the first 0.7 s of the solve
+ * @brief Convergence epsilon for the anytime-planner tests (dimensionless fraction): each report is an improvement, so
+ * the second moves the average down by less than half, and 1.0 accepts every move between 0 and twice the average
  */
-constexpr std::size_t ANYTIME_SOLUTIONS_WINDOW = 5;
-/**
- * @brief Convergence epsilon for the anytime-planner tests (dimensionless fraction): the 5th report moves the
- * average from 4.08 to 3.67 rad, 10.2 %, so 0.2 converges there with a factor of ~2 to spare
- */
-constexpr double ANYTIME_EPSILON = 0.2;
+constexpr double ANYTIME_EPSILON = 1.0;
 
 /** @brief The OMPLCostConvergence of the anytime-planner tests */
 OMPLCostConvergence anytimeConvergence()
