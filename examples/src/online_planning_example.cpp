@@ -39,7 +39,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <trajopt_sqp/ifopt_qp_problem.h>
 #include <trajopt_sqp/trajopt_qp_problem.h>
 #include <trajopt_sqp/trust_region_sqp_solver.h>
-#include <trajopt_sqp/osqp_eigen_solver.h>
 #include <trajopt_sqp/types.h>
 
 #include <trajopt_ifopt/constraints/cartesian_position_constraint.h>
@@ -59,6 +58,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/examples/online_planning_example.h>
+#include "default_solver_profiles.h"
 
 #include <tesseract/common/joint_state.h>
 
@@ -288,10 +288,10 @@ tesseract::common::JointTrajectory getJointTrajectory(boost::uuids::uuid uuid,
   return joint_traj;
 }
 
-void OnlinePlanningExample::updateAndPlotTrajectory(const Eigen::VectorXd& osqp_vals)
+void OnlinePlanningExample::updateAndPlotTrajectory(const Eigen::VectorXd& solution_vals)
 {
   // Update manipulator joint values
-  Eigen::Map<const tesseract::common::TrajArray> trajectory(osqp_vals.data(), steps_, 8);
+  Eigen::Map<const tesseract::common::TrajArray> trajectory(solution_vals.data(), steps_, 8);
   current_trajectory_.block(0, 0, steps_, 8) = trajectory;
 
   // Convert to joint trajectory
@@ -310,7 +310,7 @@ void OnlinePlanningExample::updateAndPlotTrajectory(const Eigen::VectorXd& osqp_
 bool OnlinePlanningExample::onlinePlan()
 {
   // Setup Solver
-  auto qp_solver = std::make_shared<trajopt_sqp::OSQPEigenSolver>();
+  auto qp_solver = createQPSolver();
   trajopt_sqp::TrustRegionSQPSolver solver(qp_solver);
 
   // Adjust this to be larger to adapt quicker but more jerkily

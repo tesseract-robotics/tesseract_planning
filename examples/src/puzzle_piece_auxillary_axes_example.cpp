@@ -30,6 +30,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/examples/puzzle_piece_auxillary_axes_example.h>
+#include "default_solver_profiles.h"
 
 #include <tesseract/collision/types.h>
 
@@ -51,10 +52,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_move_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_composite_profile.h>
-#include <tesseract/motion_planners/trajopt/profile/trajopt_osqp_solver_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_composite_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_move_profile.h>
-#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_osqp_solver_profile.h>
 #include <tesseract/motion_planners/utils.h>
 
 #include <tesseract/task_composer/task_composer_context.h>
@@ -66,8 +65,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/visualization/visualization.h>
 #include <tesseract/visualization/markers/toolpath_marker.h>
-
-#include <trajopt_sco/osqp_interface.hpp>
 
 using namespace trajopt;
 using namespace tesseract::environment;
@@ -244,8 +241,7 @@ bool PuzzlePieceAuxillaryAxesExample::run()
     trajopt_ifopt_composite_profile->collision_cost_config.collision_check_config.type =
         tesseract::collision::CollisionEvaluatorType::DISCRETE;
 
-    auto trajopt_ifopt_solver_profile = std::make_shared<TrajOptIfoptOSQPSolverProfile>();
-    // trajopt_ifopt_solver_profile->convex_solver_settings.adaptive_rho = 0;
+    auto trajopt_ifopt_solver_profile = createTrajOptIfoptSolverProfile();
     trajopt_ifopt_solver_profile->opt_params.max_iter = 200;
     trajopt_ifopt_solver_profile->opt_params.min_approx_improve = 1e-3;
     trajopt_ifopt_solver_profile->opt_params.min_trust_box_size = 1e-3;
@@ -272,8 +268,7 @@ bool PuzzlePieceAuxillaryAxesExample::run()
     trajopt_composite_profile->collision_cost_config.collision_check_config.type =
         tesseract::collision::CollisionEvaluatorType::DISCRETE;
 
-    auto trajopt_solver_profile = std::make_shared<TrajOptOSQPSolverProfile>();
-    trajopt_solver_profile->settings.adaptive_rho = 0;
+    auto trajopt_solver_profile = createTrajOptSolverProfile();
     trajopt_solver_profile->opt_params.max_iter = 200;
     trajopt_solver_profile->opt_params.min_approx_improve = 1e-3;
     trajopt_solver_profile->opt_params.min_trust_box_size = 1e-3;
