@@ -18,6 +18,7 @@ add_library(
   src/instruction_type.cpp
   src/state_waypoint.cpp
   src/cartesian_waypoint.cpp
+  src/cartesian_tolerance_archive.cpp
   src/joint_waypoint.cpp
   src/utils.cpp)
 add_library(tesseract::command_language ALIAS command_language)

@@ -1,0 +1,82 @@
+{
+    "archive_type": {
+        "impl": {
+            "polymorphic_id": 2147483649,
+            "polymorphic_name": "tesseract::command_language::CartesianWaypointPoly",
+            "ptr_wrapper": {
+                "valid": 1,
+                "data": {
+                    "value0": {},
+                    "impl": {
+                        "polymorphic_id": 2147483650,
+                        "polymorphic_name": "tesseract::command_language::CartesianWaypoint",
+                        "ptr_wrapper": {
+                            "valid": 1,
+                            "data": {
+                                "value0": {},
+                                "name": "toleranced6",
+                                "transform": {
+                                    "cereal_class_version": 0,
+                                    "xyz": [
+                                        1.0,
+                                        2.0,
+                                        3.0
+                                    ],
+                                    "xyzw": [
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        1.0
+                                    ]
+                                },
+                                "upper_tolerance": {
+                                    "cereal_class_version": 0,
+                                    "rows": 6,
+                                    "data": [
+                                        6.0,
+                                        5.0,
+                                        4.0,
+                                        3.0,
+                                        2.0,
+                                        1.0
+                                    ]
+                                },
+                                "lower_tolerance": {
+                                    "rows": 6,
+                                    "data": [
+                                        -1.0,
+                                        -2.0,
+                                        -3.0,
+                                        -4.0,
+                                        -5.0,
+                                        -6.0
+                                    ]
+                                },
+                                "seed": {
+                                    "joint_names": [],
+                                    "position": {
+                                        "rows": 0,
+                                        "data": []
+                                    },
+                                    "velocity": {
+                                        "rows": 0,
+                                        "data": []
+                                    },
+                                    "acceleration": {
+                                        "rows": 0,
+                                        "data": []
+                                    },
+                                    "effort": {
+                                        "rows": 0,
+                                        "data": []
+                                    },
+                                    "time": 0.0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

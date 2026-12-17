@@ -30,9 +30,141 @@
 
 namespace tesseract::command_language::test_suite
 {
+/** @brief Detects whether T::setUpperTolerance accepts an argument of type V */
+template <typename T, typename V, typename = void>
+struct AcceptsUpperTolerance : std::false_type
+{
+};
+template <typename T, typename V>
+struct AcceptsUpperTolerance<T, V, std::void_t<decltype(std::declval<T&>().setUpperTolerance(std::declval<V>()))>>
+  : std::true_type
+{
+};
+
+/** @brief Detects whether T::setLowerTolerance accepts an argument of type V */
+template <typename T, typename V, typename = void>
+struct AcceptsLowerTolerance : std::false_type
+{
+};
+template <typename T, typename V>
+struct AcceptsLowerTolerance<T, V, std::void_t<decltype(std::declval<T&>().setLowerTolerance(std::declval<V>()))>>
+  : std::true_type
+{
+};
+
+/**
+ * @brief Detects whether &T::setUpperTolerance and &T::setLowerTolerance name a single member function, so that
+ * bindings (e.g. nanobind) can take their address without naming the parameter type
+ */
+template <typename T, typename = void>
+struct HasAddressableToleranceSetters : std::false_type
+{
+};
+template <typename T>
+struct HasAddressableToleranceSetters<T, std::void_t<decltype(&T::setUpperTolerance), decltype(&T::setLowerTolerance)>>
+  : std::bool_constant<std::is_member_function_pointer_v<decltype(&T::setUpperTolerance)> &&
+                       std::is_member_function_pointer_v<decltype(&T::setLowerTolerance)>>
+{
+};
+
+/** @brief Checks that T's tolerance setters accept V (an expression type) for both upper and lower */
+template <typename T, typename V>
+constexpr bool acceptsTolerance()
+{
+  return AcceptsUpperTolerance<T, V>::value && AcceptsLowerTolerance<T, V>::value;
+}
+
+/** @brief Checks that T's tolerance setters reject V (an expression type) for both upper and lower */
+template <typename T, typename V>
+constexpr bool rejectsTolerance()
+{
+  return !AcceptsUpperTolerance<T, V>::value && !AcceptsLowerTolerance<T, V>::value;
+}
+
+/**
+ * @brief Checks that V (an expression type) can be assigned through both of T's mutable tolerance getters, e.g.
+ * wp.getUpperTolerance() = v
+ */
+template <typename T, typename V>
+constexpr bool assignsTolerance()
+{
+  return std::is_assignable_v<decltype(std::declval<T&>().getUpperTolerance()), V> &&
+         std::is_assignable_v<decltype(std::declval<T&>().getLowerTolerance()), V>;
+}
+
+/**
+ * @brief Compile-time checks that a Cartesian waypoint type stores [x, y, z, rx, ry, rz] tolerances as a fixed-size
+ * 6-vector and rejects dynamically sized vectors, whose size could only be checked at run time
+ */
+template <typename T>
+constexpr void checkCartesianToleranceTypes()
+{
+  using Tolerance = Eigen::Matrix<double, 6, 1>;
+  static_assert(std::is_same_v<decltype(std::declval<T&>().getUpperTolerance()), CartesianTolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<const T&>().getUpperTolerance()), const CartesianTolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<T&>().getLowerTolerance()), CartesianTolerance&>);
+  static_assert(std::is_same_v<decltype(std::declval<const T&>().getLowerTolerance()), const CartesianTolerance&>);
+
+  // Assigning through the mutable getters is checked at compile time like the setters
+  static_assert(assignsTolerance<T, const Tolerance&>());
+  static_assert(assignsTolerance<T, decltype(Tolerance::Constant(0.1))>());
+  static_assert(assignsTolerance<T, Eigen::Array<double, 6, 1>>());
+  static_assert(assignsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head<6>())>());
+  static_assert(!assignsTolerance<T, Eigen::VectorXd>());
+  static_assert(!assignsTolerance<T, decltype(Eigen::VectorXd::Constant(6, 0.1))>());
+  static_assert(!assignsTolerance<T, Eigen::ArrayXd>());
+  static_assert(!assignsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head(6))>());
+  static_assert(!assignsTolerance<T, Eigen::Vector3d>());
+
+  static_assert(AcceptsUpperTolerance<T, const Tolerance&>::value);
+  static_assert(AcceptsLowerTolerance<T, const Tolerance&>::value);
+  static_assert(AcceptsUpperTolerance<T, decltype(Tolerance::Constant(0.1))>::value);
+  static_assert(AcceptsLowerTolerance<T, decltype(Tolerance::Constant(-0.1))>::value);
+
+  static_assert(!AcceptsUpperTolerance<T, const Eigen::VectorXd&>::value);
+  static_assert(!AcceptsLowerTolerance<T, const Eigen::VectorXd&>::value);
+  static_assert(!AcceptsUpperTolerance<T, decltype(Eigen::VectorXd::Constant(6, 0.1))>::value);
+  static_assert(!AcceptsLowerTolerance<T, decltype(Eigen::VectorXd::Constant(6, -0.1))>::value);
+
+  // Fixed-size six-element expressions are accepted
+  static_assert(acceptsTolerance<T, Eigen::Map<Tolerance>>());
+  static_assert(acceptsTolerance<T, Eigen::Map<const Tolerance>>());
+  static_assert(acceptsTolerance<T, Eigen::Ref<const Tolerance>>());
+  static_assert(acceptsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head<6>())>());
+  static_assert(acceptsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().segment<6>(0))>());
+  static_assert(acceptsTolerance<T, decltype(-std::declval<const Tolerance&>())>());
+  static_assert(acceptsTolerance<T, Eigen::Array<double, 6, 1>>());
+  static_assert(acceptsTolerance<T, Eigen::Matrix<double, 1, 6>>());
+
+  // Every dynamically sized expression is rejected, arrays included, as is any other fixed size or scalar type
+  static_assert(rejectsTolerance<T, Eigen::ArrayXd>());
+  static_assert(rejectsTolerance<T, decltype(Eigen::ArrayXd::Constant(6, 0.1))>());
+  static_assert(rejectsTolerance<T, Eigen::RowVectorXd>());
+  static_assert(rejectsTolerance<T, Eigen::Map<Eigen::VectorXd>>());
+  static_assert(rejectsTolerance<T, Eigen::Ref<Eigen::VectorXd>>());
+  static_assert(rejectsTolerance<T, Eigen::Ref<const Eigen::VectorXd>>());
+  static_assert(rejectsTolerance<T, decltype(std::declval<Eigen::VectorXd&>().head(6))>());
+  static_assert(rejectsTolerance<T, Eigen::Vector3d>());
+  static_assert(rejectsTolerance<T, Eigen::Matrix<double, 2, 3>>());
+  static_assert(rejectsTolerance<T, Eigen::Matrix<float, 6, 1>>());
+
+  static_assert(HasAddressableToleranceSetters<T>::value);
+}
+
 template <typename T>
 void runCartesianWaypointTest()
 {
+  using Tolerance = Eigen::Matrix<double, 6, 1>;
+  checkCartesianToleranceTypes<T>();
+  checkCartesianToleranceTypes<CartesianWaypointPoly>();
+  static_assert(std::is_constructible_v<T, Eigen::Isometry3d, Tolerance, Tolerance>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::VectorXd, Eigen::VectorXd>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Tolerance, Eigen::VectorXd>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::VectorXd, Tolerance>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::ArrayXd, Eigen::ArrayXd>);
+  static_assert(!std::is_constructible_v<T, Eigen::Isometry3d, Eigen::Vector3d, Eigen::Vector3d>);
+  static_assert(std::is_constructible_v<T, Eigen::Isometry3d, Eigen::Array<double, 6, 1>, Eigen::Array<double, 6, 1>>);
+
   runWaypointInterfaceTest(CartesianWaypointPoly(T()));
 
   {  // Cartesian WaypointPoly Interface Test
@@ -58,10 +190,11 @@ void runCartesianWaypointTest()
     CartesianWaypointPoly wp{ T() };
     EXPECT_TRUE(wp.getTransform().isApprox(Eigen::Isometry3d::Identity()));
     EXPECT_TRUE(std::as_const(wp).getTransform().isApprox(Eigen::Isometry3d::Identity()));
-    EXPECT_TRUE(wp.getUpperTolerance().rows() == 0);
-    EXPECT_TRUE(std::as_const(wp).getUpperTolerance().rows() == 0);
-    EXPECT_TRUE(wp.getLowerTolerance().rows() == 0);
-    EXPECT_TRUE(std::as_const(wp).getLowerTolerance().rows() == 0);
+    // An untoleranced waypoint has all-zero tolerances
+    EXPECT_TRUE(wp.getUpperTolerance().isZero(0));
+    EXPECT_TRUE(std::as_const(wp).getUpperTolerance().isZero(0));
+    EXPECT_TRUE(wp.getLowerTolerance().isZero(0));
+    EXPECT_TRUE(std::as_const(wp).getLowerTolerance().isZero(0));
     EXPECT_FALSE(wp.hasSeed());
     EXPECT_FALSE(wp.isToleranced());
   }
@@ -86,13 +219,17 @@ void runCartesianWaypointTest()
     {  // Test construction providing pose
       Eigen::Isometry3d pose{ Eigen::Isometry3d::Identity() };
       pose.translation() = Eigen::Vector3d(1, 2, 3);
-      CartesianWaypointPoly wp{ T(pose, Eigen::VectorXd::Constant(3, -5), Eigen::VectorXd::Constant(3, 5)) };
+      Tolerance lower_tol;
+      lower_tol << -1, -2, -3, -4, -5, -6;
+      Tolerance upper_tol;
+      upper_tol << 6, 5, 4, 3, 2, 1;
+      CartesianWaypointPoly wp{ T(pose, lower_tol, upper_tol) };
       EXPECT_TRUE(wp.getTransform().isApprox(pose));
-      EXPECT_TRUE(wp.getLowerTolerance().isApprox(Eigen::VectorXd::Constant(3, -5)));
-      EXPECT_TRUE(wp.getUpperTolerance().isApprox(Eigen::VectorXd::Constant(3, 5)));
+      EXPECT_TRUE(wp.getLowerTolerance().isApprox(lower_tol));
+      EXPECT_TRUE(wp.getUpperTolerance().isApprox(upper_tol));
       EXPECT_TRUE(std::as_const(wp).getTransform().isApprox(pose));
-      EXPECT_TRUE(std::as_const(wp).getLowerTolerance().isApprox(Eigen::VectorXd::Constant(3, -5)));
-      EXPECT_TRUE(std::as_const(wp).getUpperTolerance().isApprox(Eigen::VectorXd::Constant(3, 5)));
+      EXPECT_TRUE(std::as_const(wp).getLowerTolerance().isApprox(lower_tol));
+      EXPECT_TRUE(std::as_const(wp).getUpperTolerance().isApprox(upper_tol));
       EXPECT_TRUE(wp.isToleranced());
     }
 
@@ -120,21 +257,46 @@ void runCartesianWaypointTest()
     CartesianWaypointPoly wp{ T() };
     EXPECT_FALSE(wp.isToleranced());
 
-    wp.setUpperTolerance(Eigen::VectorXd::Constant(3, 5));
-    wp.setLowerTolerance(Eigen::VectorXd::Constant(3, -5));
+    wp.setUpperTolerance(Tolerance::Constant(5));
+    wp.setLowerTolerance(Tolerance::Constant(-5));
     EXPECT_TRUE(wp.isToleranced());
+    EXPECT_TRUE(std::as_const(wp).getUpperTolerance().isApprox(Tolerance::Constant(5)));
+    EXPECT_TRUE(std::as_const(wp).getLowerTolerance().isApprox(Tolerance::Constant(-5)));
 
-    wp.setUpperTolerance(Eigen::VectorXd::Constant(3, -5));
-    wp.setLowerTolerance(Eigen::VectorXd::Constant(3, -5));
+    wp.setUpperTolerance(Tolerance::Constant(-5));
+    wp.setLowerTolerance(Tolerance::Constant(-5));
     EXPECT_ANY_THROW(wp.isToleranced());  // NOLINT
 
-    wp.setUpperTolerance(Eigen::VectorXd::Constant(3, 5));
-    wp.setLowerTolerance(Eigen::VectorXd::Constant(3, 5));
+    wp.setUpperTolerance(Tolerance::Constant(5));
+    wp.setLowerTolerance(Tolerance::Constant(5));
     EXPECT_ANY_THROW(wp.isToleranced());  // NOLINT
 
-    wp.setUpperTolerance(Eigen::VectorXd::Constant(3, 0));
-    wp.setLowerTolerance(Eigen::VectorXd::Constant(3, 0));
+    wp.setUpperTolerance(Tolerance::Zero());
+    wp.setLowerTolerance(Tolerance::Zero());
     EXPECT_FALSE(wp.isToleranced());
+  }
+
+  {  // A single nonzero component, on either side, makes the waypoint toleranced
+    for (Eigen::Index i = 0; i < 6; ++i)
+    {
+      CartesianWaypointPoly upper_only{ T() };
+      upper_only.getUpperTolerance()(i) = 0.1;
+      EXPECT_TRUE(upper_only.isToleranced()) << "upper component " << i;
+
+      CartesianWaypointPoly lower_only{ T() };
+      lower_only.getLowerTolerance()(i) = -0.1;
+      EXPECT_TRUE(lower_only.isToleranced()) << "lower component " << i;
+    }
+  }
+
+  {  // A single component with the wrong sign is rejected
+    CartesianWaypointPoly wp{ T() };
+    wp.getUpperTolerance()(4) = -0.1;
+    EXPECT_ANY_THROW(wp.isToleranced());  // NOLINT
+
+    CartesianWaypointPoly wp2{ T() };
+    wp2.getLowerTolerance()(2) = 0.1;
+    EXPECT_ANY_THROW(wp2.isToleranced());  // NOLINT
   }
 
   {  // Test Equality and Serialization
@@ -157,10 +319,8 @@ void runCartesianWaypointTest()
     }
     {
       CartesianWaypointPoly wp1{ T(Eigen::Isometry3d::Identity()) };
-      wp1.getUpperTolerance().resize(3);
-      wp1.getUpperTolerance() << 1, 2, 3;
-      wp1.getLowerTolerance().resize(3);
-      wp1.getLowerTolerance() << -4, -5, -6;
+      wp1.getUpperTolerance() << 1, 2, 3, 4, 5, 6;
+      wp1.getLowerTolerance() << -6, -5, -4, -3, -2, -1;
       CartesianWaypointPoly wp2(wp1);
       EXPECT_TRUE(wp1 == wp2);
       EXPECT_TRUE(wp2 == wp1);
@@ -189,10 +349,8 @@ void runCartesianWaypointTest()
     {
       CartesianWaypointPoly wp1{ T(Eigen::Isometry3d::Identity()) };
       CartesianWaypointPoly wp2(wp1);
-      wp2.getUpperTolerance().resize(3);
-      wp2.getUpperTolerance() << 1, 2, 3;
-      wp2.getLowerTolerance().resize(3);
-      wp2.getLowerTolerance() << -4, -5, -6;
+      wp2.getUpperTolerance() << 1, 2, 3, 4, 5, 6;
+      wp2.getLowerTolerance() << -6, -5, -4, -3, -2, -1;
       EXPECT_FALSE(wp1 == wp2);
       EXPECT_FALSE(wp2 == wp1);
       EXPECT_TRUE(wp2 != wp1);
