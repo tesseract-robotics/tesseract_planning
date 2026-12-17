@@ -40,7 +40,26 @@ protected:
                                                const tesseract::common::PropertyTree& config,
                                                const TaskComposerPluginFactory& plugin_factory) const override
   {
-    return std::make_unique<TaskType>(name, config.toYAML(), plugin_factory);
+    YAML::Node yaml = config.toYAML();
+
+    // PropertyTree::toYAML skips a child that is not required and holds no value of its own, which drops the port
+    // mappings of a node whose ports in that direction are all optional, such as the outputs of the contact check
+    // tasks. Restore them from the validated tree.
+    for (const char* key : { "inputs", "outputs" })
+    {
+      if (static_cast<const YAML::Node&>(yaml)[key])
+        continue;
+
+      const tesseract::common::PropertyTree* ports = config.find(key);
+      if (ports == nullptr)
+        continue;
+
+      YAML::Node mappings = ports->toYAML();
+      if (mappings.IsMap() && mappings.size() > 0)
+        yaml[key] = mappings;
+    }
+
+    return std::make_unique<TaskType>(name, yaml, plugin_factory);
   }
 };
 

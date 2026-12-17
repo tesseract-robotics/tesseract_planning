@@ -39,6 +39,10 @@ class TaskComposerPluginFactory;
 /**
  * @brief Writes velocity, acceleration and time to the waypoints of a program with ToppraParameterization
  * @details The status message of the task states how far the limits are used along the resulting motion.
+ *
+ * With the optional input "rest_indices", indices into the flattened move instructions, the motion comes to rest at
+ * each of them: the program is parameterized piece by piece between them, each piece from rest to rest, and the times
+ * are joined. The fallback ladder of a blended path uses this for its per-edge rungs.
  */
 class TESSERACT_TASK_COMPOSER_PLANNING_NODES_EXPORT ToppraParameterizationTask : public TaskComposerTask
 {
@@ -47,6 +51,10 @@ public:
   inline static constexpr char INOUT_PROGRAM_PORT[] = "program";
   inline static constexpr char INPUT_ENVIRONMENT_PORT[] = "environment";
   inline static constexpr char INPUT_PROFILES_PORT[] = "profiles";
+
+  // Optional
+  /** @brief Indices of move instructions, in the flattened program, at which the motion comes to rest */
+  inline static constexpr char INPUT_REST_INDICES_PORT[] = "rest_indices";
 
   using Ptr = std::shared_ptr<ToppraParameterizationTask>;
   using ConstPtr = std::shared_ptr<const ToppraParameterizationTask>;

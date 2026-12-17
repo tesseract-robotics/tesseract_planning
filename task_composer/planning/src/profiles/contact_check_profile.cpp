@@ -31,6 +31,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/task_composer/planning/profiles/contact_check_profile.h>
 #include <tesseract/collision/yaml_extensions.h>
 #include <tesseract/common/profile_plugin_factory.h>
+#include <tesseract/common/utils.h>
 
 namespace tesseract::task_composer
 {
@@ -62,11 +63,17 @@ ContactCheckProfile::ContactCheckProfile(const YAML::Node& config,
 
     if (YAML::Node n = config["collision_check_config"])
       collision_check_config = n.as<tesseract::collision::CollisionCheckConfig>();
+
+    if (YAML::Node n = config["margin_relaxation"])
+      margin_relaxation = n.as<double>();
   }
   catch (const std::exception& e)
   {
     throw std::runtime_error("ContactCheckProfile: Failed to parse yaml config! Details: " + std::string(e.what()));
   }
+
+  if (margin_relaxation < 0)
+    throw std::runtime_error("ContactCheckProfile: margin_relaxation must be non-negative");
 }
 
 bool ContactCheckProfile::operator==(const ContactCheckProfile& rhs) const
@@ -74,6 +81,7 @@ bool ContactCheckProfile::operator==(const ContactCheckProfile& rhs) const
   bool equal = true;
   equal &= (contact_manager_config == rhs.contact_manager_config);
   equal &= (collision_check_config == rhs.collision_check_config);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(margin_relaxation, rhs.margin_relaxation);
   return equal;
 }
 

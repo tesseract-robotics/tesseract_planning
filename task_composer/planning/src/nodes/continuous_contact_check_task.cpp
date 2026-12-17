@@ -86,6 +86,7 @@ const TaskComposerNodePorts& ContinuousContactCheckTask::ports()
     ports.addRequiredInput(INPUT_PROFILES_PORT);
 
     ports.addOptionalOutput(OUTPUT_CONTACT_RESULTS_PORT);
+    ports.addOptionalOutput(OUTPUT_INVALID_INDICES_PORT);
     return ports;
   }();
   return ports;
@@ -131,6 +132,13 @@ TaskComposerNodeInfo ContinuousContactCheckTask::runImpl(TaskComposerContext& co
   default_profile->collision_check_config.type = tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS;
   auto cur_composite_profile = profiles->getProfile<ContactCheckProfile>(ns_, ci.getProfile(ns_), default_profile);
 
+  if (cur_composite_profile->margin_relaxation < 0)
+  {
+    info.status_message = "ContinuousContactCheckTask: margin_relaxation must be non-negative";
+    TESSERACT_LOG_ERROR("{}", info.status_message.c_str());
+    return info;
+  }
+
   // Get state solver
   tesseract::common::ManipulatorInfo manip_info = ci.getManipulatorInfo();
   tesseract::kinematics::JointGroup::ConstPtr manip = env->getJointGroup(manip_info.manipulator);
@@ -139,6 +147,12 @@ TaskComposerNodeInfo ContinuousContactCheckTask::runImpl(TaskComposerContext& co
   tesseract::collision::ContinuousContactManager::Ptr manager = env->getContinuousContactManager();
   manager->setActiveCollisionObjects(manip->getActiveLinkIds());
   manager->applyContactManagerConfig(cur_composite_profile->contact_manager_config);
+
+  // Validate at the planning margin reduced by the profile's relaxation; zero, the default, leaves the margins as
+  // configured
+  if (cur_composite_profile->margin_relaxation > 0)
+    manager->setCollisionMarginData(tesseract::motion_planners::relaxCollisionMarginData(
+        manager->getCollisionMarginData(), cur_composite_profile->margin_relaxation));
 
   std::vector<tesseract::collision::ContactResultMap> contacts;
   tesseract::collision::ContactTrajectoryResults traj_results = tesseract::motion_planners::contactCheckProgram(
@@ -155,6 +169,11 @@ TaskComposerNodeInfo ContinuousContactCheckTask::runImpl(TaskComposerContext& co
 
     info.data_storage.setData("contact_results", contacts);
     setData(context, OUTPUT_CONTACT_RESULTS_PORT, contacts, false);
+
+    // Every invalid step, in increasing order, so a repair step can act on all of them without a second scan
+    std::vector<std::size_t> invalid_indices = tesseract::motion_planners::getInvalidStepIndices(traj_results);
+    info.data_storage.setData("invalid_indices", invalid_indices);
+    setData(context, OUTPUT_INVALID_INDICES_PORT, std::move(invalid_indices), false);
 
     info.return_value = 0;
     return info;

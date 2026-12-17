@@ -27,6 +27,7 @@
 
 #include <tesseract/common/schema_registration.h>
 
+#include <tesseract/task_composer/planning/nodes/blend_path_task.h>
 #include <tesseract/task_composer/planning/nodes/continuous_contact_check_task.h>
 #include <tesseract/task_composer/planning/nodes/discrete_contact_check_task.h>
 #include <tesseract/task_composer/planning/nodes/fix_state_bounds_task.h>
@@ -40,6 +41,7 @@
 #include <tesseract/task_composer/planning/nodes/upsample_trajectory_task.h>
 #include <tesseract/task_composer/planning/nodes/raster_motion_task.h>
 #include <tesseract/task_composer/planning/nodes/raster_only_motion_task.h>
+#include <tesseract/task_composer/planning/nodes/reduce_blend_task.h>
 #include <tesseract/task_composer/planning/nodes/motion_planner_task.hpp>
 #include <tesseract/task_composer/planning/nodes/process_planning_input_task.h>
 
@@ -49,6 +51,7 @@
 
 namespace tesseract::task_composer
 {
+using BlendPathTaskFactory = TaskComposerTaskFactory<BlendPathTask>;
 using ContinuousContactCheckTaskFactory = TaskComposerTaskFactory<ContinuousContactCheckTask>;
 using DiscreteContactCheckTaskFactory = TaskComposerTaskFactory<DiscreteContactCheckTask>;
 using FixStateBoundsTaskFactory = TaskComposerTaskFactory<FixStateBoundsTask>;
@@ -62,6 +65,7 @@ using ProfileSwitchTaskFactory = TaskComposerTaskFactory<ProfileSwitchTask>;
 using UpsampleTrajectoryTaskFactory = TaskComposerTaskFactory<UpsampleTrajectoryTask>;
 using RasterMotionTaskFactory = TaskComposerTaskFactory<RasterMotionTask>;
 using RasterOnlyMotionTaskFactory = TaskComposerTaskFactory<RasterOnlyMotionTask>;
+using ReduceBlendTaskFactory = TaskComposerTaskFactory<ReduceBlendTask>;
 using SimpleMotionPlannerTask = MotionPlannerTask<tesseract::motion_planners::SimpleMotionPlanner>;
 using SimpleMotionPlannerTaskFactory = TaskComposerTaskFactory<SimpleMotionPlannerTask>;
 using ProcessPlanningInputTaskFactory = TaskComposerTaskFactory<ProcessPlanningInputTask>;
@@ -73,6 +77,8 @@ PLUGIN_ANCHOR_IMPL(TaskComposerPlanningFactoriesAnchor)
 }  // namespace tesseract::task_composer
 
 // clang-format off
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::BlendPathTaskFactory, BlendPathTaskFactory)
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::ContinuousContactCheckTaskFactory, ContinuousContactCheckTaskFactory)
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
@@ -100,11 +106,14 @@ TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::RasterMotionTa
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::RasterOnlyMotionTaskFactory, RasterOnlyMotionTaskFactory)
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::ReduceBlendTaskFactory, ReduceBlendTaskFactory)
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::SimpleMotionPlannerTaskFactory, SimpleMotionPlannerTaskFactory)
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 TESSERACT_ADD_TASK_COMPOSER_NODE_PLUGIN(tesseract::task_composer::ProcessPlanningInputTaskFactory, ProcessPlanningInputTaskFactory)
 // clang-format on
 
+TESSERACT_SCHEMA_REGISTER(BlendPathTaskFactory, tesseract::task_composer::BlendPathTask::schema);
 TESSERACT_SCHEMA_REGISTER(ContinuousContactCheckTaskFactory,
                           tesseract::task_composer::ContinuousContactCheckTask::schema);
 TESSERACT_SCHEMA_REGISTER(DiscreteContactCheckTaskFactory, tesseract::task_composer::DiscreteContactCheckTask::schema);
@@ -119,9 +128,11 @@ TESSERACT_SCHEMA_REGISTER(ProfileSwitchTaskFactory, tesseract::task_composer::Pr
 TESSERACT_SCHEMA_REGISTER(UpsampleTrajectoryTaskFactory, tesseract::task_composer::UpsampleTrajectoryTask::schema);
 TESSERACT_SCHEMA_REGISTER(RasterMotionTaskFactory, tesseract::task_composer::RasterMotionTask::schema);
 TESSERACT_SCHEMA_REGISTER(RasterOnlyMotionTaskFactory, tesseract::task_composer::RasterOnlyMotionTask::schema);
+TESSERACT_SCHEMA_REGISTER(ReduceBlendTaskFactory, tesseract::task_composer::ReduceBlendTask::schema);
 TESSERACT_SCHEMA_REGISTER(SimpleMotionPlannerTaskFactory, tesseract::task_composer::SimpleMotionPlannerTask::schema);
 TESSERACT_SCHEMA_REGISTER(ProcessPlanningInputTaskFactory, tesseract::task_composer::ProcessPlanningInputTask::schema);
 
+TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory, BlendPathTaskFactory);
 TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory,
                                        ContinuousContactCheckTaskFactory);
 TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory,
@@ -140,6 +151,7 @@ TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNod
                                        UpsampleTrajectoryTaskFactory);
 TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory, RasterMotionTaskFactory);
 TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory, RasterOnlyMotionTaskFactory);
+TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory, ReduceBlendTaskFactory);
 TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory,
                                        SimpleMotionPlannerTaskFactory);
 TESSERACT_SCHEMA_REGISTER_DERIVED_TYPE(tesseract::task_composer::TaskComposerNodeFactory,

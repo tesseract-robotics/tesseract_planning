@@ -27,12 +27,16 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <iostream>
 #include <memory>
 #include <tesseract/common/logging.h>
+#include <algorithm>
 #include <cassert>
+#include <stdexcept>
+#include <string>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/joint_state.h>
 #include <tesseract/common/types.h>
+#include <tesseract/common/collision_margin_data.h>
 
 #include <tesseract/collision/types.h>
 #include <tesseract/collision/continuous_contact_manager.h>
@@ -1010,6 +1014,39 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
     std::cout << traj_contacts.trajectoryCollisionResultsTable().str();
 
   return traj_contacts;
+}
+
+std::vector<std::size_t> getInvalidStepIndices(const tesseract::collision::ContactTrajectoryResults& results)
+{
+  std::vector<std::size_t> indices;
+  for (std::size_t i = 0; i < results.steps.size(); ++i)
+  {
+    if (static_cast<bool>(results.steps[i]))
+      indices.push_back(i);
+  }
+  return indices;
+}
+
+tesseract::common::CollisionMarginData
+relaxCollisionMarginData(const tesseract::common::CollisionMarginData& margin_data, double margin_relaxation)
+{
+  if (margin_relaxation < 0)
+    throw std::invalid_argument("relaxCollisionMarginData: margin_relaxation must be non-negative, got " +
+                                std::to_string(margin_relaxation));
+
+  if (margin_relaxation == 0)
+    return margin_data;
+
+  const auto relax = [margin_relaxation](double margin) {
+    return (margin > 0) ? std::max(0.0, margin - margin_relaxation) : margin;
+  };
+
+  tesseract::common::PairsCollisionMarginData pair_margins =
+      margin_data.getCollisionMarginPairData().getCollisionMargins();
+  for (auto& pair_margin : pair_margins)
+    pair_margin.second = relax(pair_margin.second);
+
+  return { relax(margin_data.getDefaultCollisionMargin()), tesseract::common::CollisionMarginPairData(pair_margins) };
 }
 
 }  // namespace tesseract::motion_planners

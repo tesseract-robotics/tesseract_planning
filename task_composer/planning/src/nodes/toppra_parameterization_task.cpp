@@ -23,7 +23,9 @@
  */
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <algorithm>
 #include <sstream>
+#include <vector>
 
 #include <tesseract/common/logging.h>
 
@@ -40,6 +42,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/command_language/utils.h>
 
 #include <tesseract/time_parameterization/toppra/toppra_parameterization.h>
@@ -58,6 +61,70 @@ std::string describe(const tesseract::time_parameterization::ToppraParameterizat
   description << "the " << report.worst_limit << " is used " << report.worst_limit_ratio << " times after "
               << report.tightening_rounds << " rounds of tightening";
   return description.str();
+}
+
+/**
+ * @brief Parameterizes the program piece by piece between the rest indices, each piece from rest to rest
+ * @details Each piece is a copy of the composite holding the move instructions from one rest index to the next, both
+ * included, so a rest waypoint ends one piece and starts the next. The times of a piece are shifted by the end time of
+ * the one before.
+ */
+tesseract::time_parameterization::ToppraParameterizationReport
+computeRestToRest(const tesseract::time_parameterization::ToppraParameterization& solver,
+                  tesseract::command_language::CompositeInstruction& program,
+                  const std::vector<std::size_t>& rest_indices,
+                  const tesseract::environment::Environment& env,
+                  const tesseract::common::ProfileDictionary& profiles)
+{
+  using tesseract::command_language::MoveInstructionPoly;
+  using tesseract::command_language::StateWaypointPoly;
+
+  auto moves = program.flatten(tesseract::command_language::moveFilter);
+  const std::size_t last = moves.size() - 1;
+
+  std::vector<std::size_t> bounds{ 0, last };
+  for (const std::size_t i : rest_indices)
+    if (i > 0 && i < last)
+      bounds.push_back(i);
+  std::sort(bounds.begin(), bounds.end());
+  bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+
+  tesseract::time_parameterization::ToppraParameterizationReport report;
+  report.success = true;
+  double offset{ 0 };
+  for (std::size_t b = 0; b + 1 < bounds.size(); ++b)
+  {
+    tesseract::command_language::CompositeInstruction piece{ program };
+    piece.clear();
+    for (std::size_t i = bounds[b]; i <= bounds[b + 1]; ++i)
+      piece.push_back(moves[i].get());
+
+    const tesseract::time_parameterization::ToppraParameterizationReport piece_report =
+        solver.computeWithReport(piece, env, profiles);
+    if (piece_report.worst_limit_ratio >= report.worst_limit_ratio)
+    {
+      report.worst_limit_ratio = piece_report.worst_limit_ratio;
+      report.worst_limit = piece_report.worst_limit;
+    }
+    report.tightening_rounds = std::max(report.tightening_rounds, piece_report.tightening_rounds);
+    if (!piece_report.success)
+    {
+      report.success = false;
+      return report;
+    }
+
+    const auto piece_moves = piece.flatten(tesseract::command_language::moveFilter);
+    for (std::size_t k = 0; k < piece_moves.size(); ++k)
+    {
+      const auto& from = piece_moves[k].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+      auto& to = moves[bounds[b] + k].get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+      to.setVelocity(from.getVelocity());
+      to.setAcceleration(from.getAcceleration());
+      to.setTime(offset + from.getTime());
+    }
+    offset += piece_moves.back().get().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getTime();
+  }
+  return report;
 }
 }  // namespace
 
@@ -98,6 +165,7 @@ const TaskComposerNodePorts& ToppraParameterizationTask::ports()
     ports.addRequiredInput(INOUT_PROGRAM_PORT);
     ports.addRequiredInput(INPUT_ENVIRONMENT_PORT);
     ports.addRequiredInput(INPUT_PROFILES_PORT);
+    ports.addOptionalInput(INPUT_REST_INDICES_PORT);
 
     ports.addRequiredOutput(INOUT_PROGRAM_PORT);
     return ports;
@@ -161,8 +229,22 @@ TaskComposerNodeInfo ToppraParameterizationTask::runImpl(TaskComposerContext& co
 
   // Solve using parameters
   const tesseract::time_parameterization::ToppraParameterization solver(ns_);
+  std::vector<std::size_t> rest_indices;
+  auto rest_poly = getData(context, INPUT_REST_INDICES_PORT, false);
+  if (!rest_poly.isNull())
+  {
+    if (rest_poly.getType() != std::type_index(typeid(std::vector<std::size_t>)))
+    {
+      info.status_message = "The rest indices of the toppra parameterization must be a std::vector<std::size_t>";
+      TESSERACT_LOG_ERROR("{}", info.status_message.c_str());
+      return info;
+    }
+    rest_indices = rest_poly.as<std::vector<std::size_t>>();
+  }
+
   const tesseract::time_parameterization::ToppraParameterizationReport report =
-      solver.computeWithReport(copy_ci, *env, *profiles);
+      rest_indices.empty() ? solver.computeWithReport(copy_ci, *env, *profiles) :
+                             computeRestToRest(solver, copy_ci, rest_indices, *env, *profiles);
   if (!report.success)
   {
     // If the output key is not the same as the input key the output data should be assigned the input data for error
