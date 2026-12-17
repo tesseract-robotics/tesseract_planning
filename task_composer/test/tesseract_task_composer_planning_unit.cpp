@@ -25,6 +25,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/task_composer/planning/nodes/constant_tcp_speed_parameterization_task.h>
 #include <tesseract/task_composer/planning/nodes/time_optimal_parameterization_task.h>
 #include <tesseract/task_composer/planning/nodes/ruckig_trajectory_smoothing_task.h>
+#ifdef TESSERACT_TASK_COMPOSER_HAS_TOPPRA
+#include <tesseract/task_composer/planning/nodes/toppra_parameterization_task.h>
+#endif
 #include <tesseract/task_composer/planning/nodes/motion_planner_task.hpp>
 #include <tesseract/task_composer/planning/nodes/raster_motion_task.h>
 #include <tesseract/task_composer/planning/nodes/raster_only_motion_task.h>
@@ -3021,6 +3024,245 @@ TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerTimeOptimalParameterizatio
     EXPECT_FALSE(context->task_infos->getAbortingNode().is_nil());
   }
 }
+
+#ifdef TESSERACT_TASK_COMPOSER_HAS_TOPPRA
+TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerToppraParameterizationTaskTests)  // NOLINT
+{
+  {  // Construction
+    ToppraParameterizationTask task;
+    EXPECT_EQ(task.getName(), "ToppraParameterizationTask");
+    EXPECT_EQ(task.isConditional(), true);
+  }
+
+  {  // Construction
+    TaskComposerPluginFactory factory;
+    std::string str = R"(config:
+                           conditional: true
+                           inputs:
+                             program: input_data
+                             environment: environment
+                             profiles: profiles
+                           outputs:
+                             program: output_data)";
+    YAML::Node config = YAML::Load(str);
+    ToppraParameterizationTask task("abc", config["config"], factory);
+    EXPECT_EQ(task.getName(), "abc");
+    EXPECT_EQ(task.isConditional(), true);
+    EXPECT_EQ(task.getInputPortMappings().size(), 3);
+    EXPECT_EQ(task.getInputPortMappings().single(ToppraParameterizationTask::INOUT_PROGRAM_PORT), "input_data");
+    EXPECT_EQ(task.getInputPortMappings().single(ToppraParameterizationTask::INPUT_ENVIRONMENT_PORT), "environment");
+    EXPECT_EQ(task.getInputPortMappings().single(ToppraParameterizationTask::INPUT_PROFILES_PORT), "profiles");
+    EXPECT_EQ(task.getOutputPortMappings().size(), 1);
+    EXPECT_EQ(task.getOutputPortMappings().single(ToppraParameterizationTask::INOUT_PROGRAM_PORT), "output_data");
+    EXPECT_EQ(task.getOutboundEdges().size(), 0);
+    EXPECT_EQ(task.getInboundEdges().size(), 0);
+  }
+
+  {  // Construction failure
+    TaskComposerPluginFactory factory;
+    std::string str = R"(config:
+                           conditional: true)";
+    YAML::Node config = YAML::Load(str);
+    EXPECT_ANY_THROW(std::make_unique<ToppraParameterizationTask>("abc", config["config"], factory));  // NOLINT
+  }
+
+  {  // Construction failure
+    TaskComposerPluginFactory factory;
+    std::string str = R"(config:
+                           conditional: true
+                           inputs:
+                             program: input_data
+                             environment: environment
+                             profiles: profiles
+                             manip_info: manip_info
+                             composite_profile_remapping: composite_profile_remapping
+                             move_profile_remapping: move_profile_remapping)";
+    YAML::Node config = YAML::Load(str);
+    EXPECT_ANY_THROW(std::make_unique<ToppraParameterizationTask>("abc", config["config"], factory));  // NOLINT
+  }
+
+  {  // Construction failure
+    TaskComposerPluginFactory factory;
+    std::string str = R"(config:
+                           conditional: true
+                           outputs:
+                             program: output_data)";
+    YAML::Node config = YAML::Load(str);
+    EXPECT_ANY_THROW(std::make_unique<ToppraParameterizationTask>("abc", config["config"], factory));  // NOLINT
+  }
+
+  {  // Test run method
+    // Create input data
+    auto data = std::make_unique<TaskComposerDataStorage>();
+    {
+      auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+      auto data2 = std::make_unique<TaskComposerDataStorage>();
+      data2->setData("input_data", test_suite::jointInterpolateExampleProgramABB(false));
+      data2->setData("profiles", profiles);
+      auto context = std::make_shared<TaskComposerContext>("abc", std::move(data2));
+      UpsampleTrajectoryTask task("abc", "input_data", "profiles", "output_data", true);
+      EXPECT_EQ(task.run(*context), 1);
+      data->setData("input_data", context->data_storage->getData("output_data"));
+      EXPECT_EQ(context->data_storage->getData("output_data").as<CompositeInstruction>().size(), 18);
+    }
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env_));
+    data->setData("profiles", profiles);
+    auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+    ToppraParameterizationTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+    EXPECT_EQ(task.run(*context), 1);
+    auto node_info = context->task_infos->getInfo(task.getUUID());
+    if (!node_info.has_value())
+      throw std::runtime_error("failed");
+
+    EXPECT_TRUE(node_info.has_value());
+    EXPECT_EQ(node_info->color, "green");
+    EXPECT_EQ(node_info->return_value, 1);
+    EXPECT_EQ(node_info->status_code, 1);
+    EXPECT_EQ(node_info->status_message.empty(), false);
+    EXPECT_EQ(node_info->aborted, false);
+    EXPECT_EQ(context->isAborted(), false);
+    EXPECT_EQ(context->isSuccessful(), true);
+    EXPECT_EQ(context->data_storage->getData("output_data").as<CompositeInstruction>().size(), 18);
+    EXPECT_TRUE(context->task_infos->getAbortingNode().is_nil());
+
+    tesseract::common::testSerialization<TaskComposerNodeInfo>(*node_info,
+                                                               "TaskComposerToppraParameterizationNodeInfoTests");
+  }
+
+  {  // Test run method
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    auto data = std::make_unique<TaskComposerDataStorage>();
+    auto program = test_suite::jointInterpolateExampleProgramABB(false);
+    program.clear();
+    data->setData("input_data", program);
+    data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env_));
+    data->setData("profiles", profiles);
+    auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+    ToppraParameterizationTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+    EXPECT_EQ(task.run(*context), 1);
+    auto node_info = context->task_infos->getInfo(task.getUUID());
+    if (!node_info.has_value())
+      throw std::runtime_error("failed");
+
+    EXPECT_TRUE(node_info.has_value());
+    EXPECT_EQ(node_info->color, "green");
+    EXPECT_EQ(node_info->return_value, 1);
+    EXPECT_EQ(node_info->status_code, 1);
+    EXPECT_EQ(node_info->status_message.empty(), false);
+    EXPECT_EQ(node_info->aborted, false);
+    EXPECT_EQ(context->isAborted(), false);
+    EXPECT_EQ(context->isSuccessful(), true);
+    EXPECT_TRUE(context->data_storage->hasKey("output_data"));
+    EXPECT_TRUE(context->task_infos->getAbortingNode().is_nil());
+  }
+
+  {  // Failure missing input data
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    auto data = std::make_unique<TaskComposerDataStorage>();
+    data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env_));
+    data->setData("profiles", profiles);
+    auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+    ToppraParameterizationTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+    EXPECT_EQ(task.run(*context), 0);
+    auto node_info = context->task_infos->getInfo(task.getUUID());
+    if (!node_info.has_value())
+      throw std::runtime_error("failed");
+
+    EXPECT_TRUE(node_info.has_value());
+    EXPECT_EQ(node_info->color, "red");
+    EXPECT_EQ(node_info->return_value, 0);
+    EXPECT_EQ(node_info->status_code, -1);
+    EXPECT_EQ(node_info->status_message.empty(), false);
+    EXPECT_EQ(node_info->aborted, false);
+    EXPECT_EQ(context->isAborted(), true);
+    EXPECT_EQ(context->isSuccessful(), false);
+    EXPECT_FALSE(context->task_infos->getAbortingNode().is_nil());
+  }
+
+  {  // Failure missing environment data
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    auto data = std::make_unique<TaskComposerDataStorage>();
+    data->setData("input_data", test_suite::jointInterpolateExampleProgramABB(false));
+    data->setData("profiles", profiles);
+    auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+    ToppraParameterizationTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+    EXPECT_EQ(task.run(*context), 0);
+    auto node_info = context->task_infos->getInfo(task.getUUID());
+    if (!node_info.has_value())
+      throw std::runtime_error("failed");
+
+    EXPECT_TRUE(node_info.has_value());
+    EXPECT_EQ(node_info->color, "red");
+    EXPECT_EQ(node_info->return_value, 0);
+    EXPECT_EQ(node_info->status_code, -1);
+    EXPECT_EQ(node_info->status_message.empty(), false);
+    EXPECT_EQ(node_info->aborted, false);
+    EXPECT_EQ(context->isAborted(), true);
+    EXPECT_EQ(context->isSuccessful(), false);
+    EXPECT_FALSE(context->task_infos->getAbortingNode().is_nil());
+  }
+
+  {  // Failure missing profiles data
+    auto data = std::make_unique<TaskComposerDataStorage>();
+    data->setData("input_data", test_suite::jointInterpolateExampleProgramABB(false));
+    data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env_));
+    auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+    ToppraParameterizationTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+    EXPECT_EQ(task.run(*context), 0);
+    auto node_info = context->task_infos->getInfo(task.getUUID());
+    if (!node_info.has_value())
+      throw std::runtime_error("failed");
+
+    EXPECT_TRUE(node_info.has_value());
+    EXPECT_EQ(node_info->color, "red");
+    EXPECT_EQ(node_info->return_value, 0);
+    EXPECT_EQ(node_info->status_code, -1);
+    EXPECT_EQ(node_info->status_message.empty(), false);
+    EXPECT_EQ(node_info->aborted, false);
+    EXPECT_EQ(context->isAborted(), true);
+    EXPECT_EQ(context->isSuccessful(), false);
+    EXPECT_FALSE(context->task_infos->getAbortingNode().is_nil());
+  }
+
+  {  // The status message states how far the limits are used, and a program too sparse to parameterize fails
+    std::vector<tesseract::common::JointId> joint_ids = { "joint_1", "joint_2", "joint_3",
+                                                          "joint_4", "joint_5", "joint_6" };
+    auto corner_program = [&joint_ids](int steps_per_leg) {
+      CompositeInstruction program(DEFAULT_PROFILE_KEY,
+                                   tesseract::common::ManipulatorInfo("manipulator", "base_link", "tool0"));
+      for (int i = 0; i <= 2 * steps_per_leg; ++i)
+      {
+        Eigen::VectorXd position = Eigen::VectorXd::Zero(6);
+        position(0) = static_cast<double>(std::min(i, steps_per_leg)) / steps_per_leg;
+        position(1) = static_cast<double>(std::max(i - steps_per_leg, 0)) / steps_per_leg;
+        program.push_back(MoveInstruction(StateWaypoint{ joint_ids, position }, MoveInstructionType::FREESPACE));
+      }
+      return program;
+    };
+
+    for (const bool dense : { true, false })
+    {
+      auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+      auto data = std::make_unique<TaskComposerDataStorage>();
+      data->setData("input_data", corner_program(dense ? 100 : 1));
+      data->setData("environment", std::shared_ptr<const tesseract::environment::Environment>(env_));
+      data->setData("profiles", profiles);
+      auto context = std::make_shared<TaskComposerContext>("abc", std::move(data));
+      ToppraParameterizationTask task("abc", "input_data", "environment", "profiles", "output_data", true);
+      EXPECT_EQ(task.run(*context), dense ? 1 : 0);
+      auto node_info = context->task_infos->getInfo(task.getUUID());
+      if (!node_info.has_value())
+        throw std::runtime_error("failed");
+
+      EXPECT_EQ(node_info->return_value, dense ? 1 : 0);
+      EXPECT_EQ(node_info->status_code, dense ? 1 : 0);
+      EXPECT_EQ(node_info->status_message.find("is used") != std::string::npos, dense);
+      EXPECT_TRUE(context->data_storage->hasKey("output_data"));
+    }
+  }
+}
+#endif  // TESSERACT_TASK_COMPOSER_HAS_TOPPRA
 
 TEST_F(TesseractTaskComposerPlanningUnit, TaskComposerRuckigTrajectorySmoothingTaskTests)  // NOLINT
 {
