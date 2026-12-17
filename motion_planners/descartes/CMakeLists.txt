@@ -6,6 +6,7 @@ add_library(
   motion_planners_descartes
   src/descartes_motion_planner.cpp
   src/descartes_collision.cpp
+  src/descartes_collision_cache.cpp
   src/descartes_collision_edge_evaluator.cpp
   src/descartes_robot_sampler.cpp
   src/descartes_utils.cpp

@@ -45,6 +45,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/command_language/utils.h>
 
+#include <tesseract/motion_planners/descartes/descartes_collision_cache.h>
 #include <tesseract/motion_planners/descartes/descartes_motion_planner.h>
 #include <tesseract/motion_planners/descartes/descartes_robot_sampler.h>
 #include <tesseract/motion_planners/descartes/profile/descartes_default_move_profile.h>
@@ -88,6 +89,9 @@ PlannerResponse DescartesMotionPlanner<FloatType>::solve(const PlannerRequest& r
   // Flatten the input for planning
   auto move_instructions = request.instructions.flatten(&tesseract::command_language::moveFilter);
 
+  // One set of collision objects for the whole solve, shared by every waypoint and edge that checks the same way
+  DescartesCollisionCache<FloatType> collision_cache(request.env);
+
   // Transform plan instructions into descartes samplers
   int index = 0;
   for (const auto& instruction : move_instructions)
@@ -106,10 +110,12 @@ PlannerResponse DescartesMotionPlanner<FloatType>::solve(const PlannerRequest& r
         !move_instruction.getWaypoint().as<tesseract::command_language::JointWaypointPoly>().isConstrained())
       continue;
 
-    waypoint_samplers.push_back(cur_move_profile->createWaypointSampler(move_instruction, composite_mi, request.env));
+    waypoint_samplers.push_back(
+        cur_move_profile->createWaypointSampler(move_instruction, composite_mi, request.env, collision_cache));
     state_evaluators.push_back(cur_move_profile->createStateEvaluator(move_instruction, composite_mi, request.env));
     if (index != 0)
-      edge_evaluators.push_back(cur_move_profile->createEdgeEvaluator(move_instruction, composite_mi, request.env));
+      edge_evaluators.push_back(
+          cur_move_profile->createEdgeEvaluator(move_instruction, composite_mi, request.env, collision_cache));
 
     ++index;
   }
