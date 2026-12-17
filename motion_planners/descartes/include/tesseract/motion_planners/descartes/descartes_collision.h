@@ -31,6 +31,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/collision/fwd.h>
+#include <tesseract/collision/per_thread_contact_manager.h>
 #include <tesseract/kinematics/fwd.h>
 #include <tesseract/environment/fwd.h>
 
@@ -64,8 +65,8 @@ public:
   virtual ~DescartesCollision() = default;
 
   /**
-   * @brief Copy constructor that clones the object
-   * @param collision_interface Object to copy/clone
+   * @brief Copy constructor that shares the per-thread contact managers, which are safe to share across threads
+   * @param collision_interface Object to copy
    */
   DescartesCollision(const DescartesCollision& collision_interface);
   DescartesCollision& operator=(const DescartesCollision&) = delete;
@@ -93,16 +94,25 @@ public:
                   const Eigen::Ref<const Eigen::VectorXd>& pos);
 
   /**
-   * @brief This should clone the object and make new instance of objects that are not safe to share across threads
+   * @brief A copy of this object
+   * @details Every thread already checks on its own contact manager, so the copy shares them rather than cloning.
    * @return Descartes collision interface
    */
   DescartesCollision::Ptr clone() const;
 
+  /** @brief The number of contact managers cloned so far: one per thread that has checked with this object */
+  std::size_t contactManagerCount() const;
+
 private:
   std::shared_ptr<const tesseract::kinematics::JointGroup> manip_; /**< @brief The tesseract state solver */
   std::vector<tesseract::common::LinkId> active_link_ids_;         /**< @brief A vector of active link IDs */
-  std::shared_ptr<tesseract::collision::DiscreteContactManager> contact_manager_; /**< @brief The discrete contact
-                                                                                    manager */
+  /**
+   * @brief Each thread's own clone of the configured discrete contact manager
+   * @details Descartes may sample waypoints from several threads at once, and a contact manager is not thread safe.
+   */
+  std::shared_ptr<const tesseract::collision::PerThreadDiscreteContactManager> contact_managers_;
+  /** @brief The largest collision margin of the configured contact manager, the distance reported when clear */
+  double max_collision_margin_{ 0 };
   tesseract::collision::CollisionCheckConfig collision_check_config_;
   bool debug_; /**< @brief Enable debug information to be printed to the terminal */
 };

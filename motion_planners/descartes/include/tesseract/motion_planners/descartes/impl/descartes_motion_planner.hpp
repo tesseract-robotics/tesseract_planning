@@ -45,6 +45,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/command_language/utils.h>
 
+#include <tesseract/motion_planners/descartes/descartes_collision_cache.h>
+#include <tesseract/motion_planners/descartes/descartes_joint_limits_state_evaluator.h>
 #include <tesseract/motion_planners/descartes/descartes_motion_planner.h>
 #include <tesseract/motion_planners/descartes/descartes_robot_sampler.h>
 #include <tesseract/motion_planners/descartes/profile/descartes_default_move_profile.h>
@@ -85,8 +87,16 @@ PlannerResponse DescartesMotionPlanner<FloatType>::solve(const PlannerRequest& r
   if (composite_mi.empty())
     throw std::runtime_error("Descartes, manipulator info is empty!");
 
+  // Get Manipulator Information
+  tesseract::kinematics::JointGroup::ConstPtr manip = request.env->getJointGroup(composite_mi.manipulator);
+  const std::vector<tesseract::common::JointId>& joint_ids = manip->getJointIds();
+  const Eigen::MatrixX2d joint_limits = manip->getLimits().joint_limits;
+
   // Flatten the input for planning
   auto move_instructions = request.instructions.flatten(&tesseract::command_language::moveFilter);
+
+  // One set of collision objects for the whole solve, shared by every waypoint and edge that checks the same way
+  DescartesCollisionCache<FloatType> collision_cache(request.env);
 
   // Transform plan instructions into descartes samplers
   int index = 0;
@@ -106,10 +116,28 @@ PlannerResponse DescartesMotionPlanner<FloatType>::solve(const PlannerRequest& r
         !move_instruction.getWaypoint().as<tesseract::command_language::JointWaypointPoly>().isConstrained())
       continue;
 
-    waypoint_samplers.push_back(cur_move_profile->createWaypointSampler(move_instruction, composite_mi, request.env));
+    waypoint_samplers.push_back(
+        cur_move_profile->createWaypointSampler(move_instruction, composite_mi, request.env, collision_cache));
     state_evaluators.push_back(cur_move_profile->createStateEvaluator(move_instruction, composite_mi, request.env));
+
+    // The solver evaluates states inside an OpenMP loop, where nothing can fail the request, so check the joint count
+    // of a joint limit evaluator here.
+    const auto* joint_limits_evaluator =
+        dynamic_cast<const DescartesJointLimitsStateEvaluator<FloatType>*>(state_evaluators.back().get());
+    if (joint_limits_evaluator != nullptr &&
+        joint_limits_evaluator->numJoints() != static_cast<Eigen::Index>(joint_ids.size()))
+    {
+      std::stringstream ss;
+      ss << ERROR_INVALID_INPUT << "the joint limit state evaluator of waypoint [" << (waypoint_samplers.size() - 1)
+         << "] checks " << joint_limits_evaluator->numJoints() << " joints, but manipulator '"
+         << composite_mi.manipulator << "' has " << joint_ids.size();
+      response.successful = false;
+      response.message = ss.str();
+      return response;
+    }
     if (index != 0)
-      edge_evaluators.push_back(cur_move_profile->createEdgeEvaluator(move_instruction, composite_mi, request.env));
+      edge_evaluators.push_back(
+          cur_move_profile->createEdgeEvaluator(move_instruction, composite_mi, request.env, collision_cache));
 
     ++index;
   }
@@ -173,11 +201,6 @@ PlannerResponse DescartesMotionPlanner<FloatType>::solve(const PlannerRequest& r
   }
 
   response.data = std::move(solver);
-
-  // Get Manipulator Information
-  tesseract::kinematics::JointGroup::ConstPtr manip = request.env->getJointGroup(composite_mi.manipulator);
-  const std::vector<tesseract::common::JointId>& joint_ids = manip->getJointIds();
-  const Eigen::MatrixX2d joint_limits = manip->getLimits().joint_limits;
 
   // Enforce limits
   std::vector<Eigen::VectorXd> solution{};

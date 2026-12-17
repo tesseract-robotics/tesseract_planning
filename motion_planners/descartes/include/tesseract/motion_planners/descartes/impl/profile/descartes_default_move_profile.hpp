@@ -37,8 +37,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/motion_planners/descartes/impl/profile/descartes_profile.hpp>
 #include <tesseract/motion_planners/descartes/descartes_robot_sampler.h>
 #include <tesseract/motion_planners/descartes/descartes_collision.h>
+#include <tesseract/motion_planners/descartes/descartes_collision_cache.h>
 #include <tesseract/motion_planners/descartes/descartes_collision_edge_evaluator.h>
-#include <tesseract/motion_planners/descartes/descartes_vertex_evaluator.h>
+#include <tesseract/motion_planners/descartes/descartes_joint_limits_state_evaluator.h>
 
 #include <tesseract/common/utils.h>
 #include <tesseract/common/manipulator_info.h>
@@ -50,15 +51,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::motion_planners
 {
-template <typename FloatType>
-std::unique_ptr<DescartesVertexEvaluator> DescartesDefaultMoveProfile<FloatType>::createVertexEvaluator(
-    const tesseract::command_language::MoveInstructionPoly& /*move_instruction*/,
-    const std::shared_ptr<const tesseract::kinematics::KinematicGroup>& manip,
-    const std::shared_ptr<const tesseract::environment::Environment>& /*env*/) const
-{
-  return std::make_unique<DescartesJointLimitsVertexEvaluator>(manip->getLimits().joint_limits);
-}
-
 template <typename FloatType>
 PoseSamplerFn DescartesDefaultMoveProfile<FloatType>::createPoseSampler(
     const tesseract::command_language::MoveInstructionPoly& /*move_instruction*/,
@@ -81,7 +73,8 @@ std::unique_ptr<descartes_light::WaypointSampler<FloatType>>
 DescartesDefaultMoveProfile<FloatType>::createWaypointSampler(
     const tesseract::command_language::MoveInstructionPoly& move_instruction,
     const tesseract::common::ManipulatorInfo& composite_manip_info,
-    const std::shared_ptr<const tesseract::environment::Environment>& env) const
+    const std::shared_ptr<const tesseract::environment::Environment>& env,
+    DescartesCollisionCache<FloatType>& collision_cache) const
 {
   // If plan instruction has manipulator information then use it over the one provided by the composite.
   tesseract::common::ManipulatorInfo manip_info =
@@ -114,10 +107,9 @@ DescartesDefaultMoveProfile<FloatType>::createWaypointSampler(
 
   DescartesCollision::Ptr descartes_collision = nullptr;
   if (enable_collision)
-    descartes_collision = std::make_shared<DescartesCollision>(
-        *env, manip, vertex_contact_manager_config, vertex_collision_check_config, debug);
+    descartes_collision =
+        collision_cache.getCollision(manip, vertex_contact_manager_config, vertex_collision_check_config, debug);
 
-  auto ve = createVertexEvaluator(move_instruction, manip, env);
   auto pose_sampler = createPoseSampler(move_instruction, manip, env);
   return std::make_unique<DescartesRobotSampler<FloatType>>(
       manip_info.working_frame,
@@ -128,7 +120,6 @@ DescartesDefaultMoveProfile<FloatType>::createWaypointSampler(
       manip_info.tcp_frame,
       tcp_offset,
       allow_collision,
-      std::move(ve),
       use_redundant_joint_solutions);
 }
 
@@ -136,7 +127,8 @@ template <typename FloatType>
 std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>> DescartesDefaultMoveProfile<FloatType>::createEdgeEvaluator(
     const tesseract::command_language::MoveInstructionPoly& move_instruction,
     const tesseract::common::ManipulatorInfo& composite_manip_info,
-    const std::shared_ptr<const tesseract::environment::Environment>& env) const
+    const std::shared_ptr<const tesseract::environment::Environment>& env,
+    DescartesCollisionCache<FloatType>& collision_cache) const
 {
   // If plan instruction has manipulator information then use it over the one provided by the composite.
   tesseract::common::ManipulatorInfo manip_info =
@@ -155,8 +147,8 @@ std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>> DescartesDefaultMoveP
   auto compound_evaluator = std::make_unique<descartes_light::CompoundEdgeEvaluator<FloatType>>();
   compound_evaluator->evaluators.push_back(
       std::make_shared<descartes_light::EuclideanDistanceEdgeEvaluator<FloatType>>());
-  compound_evaluator->evaluators.push_back(std::make_shared<DescartesCollisionEdgeEvaluator<FloatType>>(
-      *env, manip, edge_contact_manager_config, edge_collision_check_config, allow_collision, debug));
+  compound_evaluator->evaluators.push_back(collision_cache.getEdgeEvaluator(
+      manip, edge_contact_manager_config, edge_collision_check_config, allow_collision, debug));
 
   return compound_evaluator;
 }
@@ -164,11 +156,25 @@ std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>> DescartesDefaultMoveP
 template <typename FloatType>
 std::unique_ptr<descartes_light::StateEvaluator<FloatType>>
 DescartesDefaultMoveProfile<FloatType>::createStateEvaluator(
-    const tesseract::command_language::MoveInstructionPoly& /*move_instruction*/,
-    const tesseract::common::ManipulatorInfo& /*composite_manip_info*/,
-    const std::shared_ptr<const tesseract::environment::Environment>& /*env*/) const
+    const tesseract::command_language::MoveInstructionPoly& move_instruction,
+    const tesseract::common::ManipulatorInfo& composite_manip_info,
+    const std::shared_ptr<const tesseract::environment::Environment>& env) const
 {
-  return std::make_unique<descartes_light::StateEvaluator<FloatType>>();
+  // A joint waypoint is sampled as given, so only the IK solutions of a Cartesian waypoint are checked
+  if (!move_instruction.getWaypoint().isCartesianWaypoint())
+    return std::make_unique<descartes_light::StateEvaluator<FloatType>>();
+
+  // If plan instruction has manipulator information then use it over the one provided by the composite.
+  tesseract::common::ManipulatorInfo manip_info =
+      composite_manip_info.getCombined(move_instruction.getManipulatorInfo());
+  if (!manipulator_ik_solver.empty())
+    manip_info.manipulator_ik_solver = manipulator_ik_solver;
+
+  if (manip_info.empty())
+    throw std::runtime_error("Descartes, manipulator info is empty!");
+
+  auto manip = DescartesMoveProfile<FloatType>::createKinematicGroup(manip_info, *env);
+  return std::make_unique<DescartesJointLimitsStateEvaluator<FloatType>>(manip->getLimits().joint_limits);
 }
 
 }  // namespace tesseract::motion_planners

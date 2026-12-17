@@ -34,7 +34,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/descartes/descartes_robot_sampler.h>
 #include <tesseract/motion_planners/descartes/descartes_collision.h>
-#include <tesseract/motion_planners/descartes/descartes_vertex_evaluator.h>
 #include <tesseract/kinematics/kinematic_group.h>
 #include <tesseract/kinematics/utils.h>
 
@@ -50,7 +49,6 @@ DescartesRobotSampler<FloatType>::DescartesRobotSampler(
     tesseract::common::LinkId tcp_frame,
     const Eigen::Isometry3d& tcp_offset,  // NOLINT(modernize-pass-by-value)
     bool allow_collision,
-    std::shared_ptr<DescartesVertexEvaluator> is_valid,
     bool use_redundant_joint_solutions)
   : target_working_frame_(std::move(target_working_frame))
   , target_pose_(target_pose)
@@ -62,7 +60,6 @@ DescartesRobotSampler<FloatType>::DescartesRobotSampler(
   , allow_collision_(allow_collision)
   , dof_(static_cast<int>(manip_->numJoints()))
   , ik_seed_(Eigen::VectorXd::Zero(dof_))
-  , is_valid_(std::move(is_valid))
   , use_redundant_joint_solutions_(use_redundant_joint_solutions)
 {
   if (!allow_collision_ && !collision_)
@@ -112,9 +109,6 @@ std::vector<descartes_light::StateSample<FloatType>> DescartesRobotSampler<Float
     {
       const auto& sol = ik_solutions[j];
 
-      if ((is_valid_ != nullptr) && !(*is_valid_)(sol))
-        continue;
-
       auto state = std::make_shared<descartes_light::State<FloatType>>(sol.cast<FloatType>());
       if (allow_collision_ && collision_ == nullptr)
       {
@@ -157,7 +151,7 @@ std::vector<descartes_light::StateSample<FloatType>> DescartesRobotSampler<Float
     if (!found_ik_sol)
       ss << "No IK solutions were found. ";
     else
-      ss << "All IK solutions found were in collision or invalid. ";
+      ss << "All IK solutions found were in collision. ";
     ss << target_poses.size() << " samples tried.\n";
     if (found_ik_sol)
       ss << error_string_stream.str();

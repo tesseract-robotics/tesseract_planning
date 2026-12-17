@@ -44,6 +44,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 namespace tesseract::motion_planners
 {
 template <typename FloatType>
+class DescartesCollisionCache;
+
+template <typename FloatType>
 class DescartesSolverProfile : public tesseract::common::Profile
 {
 public:
@@ -68,15 +71,27 @@ public:
   createKinematicGroup(const tesseract::common::ManipulatorInfo& manip_info,
                        const tesseract::environment::Environment& env) const;
 
+  /**
+   * @brief Create the waypoint sampler of one move instruction
+   * @param collision_cache The solve's collision objects, shared by every waypoint that checks the same way. The
+   * planner owns it for the whole solve; keep the objects it returns, never a reference or pointer to the cache itself.
+   */
   virtual std::unique_ptr<descartes_light::WaypointSampler<FloatType>>
   createWaypointSampler(const tesseract::command_language::MoveInstructionPoly& move_instruction,
                         const tesseract::common::ManipulatorInfo& composite_manip_info,
-                        const std::shared_ptr<const tesseract::environment::Environment>& env) const = 0;
+                        const std::shared_ptr<const tesseract::environment::Environment>& env,
+                        DescartesCollisionCache<FloatType>& collision_cache) const = 0;
 
+  /**
+   * @brief Create the evaluator of the edge that ends at one move instruction
+   * @param collision_cache The solve's collision objects, shared by every edge that checks the same way. The planner
+   * owns it for the whole solve; keep the objects it returns, never a reference or pointer to the cache itself.
+   */
   virtual std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>>
   createEdgeEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,
                       const tesseract::common::ManipulatorInfo& composite_manip_info,
-                      const std::shared_ptr<const tesseract::environment::Environment>& env) const = 0;
+                      const std::shared_ptr<const tesseract::environment::Environment>& env,
+                      DescartesCollisionCache<FloatType>& collision_cache) const = 0;
 
   virtual std::unique_ptr<descartes_light::StateEvaluator<FloatType>>
   createStateEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,
