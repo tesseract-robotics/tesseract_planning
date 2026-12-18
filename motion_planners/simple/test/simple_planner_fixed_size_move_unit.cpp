@@ -31,6 +31,7 @@
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/utils.h>
 
 using namespace tesseract::motion_planners;
 using namespace tesseract::command_language;
@@ -76,8 +77,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointJoint_JointI
 {
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -86,7 +85,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointJoint_JointI
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
@@ -124,8 +123,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointCart_JointIn
 {
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() };
   wp2.getTransform().translation() = Eigen::Vector3d(0.25, 0, 1);
@@ -135,7 +132,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointCart_JointIn
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
@@ -177,8 +174,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartJoint_JointIn
   CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() };
   wp1.getTransform().translation() = Eigen::Vector3d(0.25, 0, 1);
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -187,7 +182,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartJoint_JointIn
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
@@ -226,8 +221,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartToJoint_Inter
   CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() };
   wp1.getTransform().translation() = Eigen::Vector3d(0.25, 0, 1);
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
@@ -236,7 +229,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartToJoint_Inter
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
 
   // For linear cart-to-joint moves, intermediate waypoints should be Cartesian
@@ -266,8 +259,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartCart_JointInt
   CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() };
   wp1.getTransform().translation() = Eigen::Vector3d(0.25, -0.1, 1);
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() };
   wp2.getTransform().translation() = Eigen::Vector3d(0.25, 0.1, 1);
@@ -277,7 +268,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartCart_JointInt
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
@@ -317,8 +308,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointToJoint_Inte
 {
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
@@ -327,7 +316,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointToJoint_Inte
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
 
   // For linear joint-to-joint moves, intermediate waypoints should be Cartesian
@@ -357,8 +346,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointToCart_Inter
 {
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() };
   wp2.getTransform().translation() = Eigen::Vector3d(0.25, 0, 1);
@@ -368,7 +355,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, JointToCart_Inter
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
 
   // For linear joint-to-cart moves, intermediate waypoints should be Cartesian
@@ -401,8 +388,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartToCart_Interp
   CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() };
   wp1.getTransform().translation() = Eigen::Vector3d(0.25, -0.1, 1);
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() };
   wp2.getTransform().translation() = Eigen::Vector3d(0.25, 0.1, 1);
@@ -412,7 +397,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartToCart_Interp
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
 
   // For linear cart-to-cart moves, intermediate waypoints should be Cartesian
@@ -431,6 +416,29 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartToCart_Interp
   EXPECT_TRUE(wp2.getTransform().isApprox(final_pose, 1e-3));
 }
 
+/** @brief Of two seedless Cartesian waypoints only the target has an IK solution: every state is that solution */
+TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit,
+       CartCart_UnreachableStart_AssignsTargetSolution)  // NOLINT
+{
+  const MoveInstruction instr1 = unreachableMove();
+
+  auto manip = env_->getJointGroup(manip_info_.manipulator);
+  const Eigen::VectorXd& q = far_position_;
+  CartesianWaypoint wp2{ manip->calcFwdKin(q).at(manip_info_.tcp_frame) };
+  MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  SimplePlannerFixedSizeMoveProfile profile(10, 10);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 10);
+  for (const auto& mi : move_instructions)
+  {
+    const Eigen::Isometry3d pose = manip->calcFwdKin(getJointPosition(mi.getWaypoint())).at(manip_info_.tcp_frame);
+    EXPECT_TRUE(wp2.getTransform().isApprox(pose, 1e-3));
+  }
+}
+
 /**
  * @brief Test Cartesian-to-Cartesian movement with explicit seed and freespace interpolation
  *
@@ -445,8 +453,6 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, WithExplicitSeed_
   CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() };
   wp1.getTransform().translation() = Eigen::Vector3d(0.25, -0.1, 1);
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() };
   wp2.getTransform().translation() = Eigen::Vector3d(0.25, 0.1, 1);
@@ -460,7 +466,7 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, WithExplicitSeed_
 
   SimplePlannerFixedSizeMoveProfile profile(10, 10);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(move_instructions.size(), 10);
 
   // Verify that the explicit seed is used in the final waypoint
@@ -469,6 +475,22 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, WithExplicitSeed_
   EXPECT_EQ(mi.getPathProfile(), instr2.getPathProfile());
   const Eigen::VectorXd& last_position = mi.getWaypoint().as<CartesianWaypointPoly>().getSeed().position;
   EXPECT_TRUE(explicit_seed.isApprox(last_position, 1e-5));
+}
+
+/** @brief An unreachable target after a seeded previous waypoint holds the previous waypoint's seed */
+TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartCart_UnreachableTarget_HoldsPrevSeed)  // NOLINT
+{
+  const Eigen::VectorXd& q_prev = far_position_;
+  const auto [instr1, instr1_seed] = seededCartesianStart(q_prev, MoveInstructionType::FREESPACE);
+
+  const MoveInstruction instr2 = unreachableMove();
+
+  SimplePlannerFixedSizeMoveProfile profile(10, 10);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1_seed, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 10);
+  expectAllStatesAt(move_instructions, q_prev);
 }
 
 /**

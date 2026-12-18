@@ -27,10 +27,15 @@
 #include <tesseract/common/unit_test_utils.h>
 #include <tesseract/motion_planners/types.h>
 #include <tesseract/motion_planners/simple/cereal_serialization.h>
+#include <tesseract/motion_planners/simple/simple_motion_planner.h>
 #include <tesseract/motion_planners/simple/profile/simple_planner_lvs_move_profile.h>
+#include <tesseract/motion_planners/simple/profile/simple_planner_lvs_no_ik_move_profile.h>
+#include <tesseract/common/profile_dictionary.h>
+#include <tesseract/command_language/composite_instruction.h>
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/utils.h>
 
 using namespace tesseract::motion_planners;
 using namespace tesseract::command_language;
@@ -52,6 +57,52 @@ using namespace tesseract::command_language;
  */
 class TesseractPlanningSimplePlannerLVSMoveProfileUnit : public TesseractPlanningSimplePlannerUnit
 {
+protected:
+  /**
+   * @brief Plan start -> cart -> end, the first segment with the profile of cart and the second with the profile of
+   * end, and expect the planner to pass the second profile the first segment's generated cart if seed_kept, else cart
+   */
+  void expectPlannedSecondSegment(const MoveInstruction& start,
+                                  const MoveInstruction& cart,
+                                  const MoveInstruction& end,
+                                  const SimplePlannerMoveProfile::ConstPtr& first_profile,
+                                  const SimplePlannerMoveProfile::ConstPtr& second_profile,
+                                  bool seed_kept) const
+  {
+    CompositeInstruction program("DEFAULT", manip_info_);
+    program.push_back(start);
+    program.push_back(cart);
+    program.push_back(end);
+
+    SimpleMotionPlanner planner("SimpleMotionPlannerTask");
+    auto profiles = std::make_shared<tesseract::common::ProfileDictionary>();
+    profiles->addProfile(planner.getName(), cart.getProfile(), first_profile);
+    profiles->addProfile(planner.getName(), end.getProfile(), second_profile);
+
+    PlannerRequest request;
+    request.instructions = program;
+    request.env = env_;
+    request.profiles = profiles;
+    request.format_result_as_input = true;
+    const PlannerResponse response = planner.solve(request);
+    ASSERT_TRUE(response.successful);
+
+    const std::vector<MoveInstructionPoly> first_segment =
+        first_profile->generate(start, start, cart, end, env_, manip_info_);
+    const MoveInstructionPoly& prev_seed = seed_kept ? first_segment.back() : cart;
+    ASSERT_EQ(prev_seed.getWaypoint().as<CartesianWaypointPoly>().hasSeed(), seed_kept);
+    const std::vector<MoveInstructionPoly> expected =
+        second_profile->generate(cart, prev_seed, end, InstructionPoly(), env_, manip_info_);
+
+    const std::size_t first_segment_size = first_segment.size();
+    const auto results = response.results.flatten(&moveFilter);
+    ASSERT_EQ(results.size(), 1 + first_segment_size + expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+      const auto& mi = results.at(1 + first_segment_size + i).get().as<MoveInstructionPoly>();
+      EXPECT_TRUE(getJointPosition(expected.at(i).getWaypoint()).isApprox(getJointPosition(mi.getWaypoint()), 1e-5));
+    }
+  }
 };
 
 TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, Serialization)  // NOLINT
@@ -78,8 +129,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 {
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -87,8 +136,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   InstructionPoly instr3;
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
-  auto move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto move_instructions = profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -116,7 +164,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // in fewer steps than min_steps, so min_steps should be used
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 0.5, 1.57, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Test with small state_longest_valid_segment_length - should generate more steps
@@ -124,7 +172,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // the number of steps should increase to satisfy the segment length constraint
   double longest_valid_segment_length = 0.05;
   SimplePlannerLVSMoveProfile cl_profile(longest_valid_segment_length, 10, 6.28, min_steps);
-  auto cl = cl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cl = cl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   double dist = (wp1.getPosition() - wp2.getPosition()).norm();
   int steps = int(dist / longest_valid_segment_length) + 1;
   EXPECT_GT(static_cast<int>(cl.size()), min_steps);
@@ -145,8 +193,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
@@ -155,7 +201,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -182,7 +228,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // in fewer steps than min_steps, so min_steps should be used
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 10, 6.28, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Test with small translation_longest_valid_segment_length - should generate more steps
@@ -190,7 +236,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // the number of steps should increase to satisfy the translation segment length constraint
   double translation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile ctl_profile(6.28, translation_longest_valid_segment_length, 6.28, min_steps);
-  auto ctl = ctl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto ctl = ctl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   Eigen::Isometry3d p1 = joint_group->calcFwdKin(wp1.getPosition()).at(manip_info_.tcp_frame);
   Eigen::Isometry3d p2 = joint_group->calcFwdKin(wp2.getPosition()).at(manip_info_.tcp_frame);
   double trans_dist = (p2.translation() - p1.translation()).norm();
@@ -203,7 +249,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // the number of steps should increase to satisfy the rotation segment length constraint
   double rotation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile crl_profile(6.28, 10, rotation_longest_valid_segment_length, min_steps);
-  auto crl = crl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto crl = crl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   double rot_dist = Eigen::Quaterniond(p1.linear()).angularDistance(Eigen::Quaterniond(p2.linear()));
   int rot_steps = int(rot_dist / rotation_longest_valid_segment_length) + 1;
   EXPECT_GT(static_cast<int>(crl.size()), min_steps);
@@ -226,8 +272,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
 
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ joint_group->calcFwdKin(Eigen::VectorXd::Ones(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -236,7 +280,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -263,13 +307,13 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure equal to minimum number steps when all params set large
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 0.5, 1.57, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Ensure state_longest_valid_segment_length is used
   double longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile cl_profile(longest_valid_segment_length, 10, 6.28, min_steps);
-  auto cl = cl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cl = cl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_GT(static_cast<int>(cl.size()), min_steps);
 }
 
@@ -288,8 +332,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ joint_group->calcFwdKin(Eigen::VectorXd::Ones(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr2(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
@@ -298,7 +340,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -324,13 +366,13 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure equal to minimum number steps when all params set large
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 10, 6.28, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Ensure translation_longest_valid_segment_length is used
   double translation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile ctl_profile(6.28, translation_longest_valid_segment_length, 6.28, min_steps);
-  auto ctl = ctl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto ctl = ctl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   Eigen::Isometry3d p1 = joint_group->calcFwdKin(wp1.getPosition()).at(manip_info_.tcp_frame);
   double trans_dist = (wp2.getTransform().translation() - p1.translation()).norm();
   int trans_steps = int(trans_dist / translation_longest_valid_segment_length) + 1;
@@ -340,7 +382,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure rotation_longest_valid_segment_length is used
   double rotation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile crl_profile(6.28, 10, rotation_longest_valid_segment_length, min_steps);
-  auto crl = crl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto crl = crl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   double rot_dist = Eigen::Quaterniond(p1.linear()).angularDistance(Eigen::Quaterniond(wp2.getTransform().linear()));
   int rot_steps = int(rot_dist / rotation_longest_valid_segment_length) + 1;
   EXPECT_GT(static_cast<int>(crl.size()), min_steps);
@@ -361,8 +403,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   const Eigen::VectorXd j1 = (Eigen::VectorXd(7) << 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7).finished();
   JointWaypoint wp1{ joint_ids_, j1 };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   Eigen::Isometry3d unreachable{ Eigen::Isometry3d::Identity() };
   unreachable.translation() = Eigen::Vector3d(5.0, 0.0, 0.0);
@@ -374,7 +414,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   const int min_steps = 5;
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, min_steps);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   ASSERT_GE(static_cast<int>(move_instructions.size()), min_steps);
 
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
@@ -406,8 +446,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   const Eigen::VectorXd j1 = (Eigen::VectorXd(7) << 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7).finished();
   JointWaypoint wp1{ joint_ids_, j1 };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   Eigen::Isometry3d unreachable{ Eigen::Isometry3d::Identity() };
   unreachable.translation() = Eigen::Vector3d(5.0, 0.0, 0.0);
@@ -419,7 +457,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   const int min_steps = 5;
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, min_steps);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   ASSERT_GE(static_cast<int>(move_instructions.size()), min_steps);
 
   for (const MoveInstructionPoly& mi : move_instructions)
@@ -449,8 +487,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   CartesianWaypoint wp1{ joint_group->calcFwdKin(Eigen::VectorXd::Zero(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -459,7 +495,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -485,13 +521,13 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure equal to minimum number steps when all params set large
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 10, 6.28, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Ensure state_longest_valid_segment_length is used
   double longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile cl_profile(longest_valid_segment_length, 10, 6.28, min_steps);
-  auto cl = cl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cl = cl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_GT(static_cast<int>(cl.size()), min_steps);
 }
 
@@ -510,8 +546,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   CartesianWaypoint wp1{ joint_group->calcFwdKin(Eigen::VectorXd::Zero(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) };
   MoveInstruction instr2(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
@@ -520,7 +554,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -545,13 +579,13 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure equal to minimum number steps when all params set large
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 10, 6.28, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Ensure translation_longest_valid_segment_length is used
   double translation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile ctl_profile(6.28, translation_longest_valid_segment_length, 6.28, min_steps);
-  auto ctl = ctl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto ctl = ctl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   Eigen::Isometry3d p2 = joint_group->calcFwdKin(wp2.getPosition()).at(manip_info_.tcp_frame);
   double trans_dist = (p2.translation() - wp1.getTransform().translation()).norm();
   int trans_steps = int(trans_dist / translation_longest_valid_segment_length) + 1;
@@ -561,7 +595,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure rotation_longest_valid_segment_length is used
   double rotation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile crl_profile(6.28, 10, rotation_longest_valid_segment_length, min_steps);
-  auto crl = crl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto crl = crl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   double rot_dist = Eigen::Quaterniond(wp1.getTransform().linear()).angularDistance(Eigen::Quaterniond(p2.linear()));
   int rot_steps = int(rot_dist / rotation_longest_valid_segment_length) + 1;
   EXPECT_GT(static_cast<int>(crl.size()), min_steps);
@@ -580,8 +614,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   unreachable.translation() = Eigen::Vector3d(5.0, 0.0, 0.0);
   CartesianWaypoint wp1{ unreachable };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   const Eigen::VectorXd j2 = Eigen::VectorXd::Ones(7);
   JointWaypoint wp2{ joint_ids_, j2 };
@@ -592,7 +624,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   const int min_steps = 5;
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, min_steps);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   ASSERT_GE(static_cast<int>(move_instructions.size()), min_steps);
 
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
@@ -621,8 +653,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   unreachable.translation() = Eigen::Vector3d(5.0, 0.0, 0.0);
   CartesianWaypoint wp1{ unreachable };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   const Eigen::VectorXd j2 = Eigen::VectorXd::Ones(7);
   JointWaypoint wp2{ joint_ids_, j2 };
@@ -633,7 +663,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   const int min_steps = 5;
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, min_steps);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   ASSERT_GE(static_cast<int>(move_instructions.size()), min_steps);
 
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
@@ -664,8 +694,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   CartesianWaypoint wp1{ joint_group->calcFwdKin(Eigen::VectorXd::Zero(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ joint_group->calcFwdKin(Eigen::VectorXd::Ones(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -674,7 +702,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -701,13 +729,13 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure equal to minimum number steps when all params set large
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 0.5, 1.57, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Ensure state_longest_valid_segment_length is used
   double longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile cl_profile(longest_valid_segment_length, 10, 6.28, min_steps);
-  auto cl = cl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cl = cl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_GT(static_cast<int>(cl.size()), min_steps);
 }
 
@@ -725,8 +753,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   CartesianWaypoint wp1{ joint_group->calcFwdKin(Eigen::VectorXd::Zero(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr1(wp1, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ joint_group->calcFwdKin(Eigen::VectorXd::Ones(7)).at(manip_info_.tcp_frame) };
   MoveInstruction instr2(wp2, MoveInstructionType::LINEAR, "TEST_PROFILE", manip_info_);
@@ -735,7 +761,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   for (std::size_t i = 0; i < move_instructions.size() - 1; ++i)
   {
     const MoveInstructionPoly& mi = move_instructions.at(i);
@@ -761,13 +787,13 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure equal to minimum number steps when all params set large
   int min_steps = 5;
   SimplePlannerLVSMoveProfile cs_profile(6.28, 10, 6.28, min_steps);
-  auto cs = cs_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto cs = cs_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_EQ(cs.size(), min_steps);
 
   // Ensure translation_longest_valid_segment_length is used
   double translation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile ctl_profile(6.28, translation_longest_valid_segment_length, 6.28, min_steps);
-  auto ctl = ctl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto ctl = ctl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   double trans_dist = (wp2.getTransform().translation() - wp1.getTransform().translation()).norm();
   int trans_steps = int(trans_dist / translation_longest_valid_segment_length) + 1;
   EXPECT_GT(static_cast<int>(ctl.size()), min_steps);
@@ -776,7 +802,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, InterpolateStateWaypoin
   // Ensure rotation_longest_valid_segment_length is used
   double rotation_longest_valid_segment_length = 0.01;
   SimplePlannerLVSMoveProfile crl_profile(6.28, 10, rotation_longest_valid_segment_length, min_steps);
-  auto crl = crl_profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+  auto crl = crl_profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   double rot_dist =
       Eigen::Quaterniond(wp1.getTransform().linear()).angularDistance(Eigen::Quaterniond(wp2.getTransform().linear()));
   int rot_steps = int(rot_dist / rotation_longest_valid_segment_length) + 1;
@@ -799,8 +825,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit,
 
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Zero(7) };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Zero(7) };  // Same as start
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -809,7 +833,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit,
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
 
   // Should generate minimum number of steps for identical waypoints
   EXPECT_EQ(move_instructions.size(), 5);
@@ -837,8 +861,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit,
 
   JointWaypoint wp1{ joint_ids_, Eigen::VectorXd::Ones(7) * 0.5 };
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   JointWaypoint wp2{ joint_ids_, Eigen::VectorXd::Ones(7) * 0.5 };  // Identical to start
   MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
@@ -847,7 +869,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit,
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
 
   // Should generate minimum number of steps even with identical waypoints
   EXPECT_EQ(move_instructions.size(), 5);
@@ -858,6 +880,156 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit,
     EXPECT_TRUE(mi.getWaypoint().isJointWaypoint());
     EXPECT_TRUE(wp2.getPosition().isApprox(mi.getWaypoint().as<JointWaypointPoly>().getPosition(), 1e-5));
   }
+}
+
+/** @brief Of two seedless Cartesian waypoints only the target has an IK solution: max_steps states at that solution */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, CartCart_UnreachableStart_AssignsTargetSolution)  // NOLINT
+{
+  const MoveInstruction instr1 = unreachableMove();
+
+  auto manip = env_->getJointGroup(manip_info_.manipulator);
+  const Eigen::VectorXd& q = far_position_;
+  CartesianWaypoint wp2{ manip->calcFwdKin(q).at(manip_info_.tcp_frame) };
+  MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  // The translation alone asks for far more than max_steps
+  SimplePlannerLVSMoveProfile profile(3.14, 0.1, 1.57, 1, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 5);
+  for (const auto& mi : move_instructions)
+  {
+    const Eigen::Isometry3d pose = manip->calcFwdKin(getJointPosition(mi.getWaypoint())).at(manip_info_.tcp_frame);
+    EXPECT_TRUE(wp2.getTransform().isApprox(pose, 1e-3));
+  }
+}
+
+/** @brief An unreachable target after a seeded previous waypoint: max_steps states at the previous waypoint's seed */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, CartCart_UnreachableTarget_HoldsPrevSeed)  // NOLINT
+{
+  const auto [instr1, instr1_seed] = seededCartesianStart(far_position_, MoveInstructionType::FREESPACE);
+  const MoveInstruction instr2 = unreachableMove();
+
+  // The translation alone asks for far more than max_steps
+  SimplePlannerLVSMoveProfile profile(3.14, 0.1, 1.57, 1, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1_seed, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 5);
+  expectAllStatesAt(move_instructions, far_position_);
+}
+
+/**
+ * @brief A no-IK segment seeds its Cartesian target with a position that misses the target's pose: the planner passes
+ * the next profile the waypoint as given, so an IK profile solves IK for it
+ */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, Planner_NoIKThenIK_SolvesIKForPlaceholderSeed)  // NOLINT
+{
+  const MoveInstruction start(
+      JointWaypoint{ joint_ids_, far_position_ }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+  const MoveInstruction cart(CartesianWaypoint{ env_->getJointGroup(manip_info_.manipulator)
+                                                    ->calcFwdKin(Eigen::VectorXd::Zero(7))
+                                                    .at(manip_info_.tcp_frame) },
+                             MoveInstructionType::FREESPACE,
+                             "NO_IK",
+                             manip_info_);
+  const MoveInstruction end(
+      JointWaypoint{ joint_ids_, Eigen::VectorXd::Zero(7) }, MoveInstructionType::FREESPACE, "IK", manip_info_);
+
+  auto no_ik = std::make_shared<SimplePlannerLVSNoIKMoveProfile>();
+  auto ik = std::make_shared<SimplePlannerLVSMoveProfile>();
+  expectPlannedSecondSegment(start, cart, end, no_ik, ik, false);
+}
+
+/**
+ * @brief A waypoint rotation that is not exactly orthonormal, as from a rounded, non-unit quaternion: the planner still
+ * passes the next profile the seed that reaches the waypoint
+ */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, Planner_InexactWaypointRotation_KeepsSeed)  // NOLINT
+{
+  Eigen::Isometry3d pose =
+      env_->getJointGroup(manip_info_.manipulator)->calcFwdKin(far_position_).at(manip_info_.tcp_frame);
+  pose.linear() *= 1.001;
+
+  const MoveInstruction start(
+      JointWaypoint{ joint_ids_, far_position_ }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+  const MoveInstruction cart(CartesianWaypoint{ pose }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+  const MoveInstruction end(
+      JointWaypoint{ joint_ids_, Eigen::VectorXd::Zero(7) }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+
+  // Translation and rotation segments this long leave the joint distance from the seed to set the step count
+  auto no_ik = std::make_shared<SimplePlannerLVSNoIKMoveProfile>(0.1, 10, 10, 1);
+  expectPlannedSecondSegment(start, cart, end, no_ik, no_ik, true);
+}
+
+/**
+ * @brief A TCP offset rotation that is not exactly orthonormal, as from a rounded, non-unit quaternion: the planner
+ * still passes the next profile the seed that reaches the waypoint
+ */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, Planner_InexactTcpOffsetRotation_KeepsSeed)  // NOLINT
+{
+  Eigen::Isometry3d tcp_offset = Eigen::Isometry3d::Identity();
+  tcp_offset.linear() = Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  tcp_offset.translation() = Eigen::Vector3d(0, 0, 0.1);
+  const Eigen::Isometry3d pose =
+      env_->getJointGroup(manip_info_.manipulator)->calcFwdKin(far_position_).at(manip_info_.tcp_frame) * tcp_offset;
+  tcp_offset.linear() *= 1.001;
+  manip_info_.tcp_offset = tcp_offset;
+
+  const MoveInstruction start(
+      JointWaypoint{ joint_ids_, far_position_ }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+  const MoveInstruction cart(CartesianWaypoint{ pose }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+  const MoveInstruction end(
+      JointWaypoint{ joint_ids_, Eigen::VectorXd::Zero(7) }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+
+  // Translation and rotation segments this long leave the joint distance from the seed to set the step count
+  auto no_ik = std::make_shared<SimplePlannerLVSNoIKMoveProfile>(0.1, 10, 10, 1);
+  expectPlannedSecondSegment(start, cart, end, no_ik, no_ik, true);
+}
+
+/**
+ * @brief With a working frame the manipulator moves, a seed reaches its waypoint in the working frame at the seed: the
+ * planner passes the next profile the generated instruction
+ */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, Planner_MovingWorkingFrame_KeepsSeed)  // NOLINT
+{
+  auto locator = std::make_shared<tesseract::common::GeneralResourceLocator>();
+  auto env = std::make_shared<Environment>();
+  EXPECT_TRUE(env->init(std::filesystem::path(locator
+                                                  ->locateResource("package://tesseract/support/urdf/"
+                                                                   "abb_irb2400_external_positioner.urdf")
+                                                  ->getFilePath()),
+                        std::filesystem::path(locator
+                                                  ->locateResource("package://tesseract/support/urdf/"
+                                                                   "abb_irb2400_external_positioner.srdf")
+                                                  ->getFilePath()),
+                        locator));
+  env_ = env;
+  manip_info_.manipulator = "full_manipulator";
+  manip_info_.working_frame = "positioner_tool0";
+  manip_info_.tcp_frame = "tool0";
+  const auto joint_group = env_->getJointGroup(manip_info_.manipulator);
+  joint_ids_ = joint_group->getJointIds();
+
+  // The start moves the positioner, so the working frame sits elsewhere than in the environment's current state
+  const Eigen::VectorXd start_position = Eigen::VectorXd::Constant(joint_group->numJoints(), 0.3);
+  const auto transforms = joint_group->calcFwdKin(start_position);
+  const MoveInstruction start(
+      JointWaypoint{ joint_ids_, start_position }, MoveInstructionType::FREESPACE, "NO_IK", manip_info_);
+  const MoveInstruction cart(
+      CartesianWaypoint{ transforms.at(manip_info_.working_frame).inverse() * transforms.at(manip_info_.tcp_frame) },
+      MoveInstructionType::FREESPACE,
+      "NO_IK",
+      manip_info_);
+  const MoveInstruction end(JointWaypoint{ joint_ids_, Eigen::VectorXd::Zero(joint_group->numJoints()) },
+                            MoveInstructionType::FREESPACE,
+                            "NO_IK",
+                            manip_info_);
+
+  // Translation and rotation segments this long leave the joint distance from the seed to set the step count
+  auto no_ik = std::make_shared<SimplePlannerLVSNoIKMoveProfile>(0.1, 10, 10, 1);
+  expectPlannedSecondSegment(start, cart, end, no_ik, no_ik, true);
 }
 
 /**
@@ -873,8 +1045,6 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, WithExplicitSeed_Interp
   CartesianWaypoint wp1{ Eigen::Isometry3d::Identity() };
   wp1.getTransform().translation() = Eigen::Vector3d(0.25, -0.1, 1);
   MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
-  MoveInstruction instr1_seed{ instr1 };
-  instr1_seed.getWaypoint() = JointWaypoint(joint_ids_, env_->getCurrentJointValues(joint_ids_));
 
   CartesianWaypoint wp2{ Eigen::Isometry3d::Identity() };
   wp2.getTransform().translation() = Eigen::Vector3d(0.25, 0.1, 1);
@@ -888,7 +1058,7 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, WithExplicitSeed_Interp
 
   SimplePlannerLVSMoveProfile profile(3.14, 0.5, 1.57, 5);
   std::vector<MoveInstructionPoly> move_instructions =
-      profile.generate(instr1, instr1_seed, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
+      profile.generate(instr1, instr1, instr2, instr3, env_, tesseract::common::ManipulatorInfo());
   EXPECT_GT(move_instructions.size(), 0);
 
   // Verify that the explicit seed is used in the final waypoint

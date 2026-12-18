@@ -76,14 +76,14 @@ SimplePlannerLVSMoveProfile::SimplePlannerLVSMoveProfile(
 }
 
 std::vector<tesseract::command_language::MoveInstructionPoly>
-SimplePlannerLVSMoveProfile::generate(const tesseract::command_language::MoveInstructionPoly& prev_instruction,
-                                      const tesseract::command_language::MoveInstructionPoly& /*prev_seed*/,
+SimplePlannerLVSMoveProfile::generate(const tesseract::command_language::MoveInstructionPoly& /*prev_instruction*/,
+                                      const tesseract::command_language::MoveInstructionPoly& prev_seed,
                                       const tesseract::command_language::MoveInstructionPoly& base_instruction,
                                       const tesseract::command_language::InstructionPoly& /*next_instruction*/,
                                       const std::shared_ptr<const tesseract::environment::Environment>& env,
                                       const tesseract::common::ManipulatorInfo& global_manip_info) const
 {
-  KinematicGroupInstructionInfo prev(prev_instruction, *env, global_manip_info);
+  KinematicGroupInstructionInfo prev(prev_seed, *env, global_manip_info);
   KinematicGroupInstructionInfo base(base_instruction, *env, global_manip_info);
 
   if (!prev.has_cartesian_waypoint && !base.has_cartesian_waypoint)

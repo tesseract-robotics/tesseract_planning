@@ -52,13 +52,15 @@ public:
   /**
    * @brief Generate a seed for the provided base_instruction
    * @brief This should not include the prev_instruction but must include the base_instruction
-   * @param prev_instruction The previous instruction
-   * @param prev_seed The previous seed
+   * @param prev_instruction The previous instruction as given in the program. The provided profiles do not read it.
+   * @param prev_seed The previous instruction as the previous segment generated it: the same waypoint type, carrying
+   * the joint position the segment ends at. If that position is not a configuration at the waypoint, a Cartesian
+   * seed that misses the pose, prev_instruction instead. The provided profiles take the segment's start from it.
    * @param base_instruction The base/current instruction to generate the seed for
    * @param next_instruction The next instruction. This will be a null instruction for the final instruction
-   * @param request The planning request
+   * @param env The environment
    * @param global_manip_info The global manipulator information
-   * @return A vector of move instrucitons
+   * @return A vector of move instructions
    */
   virtual std::vector<tesseract::command_language::MoveInstructionPoly>
   generate(const tesseract::command_language::MoveInstructionPoly& prev_instruction,

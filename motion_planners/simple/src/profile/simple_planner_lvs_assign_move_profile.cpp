@@ -75,15 +75,15 @@ SimplePlannerLVSAssignMoveProfile::SimplePlannerLVSAssignMoveProfile(
   }
 }
 
-std::vector<tesseract::command_language::MoveInstructionPoly>
-SimplePlannerLVSAssignMoveProfile::generate(const tesseract::command_language::MoveInstructionPoly& prev_instruction,
-                                            const tesseract::command_language::MoveInstructionPoly& /*prev_seed*/,
-                                            const tesseract::command_language::MoveInstructionPoly& base_instruction,
-                                            const tesseract::command_language::InstructionPoly& /*next_instruction*/,
-                                            const std::shared_ptr<const tesseract::environment::Environment>& env,
-                                            const tesseract::common::ManipulatorInfo& global_manip_info) const
+std::vector<tesseract::command_language::MoveInstructionPoly> SimplePlannerLVSAssignMoveProfile::generate(
+    const tesseract::command_language::MoveInstructionPoly& /*prev_instruction*/,
+    const tesseract::command_language::MoveInstructionPoly& prev_seed,
+    const tesseract::command_language::MoveInstructionPoly& base_instruction,
+    const tesseract::command_language::InstructionPoly& /*next_instruction*/,
+    const std::shared_ptr<const tesseract::environment::Environment>& env,
+    const tesseract::common::ManipulatorInfo& global_manip_info) const
 {
-  KinematicGroupInstructionInfo prev(prev_instruction, *env, global_manip_info);
+  KinematicGroupInstructionInfo prev(prev_seed, *env, global_manip_info);
   KinematicGroupInstructionInfo base(base_instruction, *env, global_manip_info);
 
   Eigen::VectorXd j1;
@@ -124,7 +124,8 @@ SimplePlannerLVSAssignMoveProfile::generate(const tesseract::command_language::M
         j1 = getClosestJointSolution(prev, base.extractJointPosition());
       }
     }
-    tesseract::common::enforceLimits<double>(j1, prev.manip->getLimits().joint_limits);
+    if (j1.size() != 0)
+      tesseract::common::enforceLimits<double>(j1, prev.manip->getLimits().joint_limits);
   }
 
   Eigen::VectorXd j2;
@@ -150,7 +151,7 @@ SimplePlannerLVSAssignMoveProfile::generate(const tesseract::command_language::M
         const auto& prev_cwp = prev.instruction.getWaypoint().as<tesseract::command_language::CartesianWaypointPoly>();
         if (prev_cwp.hasSeed())
         {
-          // Use joint position of cartesian prev_instruction as seed
+          // Use joint position of the previous cartesian waypoint as seed
           j2 = getClosestJointSolution(base, prev_cwp.getSeed().position);
         }
         else
@@ -161,12 +162,24 @@ SimplePlannerLVSAssignMoveProfile::generate(const tesseract::command_language::M
       }
       else
       {
-        // Use prev_instruction as seed
+        // Use the previous waypoint as seed
         j2 = getClosestJointSolution(base, prev.extractJointPosition());
       }
     }
+    if (j2.size() != 0)
+      tesseract::common::enforceLimits<double>(j2, base.manip->getLimits().joint_limits);
+  }
+
+  // An unreachable waypoint has no IK solution: substitute the other end, else the current state
+  if (j1.size() == 0 && j2.size() == 0)
+  {
+    j2 = env->getCurrentJointValues(base.manip->getJointIds());
     tesseract::common::enforceLimits<double>(j2, base.manip->getLimits().joint_limits);
   }
+  if (j1.size() == 0)
+    j1 = j2;
+  else if (j2.size() == 0)
+    j2 = j1;
 
   double trans_dist = (p2_world.translation() - p1_world.translation()).norm();
   double rot_dist = Eigen::Quaterniond(p1_world.linear()).angularDistance(Eigen::Quaterniond(p2_world.linear()));
