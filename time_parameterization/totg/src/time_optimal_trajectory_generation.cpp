@@ -38,7 +38,10 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <iterator>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
@@ -50,6 +53,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/time_parameterization/totg/time_optimal_trajectory_generation.h>
 #include <tesseract/time_parameterization/totg/time_optimal_trajectory_generation_profiles.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
+#include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/poly/state_waypoint_poly.h>
 #include <tesseract/common/kinematic_limits.h>
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/profile_dictionary.h>
@@ -96,20 +101,102 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
   // Set scaling factors
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_velocity_scaling_factor > 0.0) && (ci_profile->max_velocity_scaling_factor <= 1.0)))
-    throw std::runtime_error("IterativeSplineParameterization, velocity scale factor must be greater than zero!");
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, velocity scale factor must be in (0, 1]!");
 
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_acceleration_scaling_factor > 0.0) && (ci_profile->max_acceleration_scaling_factor <= 1.0)))
-    throw std::runtime_error("IterativeSplineParameterization, velocity scale factor must be greater than zero!");
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, acceleration scale factor must be in (0, 1]!");
 
-  // Validate limits
-  if (velocity_limits.rows() != acceleration_limits.rows())
+  // Without a positive tolerance the core leaves corners unblended, which no finite acceleration can follow
+  if (!(ci_profile->path_tolerance > 0.0))
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, path tolerance must be greater than zero!");
+
+  // With NaN or infinity every waypoint would repeat the start; below zero not even an exact duplicate would
+  if (!std::isfinite(ci_profile->min_angle_change) || ci_profile->min_angle_change < 0.0)
+    throw std::runtime_error("TimeOptimalTrajectoryGeneration, min angle change must be finite and not negative!");
+
+  // The core takes one symmetric limit per joint, so each joint gets the tighter of its two sides, scaled
+  const Eigen::Index num_joints = jg->numJoints();
+  const auto tighter_side = [num_joints](const Eigen::MatrixX2d& limits, const std::string& kind, double scale) {
+    const std::string error = "TimeOptimalTrajectoryGeneration, " + kind + " limits must ";
+    if (limits.rows() != num_joints)
+      throw std::runtime_error(error + "have one row per joint!");
+
+    // Written as a negation so a NaN limit fails too
+    if (!((limits.col(0).array() <= 0.0).all() && (limits.col(1).array() >= 0.0).all()))
+      throw std::runtime_error(error + "have lower <= 0 <= upper!");
+
+    // The core compares curves derived from the limits, which an infinite limit leaves to rounding and NaN
+    if (!limits.allFinite())
+      throw std::runtime_error(error + "be finite!");
+
+    return Eigen::VectorXd((-limits.col(0)).cwiseMin(limits.col(1)) * scale);
+  };
+  const Eigen::VectorXd max_velocity =
+      tighter_side(velocity_limits, "velocity", ci_profile->max_velocity_scaling_factor);
+  const Eigen::VectorXd max_acceleration =
+      tighter_side(acceleration_limits, "acceleration", ci_profile->max_acceleration_scaling_factor);
+
+  // The limits and the loops below index every waypoint by the group's joints
+  const std::vector<tesseract::common::JointId>& group_joint_ids = jg->getJointIds();
+  const Eigen::VectorXd& first_position = flattened.front()
+                                              .get()
+                                              .as<tesseract::command_language::MoveInstructionPoly>()
+                                              .getWaypoint()
+                                              .as<tesseract::command_language::StateWaypointPoly>()
+                                              .getPosition();
+  Eigen::Array<bool, Eigen::Dynamic, 1> moving = Eigen::Array<bool, Eigen::Dynamic, 1>::Constant(num_joints, false);
+  for (std::size_t i = 0; i < flattened.size(); ++i)
   {
-    TESSERACT_LOG_ERROR("Invalid velocity or acceleration specified. They should be the same length");
+    const auto& swp = flattened[i]
+                          .get()
+                          .as<tesseract::command_language::MoveInstructionPoly>()
+                          .getWaypoint()
+                          .as<tesseract::command_language::StateWaypointPoly>();
+    if (swp.getPosition().size() != num_joints)
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} has {} positions for a group of {} joints.",
+                          i,
+                          swp.getPosition().size(),
+                          num_joints);
+      return false;
+    }
+
+    if (!swp.getPosition().allFinite())
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} has a position that is not finite.", i);
+      return false;
+    }
+
+    // Waypoints without joint ids are taken to be in the group's order
+    if (!swp.getJointIds().empty() && swp.getJointIds() != group_joint_ids)
+    {
+      TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, waypoint {} joint ids differ from group '{}' in name or "
+                          "order.",
+                          i,
+                          manip_info.manipulator);
+      return false;
+    }
+
+    // Exact, since any motion at all reaches the core's tangent
+    moving = moving || (swp.getPosition().array() != first_position.array());
+  }
+
+  // A zero limit locks its joint, which is harmless on a joint the program never moves. On one that it moves at all the
+  // core divides by the joint's tangent component and stalls or never terminates, so the program cannot be timed
+  for (Eigen::Index j = 0; j < num_joints; ++j)
+  {
+    if (!moving[j] || (max_velocity[j] > 0.0 && max_acceleration[j] > 0.0))
+      continue;
+
+    TESSERACT_LOG_ERROR("TimeOptimalTrajectoryGeneration, the program moves joint '{}', whose tighter {} limit is "
+                        "zero.",
+                        group_joint_ids[static_cast<std::size_t>(j)].name(),
+                        !(max_velocity[j] > 0.0) ? "velocity" : "acceleration");
+    return false;
   }
 
   InstructionsTrajectory trajectory(flattened);
-  const Eigen::Index num_joints = jg->numJoints();
   auto num_points = static_cast<std::size_t>(trajectory.size());
 
   // This lib does not actually work properly when angles wrap around, so we need to unwind the path first
@@ -165,12 +252,10 @@ bool TimeOptimalTrajectoryGeneration::compute(tesseract::command_language::Compo
     dummy += 1.0;
   }
 
-  Eigen::VectorXd max_velocity_dummy_appended(velocity_limits.rows() + 1);
-  max_velocity_dummy_appended << (velocity_limits.col(1) * ci_profile->max_velocity_scaling_factor),
-      std::numeric_limits<double>::max();
-  Eigen::VectorXd max_acceleration_dummy_appended(acceleration_limits.rows() + 1);
-  max_acceleration_dummy_appended << (acceleration_limits.col(1) * ci_profile->max_acceleration_scaling_factor),
-      std::numeric_limits<double>::max();
+  Eigen::VectorXd max_velocity_dummy_appended(num_joints + 1);
+  max_velocity_dummy_appended << max_velocity, std::numeric_limits<double>::max();
+  Eigen::VectorXd max_acceleration_dummy_appended(num_joints + 1);
+  max_acceleration_dummy_appended << max_acceleration, std::numeric_limits<double>::max();
 
   // Now actually call the algorithm
   totg::Path path(new_points, ci_profile->path_tolerance);
@@ -190,7 +275,7 @@ class LinearPathSegment : public PathSegment
 {
 public:
   LinearPathSegment(const Eigen::VectorXd& start, const Eigen::VectorXd& end)
-    : PathSegment((end - start).norm()), end_(end), start_(start)
+    : PathSegment((end - start).norm()), end_(end), start_(start), tangent_((end_ - start_) / length_)
   {
   }
 
@@ -201,9 +286,9 @@ public:
     return (1.0 - s) * start_ + s * end_;
   }
 
-  Eigen::VectorXd getTangent(double /* s */) const override { return (end_ - start_) / length_; }
+  void getTangent(double /* s */, Eigen::VectorXd& tangent) const override { tangent = tangent_; }
 
-  Eigen::VectorXd getCurvature(double /* s */) const override { return Eigen::VectorXd::Zero(start_.size()); }
+  void getCurvature(double /* s */, Eigen::VectorXd& curvature) const override { curvature.setZero(start_.size()); }
 
   std::list<double> getSwitchingPoints() const override { return {}; }
 
@@ -212,6 +297,7 @@ public:
 private:
   Eigen::VectorXd end_;
   Eigen::VectorXd start_;
+  Eigen::VectorXd tangent_;
 };
 
 class CircularPathSegment : public PathSegment
@@ -278,16 +364,25 @@ public:
     return center + radius * (x * cos(angle) + y * sin(angle));
   }
 
-  Eigen::VectorXd getTangent(double s) const override
+  void getTangent(double s, Eigen::VectorXd& tangent) const override
   {
     const double angle = s / radius;
-    return -x * sin(angle) + y * cos(angle);
+    tangent = -x * sin(angle) + y * cos(angle);
   }
 
-  Eigen::VectorXd getCurvature(double s) const override
+  void getCurvature(double s, Eigen::VectorXd& curvature) const override
   {
     const double angle = s / radius;
-    return (-1.0 / radius) * (x * cos(angle) + y * sin(angle));
+    curvature = (-1.0 / radius) * (x * cos(angle) + y * sin(angle));
+  }
+
+  void getTangentAndCurvature(double s, Eigen::VectorXd& tangent, Eigen::VectorXd& curvature) const override
+  {
+    const double angle = s / radius;
+    const double sin_angle = sin(angle);
+    const double cos_angle = cos(angle);
+    tangent = -x * sin_angle + y * cos_angle;
+    curvature = (-1.0 / radius) * (x * cos_angle + y * sin_angle);
   }
 
   std::list<double> getSwitchingPoints() const override
@@ -323,7 +418,21 @@ private:
 Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
 {
   if (path.size() < 2)
-    return;
+    throw std::invalid_argument("A TOTG path needs at least two waypoints, got " + std::to_string(path.size()));
+  // Every segment subtracts whole waypoints, so each needs the first one's size. A waypoint that is not finite gives a
+  // path length that is not finite, whose end the integration never reaches
+  const Eigen::Index size = path.front().size();
+  std::size_t index{ 0 };
+  for (const Eigen::VectorXd& waypoint : path)
+  {
+    if (waypoint.size() != size)
+      throw std::invalid_argument("A TOTG path needs waypoints of one size, waypoint " + std::to_string(index) +
+                                  " has size " + std::to_string(waypoint.size()) + ", waypoint 0 has size " +
+                                  std::to_string(size));
+    if (!waypoint.allFinite())
+      throw std::invalid_argument("A TOTG path needs finite waypoints, waypoint " + std::to_string(index) + " is not");
+    ++index;
+  }
   auto path_iterator1 = path.begin();
   auto path_iterator2 = path_iterator1;
   ++path_iterator2;
@@ -332,6 +441,16 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
   mapping_.reserve(path.size());
   mapping_.push_back(0);
   double l{ 0 };
+  // No zero-length segment has a direction, so none is stored. A line that no blend follows is kept at any positive
+  // length, so a goal a hair away is still reached; one that a blend follows only when longer than 1e-6
+  const auto add_segment = [this, &l](std::unique_ptr<PathSegment> segment) {
+    const double length = segment->getLength();
+    if (length != 0.0)
+    {
+      l += length;
+      path_segments_.push_back(std::move(segment));
+    }
+  };
   while (path_iterator2 != path.end())
   {
     path_iterator3 = path_iterator2;
@@ -344,20 +463,21 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
                                                                  max_deviation);
       Eigen::VectorXd end_config = blend_segment->getConfig(0.0);
       if ((end_config - start_config).norm() > 0.000001)
-      {
-        path_segments_.push_back(std::make_unique<LinearPathSegment>(start_config, end_config));
-        l += path_segments_.back()->getLength();
-      }
-      start_config = blend_segment->getConfig(blend_segment->getLength());
+        add_segment(std::make_unique<LinearPathSegment>(start_config, end_config));
+      const double blend_length = blend_segment->getLength();
+      start_config = blend_segment->getConfig(blend_length);
+      // A blend whose arithmetic overflows can have a finite length and ends that are not finite. Every other segment
+      // end is a waypoint or a blend end
+      if (!end_config.allFinite() || !start_config.allFinite())
+        throw std::invalid_argument("A TOTG path needs blends with finite ends, the blend at waypoint " +
+                                    std::to_string(mapping_.size()) + " has an end that is not");
 
-      mapping_.push_back(l + (blend_segment->getLength() / 2.0));
-      l += blend_segment->getLength();
-      path_segments_.push_back(std::move(blend_segment));
+      mapping_.push_back(l + (blend_length / 2.0));
+      add_segment(std::move(blend_segment));
     }
     else
     {
-      path_segments_.push_back(std::make_unique<LinearPathSegment>(start_config, *path_iterator2));
-      l += path_segments_.back()->getLength();
+      add_segment(std::make_unique<LinearPathSegment>(start_config, *path_iterator2));
       mapping_.push_back(l);
       start_config = *path_iterator2;
     }
@@ -365,6 +485,11 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
     ++path_iterator2;
   }
   assert(mapping_.size() == path.size());
+  if (path_segments_.empty())
+    throw std::invalid_argument("A TOTG path needs waypoints that do not all coincide");
+  // Finite waypoints far enough apart still overflow a line's length, and finite lengths their sum
+  if (!std::isfinite(l))
+    throw std::invalid_argument("A TOTG path needs a finite length, got " + std::to_string(l));
 
   // Create list of switching point candidates, calculate total path length and
   // absolute positions of path segments
@@ -382,12 +507,14 @@ Path::Path(const std::list<Eigen::VectorXd>& path, double max_deviation)
     switching_points_.emplace_back(length_, true);
   }
   switching_points_.pop_back();
+  cursor_ = path_segments_.begin();
 }
 
 Path::Path(const Path& path) : length_(path.length_), mapping_(path.mapping_), switching_points_(path.switching_points_)
 {
   for (const std::unique_ptr<PathSegment>& path_segment : path.path_segments_)
     path_segments_.emplace_back(path_segment->clone());
+  cursor_ = path_segments_.begin();
 }
 
 double Path::getLength() const { return length_; }
@@ -396,7 +523,12 @@ const std::vector<double>& Path::getMapping() const { return mapping_; }
 
 PathSegment* Path::getPathSegment(double& s) const
 {
-  auto it = path_segments_.begin();
+  // Find the last segment that starts at or before s, resuming from the last one found. The start positions are running
+  // sums of lengths, so s >= position holds on a prefix of the segments for any s, NaN included, and this finds the
+  // segment a scan from the first one finds
+  auto it = cursor_;
+  while (it != path_segments_.begin() && !(s >= (*it)->position_))
+    --it;
   auto next = it;
   ++next;
   while (next != path_segments_.end() && s >= (*next)->position_)
@@ -404,6 +536,7 @@ PathSegment* Path::getPathSegment(double& s) const
     it = next;
     ++next;
   }
+  cursor_ = it;
   s -= (*it)->position_;
   return (*it).get();
 }
@@ -416,14 +549,34 @@ Eigen::VectorXd Path::getConfig(double s) const
 
 Eigen::VectorXd Path::getTangent(double s) const
 {
-  const PathSegment* path_segment = getPathSegment(s);
-  return path_segment->getTangent(s);
+  Eigen::VectorXd tangent;
+  getTangent(s, tangent);
+  return tangent;
 }
 
 Eigen::VectorXd Path::getCurvature(double s) const
 {
+  Eigen::VectorXd curvature;
+  getCurvature(s, curvature);
+  return curvature;
+}
+
+void Path::getTangent(double s, Eigen::VectorXd& tangent) const
+{
   const PathSegment* path_segment = getPathSegment(s);
-  return path_segment->getCurvature(s);
+  path_segment->getTangent(s, tangent);
+}
+
+void Path::getCurvature(double s, Eigen::VectorXd& curvature) const
+{
+  const PathSegment* path_segment = getPathSegment(s);
+  path_segment->getCurvature(s, curvature);
+}
+
+void Path::getTangentAndCurvature(double s, Eigen::VectorXd& tangent, Eigen::VectorXd& curvature) const
+{
+  const PathSegment* path_segment = getPathSegment(s);
+  path_segment->getTangentAndCurvature(s, tangent, curvature);
 }
 
 double Path::getNextSwitchingPoint(double s, bool& discontinuity) const
@@ -442,7 +595,9 @@ double Path::getNextSwitchingPoint(double s, bool& discontinuity) const
   return it->first;
 }
 
-std::list<std::pair<double, bool>> Path::getSwitchingPoints() const { return switching_points_; }
+const std::list<std::pair<double, bool>>& Path::getSwitchingPoints() const& { return switching_points_; }
+
+std::list<std::pair<double, bool>> Path::getSwitchingPoints() const&& { return switching_points_; }
 
 Trajectory::Trajectory(const Path& path,
                        const Eigen::VectorXd& max_velocity,
@@ -453,9 +608,32 @@ Trajectory::Trajectory(const Path& path,
   , max_acceleration_(max_acceleration)
   , joint_num_(max_velocity.size())
   , time_step_(time_step)
-  , cached_time_(std::numeric_limits<double>::max())
 {
   trajectory_.emplace_back(0.0, 0.0);
+
+  // A non-positive step never advances the integration
+  if (!(time_step_ > 0.0))
+  {
+    valid_ = false;
+    TESSERACT_LOG_ERROR("Trajectory time step must be greater than zero, got {}", time_step_);
+    return;
+  }
+
+  // The limits are read for every dimension of the path, which has a segment
+  const Eigen::Index dimension = path_.getConfig(0.0).size();
+  if (max_velocity_.size() != dimension || max_acceleration_.size() != dimension)
+  {
+    valid_ = false;
+    TESSERACT_LOG_ERROR("Trajectory needs one velocity and one acceleration limit per path dimension ({}), got {} "
+                        "and {}",
+                        dimension,
+                        max_velocity_.size(),
+                        max_acceleration_.size());
+    return;
+  }
+  acceleration_over_tangent_.resize(dimension);
+  curvature_over_tangent_.resize(dimension);
+
   double after_acceleration = getMinMaxPathAcceleration(0.0, 0.0, true);
   while (valid_ && !integrateForward(trajectory_, after_acceleration) && valid_)
   {
@@ -487,6 +665,13 @@ Trajectory::Trajectory(const Path& path,
           previous->time_ + (it->path_pos_ - previous->path_pos_) / ((it->path_vel_ + previous->path_vel_) / 2.0);
       previous = it;
       ++it;
+    }
+
+    // A stretch of zero path velocity, such as a zero velocity limit on a moving joint gives, is timed as infinite
+    if (!std::isfinite(trajectory_.back().time_))
+    {
+      valid_ = false;
+      TESSERACT_LOG_ERROR("Trajectory duration is not finite, a moving joint likely has a zero velocity limit");
     }
   }
 }
@@ -654,7 +839,7 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
   double path_pos = trajectory.back().path_pos_;
   double path_vel = trajectory.back().path_vel_;
 
-  std::list<std::pair<double, bool>> switching_points = path_.getSwitchingPoints();
+  const std::list<std::pair<double, bool>>& switching_points = path_.getSwitchingPoints();
   auto next_discontinuity = switching_points.begin();
 
   while (true)
@@ -706,6 +891,15 @@ bool Trajectory::integrateForward(std::list<TrajectoryStep>& trajectory, double 
 
     trajectory.emplace_back(path_pos, path_vel);
     acceleration = getMinMaxPathAcceleration(path_pos, path_vel, true);
+
+    // At rest with no acceleration the position never changes and nothing else ends the loop
+    if (path_vel == 0 && acceleration == 0)
+    {
+      valid_ = false;
+      TESSERACT_LOG_ERROR("Error while integrating forward: zero path velocity and acceleration, a moving joint "
+                          "likely has a zero acceleration limit");
+      return true;
+    }
 
     if (path_vel > getAccelerationMaxPathVelocity(path_pos) || path_vel > getVelocityMaxPathVelocity(path_pos))
     {
@@ -845,13 +1039,15 @@ void Trajectory::integrateBackward(std::list<TrajectoryStep>& start_trajectory,
 
 double Trajectory::getMinMaxPathAcceleration(double path_position, double path_velocity, bool max)
 {
-  Eigen::VectorXd config_deriv = path_.getTangent(path_position);
-  Eigen::VectorXd config_deriv2 = path_.getCurvature(path_position);
+  readPath(path_position, true);
+  const Eigen::VectorXd& config_deriv = tangent_buffer_;
+  const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
   double factor = max ? 1.0 : -1.0;
   double max_path_acceleration = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
-    if (!tesseract::common::almostEqualRelativeAndAbs(config_deriv[i], 0.0, std::numeric_limits<double>::epsilon()))
+    // !almostEqualRelativeAndAbs(c, 0.0, eps) for the finite c a tangent has
+    if (std::abs(config_deriv[i]) > std::numeric_limits<double>::epsilon())
     {
       max_path_acceleration =
           std::min(max_path_acceleration,
@@ -869,39 +1065,43 @@ double Trajectory::getMinMaxPhaseSlope(double path_position, double path_velocit
 
 double Trajectory::getAccelerationMaxPathVelocity(double path_pos) const
 {
-  double max_path_velocity = std::numeric_limits<double>::infinity();
-  const Eigen::VectorXd config_deriv = path_.getTangent(path_pos);
-  const Eigen::VectorXd config_deriv2 = path_.getCurvature(path_pos);
+  readPath(path_pos, true);
+  const Eigen::VectorXd& config_deriv = tangent_buffer_;
+  const Eigen::VectorXd& config_deriv2 = curvature_buffer_;
+  // The square root is monotonic, so the least bound is the root of the least radicand. std::min keeps its first
+  // argument, so a NaN radicand is skipped
+  double min_radicand = std::numeric_limits<double>::infinity();
+  Eigen::Index moving{ 0 };
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
     if (config_deriv[i] != 0.0)
     {
-      for (unsigned int j = i + 1; j < joint_num_; ++j)
-      {
-        if (config_deriv[j] != 0.0)
-        {
-          double a_ij = (config_deriv2[i] / config_deriv[i]) - (config_deriv2[j] / config_deriv[j]);
-          if (a_ij != 0.0)
-          {
-            max_path_velocity = std::min(max_path_velocity,
-                                         sqrt((max_acceleration_[i] / std::abs(config_deriv[i]) +
-                                               max_acceleration_[j] / std::abs(config_deriv[j])) /
-                                              std::abs(a_ij)));
-          }
-        }
-      }
+      acceleration_over_tangent_[moving] = max_acceleration_[i] / std::abs(config_deriv[i]);
+      curvature_over_tangent_[moving] = config_deriv2[i] / config_deriv[i];
+      ++moving;
     }
     else if (config_deriv2[i] != 0.0)
     {
-      max_path_velocity = std::min(max_path_velocity, sqrt(max_acceleration_[i] / std::abs(config_deriv2[i])));
+      min_radicand = std::min(min_radicand, max_acceleration_[i] / std::abs(config_deriv2[i]));
     }
   }
-  return max_path_velocity;
+  for (Eigen::Index i = 0; i < moving; ++i)
+  {
+    for (Eigen::Index j = i + 1; j < moving; ++j)
+    {
+      const double a_ij = curvature_over_tangent_[i] - curvature_over_tangent_[j];
+      if (a_ij != 0.0)
+        min_radicand =
+            std::min(min_radicand, (acceleration_over_tangent_[i] + acceleration_over_tangent_[j]) / std::abs(a_ij));
+    }
+  }
+  return sqrt(min_radicand);
 }
 
 double Trajectory::getVelocityMaxPathVelocity(double path_pos) const
 {
-  const Eigen::VectorXd tangent = path_.getTangent(path_pos);
+  readPath(path_pos, false);
+  const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   for (unsigned int i = 0; i < joint_num_; ++i)
   {
@@ -918,7 +1118,8 @@ double Trajectory::getAccelerationMaxPathVelocityDeriv(double path_pos)
 
 double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
 {
-  const Eigen::VectorXd tangent = path_.getTangent(path_pos);
+  readPath(path_pos, true);
+  const Eigen::VectorXd& tangent = tangent_buffer_;
   double max_path_velocity = std::numeric_limits<double>::max();
   unsigned int active_constraint{ 0 };
   for (unsigned int i = 0; i < joint_num_; ++i)
@@ -930,8 +1131,24 @@ double Trajectory::getVelocityMaxPathVelocityDeriv(double path_pos)
       active_constraint = i;
     }
   }
-  return -(max_velocity_[active_constraint] * path_.getCurvature(path_pos)[active_constraint]) /
+  return -(max_velocity_[active_constraint] * curvature_buffer_[active_constraint]) /
          (tangent[active_constraint] * std::abs(tangent[active_constraint]));
+}
+
+void Trajectory::readPath(double path_pos, bool curvature) const
+{
+  // The same bits, not only an equal value, so that a reuse gives exactly what a new read would: -0.0 equals 0.0
+  const bool same_pos = path_pos == read_path_pos_ && std::signbit(path_pos) == std::signbit(read_path_pos_);
+  if (same_pos && (read_curvature_ || !curvature))
+    return;
+  if (same_pos)
+    path_.getCurvature(path_pos, curvature_buffer_);
+  else if (curvature)
+    path_.getTangentAndCurvature(path_pos, tangent_buffer_, curvature_buffer_);
+  else
+    path_.getTangent(path_pos, tangent_buffer_);
+  read_path_pos_ = path_pos;
+  read_curvature_ = curvature;
 }
 
 bool Trajectory::isValid() const { return valid_; }
@@ -990,16 +1207,19 @@ std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectoryS
     return last;
   }
 
-  if (time < cached_time_)
+  // Restart unless time went forward; written as a negation so a NaN time restarts too, and so does any time after one
+  // Any time from 0 on is past the first step, so starting after it changes nothing there, and a time before 0 or a NaN
+  // gets the first interval rather than none
+  if (!(time >= lookup_.time))
   {
-    cached_trajectory_segment_ = trajectory_.begin();
+    lookup_.time_segment = std::next(trajectory_.begin());
   }
-  while (time >= cached_trajectory_segment_->time_)
+  while (time >= lookup_.time_segment->time_)
   {
-    ++cached_trajectory_segment_;
+    ++lookup_.time_segment;
   }
-  cached_time_ = time;
-  return cached_trajectory_segment_;
+  lookup_.time = time;
+  return lookup_.time_segment;
 }
 
 std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectorySegmentFromDist(double pos) const
@@ -1012,12 +1232,19 @@ std::list<Trajectory::TrajectoryStep>::const_iterator Trajectory::getTrajectoryS
   }
 
   if (pos < 0)
-    return trajectory_.begin();
+    return std::next(trajectory_.begin());
 
-  for (auto it = trajectory_.begin(); it != trajectory_.end(); ++it)
+  // Find the first step past pos, resuming from the last one found unless pos went back. No step before that one is
+  // past the last pos, so a scan from the first step reaches it too, however the steps are ordered
+  auto it = (pos >= lookup_.path_pos) ? lookup_.path_pos_segment : trajectory_.begin();
+  for (; it != trajectory_.end(); ++it)
   {
     if (pos < it->path_pos_)
+    {
+      lookup_.path_pos = pos;
+      lookup_.path_pos_segment = it;
       return it;
+    }
   }
 
   throw std::runtime_error("Failed to find trajectory segment, this should not happen");
@@ -1073,13 +1300,20 @@ Eigen::VectorXd Trajectory::getPosition(const PathData& data) const { return pat
 
 Eigen::VectorXd Trajectory::getVelocity(const PathData& data) const
 {
-  return path_.getTangent(data.path_pos) * data.path_vel;
+  Eigen::VectorXd velocity;
+  path_.getTangent(data.path_pos, velocity);
+  velocity *= data.path_vel;
+  return velocity;
 }
 
 Eigen::VectorXd Trajectory::getAcceleration(const PathData& data) const
 {
-  Eigen::VectorXd path_acc =
-      (path_.getTangent(data.path_pos) * data.path_vel - path_.getTangent(data.prev_path_pos) * data.prev_path_vel);
+  Eigen::VectorXd path_acc;
+  path_.getTangent(data.path_pos, path_acc);
+  path_acc *= data.path_vel;
+  Eigen::VectorXd prev_tangent;
+  path_.getTangent(data.prev_path_pos, prev_tangent);
+  path_acc -= prev_tangent * data.prev_path_vel;
   double time_step = data.time - data.prev_time;
   if (time_step > 0.0)
     path_acc /= time_step;
