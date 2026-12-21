@@ -81,6 +81,15 @@ public:
   /** @brief The collision check configuration */
   tesseract::collision::CollisionCheckConfig collision_check_config;
 
+  /**
+   * @brief Reporting distance (m) of the state collision validator's clearance(); 0 (default) means not computed
+   * @details Must be finite and >= 0 (checked at YAML load and in createCollisionStateValidator). A value > 0
+   * requires collision_check_config.type DISCRETE or LVS_DISCRETE, the types for which this profile builds a
+   * StateCollisionValidator; createCollisionStateValidator throws ClearanceCollisionTypeError otherwise.
+   * See StateCollisionValidator for what clearance() reports and which checker OMPL asks for it.
+   */
+  double clearance_distance{ 0.0 };
+
   std::unique_ptr<OMPLSolverConfig> createSolverConfig() const override;
 
   OMPLStateExtractor createStateExtractor(const tesseract::kinematics::JointGroup& manip) const override;
@@ -147,7 +156,10 @@ protected:
    * @param env The environment
    * @param manip The manipulator
    * @param state_extractor The state extractor
-   * @return OMPL state collision validator
+   * @return A StateCollisionValidator with clearance_distance for DISCRETE and LVS_DISCRETE, otherwise nullptr
+   * @throws ClearanceDistanceOutOfRangeError if clearance_distance is negative or not finite (for every type)
+   * @throws ClearanceCollisionTypeError if clearance_distance is non-zero and the collision check type is not DISCRETE
+   * or LVS_DISCRETE, since then no validator would compute clearance
    */
   virtual std::unique_ptr<ompl::base::StateValidityChecker>
   createCollisionStateValidator(const ompl::geometric::SimpleSetup& simple_setup,
