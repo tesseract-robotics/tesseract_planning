@@ -1,6 +1,7 @@
 find_package(tesseract REQUIRED COMPONENTS kinematics_kdl)
-add_library(time_parameterization_kdl src/constant_tcp_speed_parameterization.cpp
-                                      src/constant_tcp_speed_parameterization_profiles.cpp)
+add_library(
+  time_parameterization_kdl src/constant_tcp_speed_parameterization.cpp
+                            src/constant_tcp_speed_parameterization_profiles.cpp src/relative_tcp_kinematics.cpp)
 add_library(tesseract::time_parameterization_kdl ALIAS time_parameterization_kdl)
 if(NOT WIN32 AND NOT APPLE)
   # Compile the cereal polymorphic-type registration. On Windows and macOS it is registered in the header instead.

@@ -20,6 +20,7 @@
  */
 #include <tesseract/time_parameterization/kdl/constant_tcp_speed_parameterization.h>
 #include <tesseract/time_parameterization/kdl/constant_tcp_speed_parameterization_profiles.h>
+#include <tesseract/time_parameterization/kdl/relative_tcp_kinematics.h>
 #include <tesseract/time_parameterization/instructions_trajectory.h>
 
 // Tesseract SDK
@@ -27,18 +28,14 @@
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/kinematics/joint_group.h>
-#include <tesseract/kinematics/utils.h>
 #include <tesseract/kinematics/kdl/kdl_utils.h>
 #include <tesseract/environment/environment.h>
 #include <tesseract/command_language/composite_instruction.h>
 
 // KDL SDK
-#include <kdl/chainjnttojacdotsolver.hpp>
 #include <kdl/path_line.hpp>
 #include <kdl/path_composite.hpp>
 #include <kdl/rotational_interpolation_sa.hpp>
-#include <kdl/trajectory_segment.hpp>
-#include <kdl/trajectory_composite.hpp>
 #include <kdl/velocityprofile_trap.hpp>
 #include <kdl/velocityprofile_traphalf.hpp>
 #include <kdl/utilities/error.h>
@@ -50,70 +47,61 @@
 #include <algorithm>
 #include <limits>
 
-Eigen::VectorXd fromKDL(const KDL::Twist& k)
-{
-  Eigen::VectorXd out(6);
-  for (int i = 0; i < 6; ++i)
-    out[i] = k[i];
-  return out;
-}
-
 namespace tesseract::time_parameterization
 {
-Eigen::VectorXd computeJointVelocity(const Eigen::MatrixXd& jac, const KDL::Twist& x_dot, const Eigen::VectorXd& q)
+namespace
 {
-  const Eigen::Index dof = q.size();
-  Eigen::VectorXd q_dot(dof);
-  // if (dof == 6)
-  // {
-  //   q_dot = jac.colPivHouseholderQr().solve(fromKDL(x_dot));
-  // }
-  // else
-  // {
-  if (!tesseract::kinematics::solvePInv(jac, fromKDL(x_dot), q_dot))
-    throw std::runtime_error("Failed to solve pseudo-inverse for joint velocity calculation");
-  // }
+/** @brief Joint step below which a segment repeats its waypoint [rad, m]: far below any controller resolution */
+constexpr double MIN_JOINT_STEP = 1e-9;
 
-  return q_dot;
-}
+/** @brief Path length below which the TCP does not move [m]: the rounding of forward kinematics at a few meters reach
+ */
+constexpr double MIN_SEGMENT_LENGTH = 1e-12;
 
-Eigen::VectorXd computeJointAcceleration(KDL::ChainJntToJacDotSolver& solver,
-                                         const Eigen::MatrixXd& jac,
-                                         const KDL::Twist& x_dot_dot,
-                                         const Eigen::VectorXd& q,
-                                         const Eigen::VectorXd& q_dot)
+/** @brief The joints move over a segment while the TCP does not, so there is no TCP path length to time it with */
+class StationaryTCPSegmentError : public std::runtime_error
 {
-  // Compute the derivative of the Jacobian
-  KDL::JntArrayVel jnt_array;
-  jnt_array.q.data = q;
-  jnt_array.qdot.data = q_dot;
-  KDL::Twist jac_dot_q_dot;
+public:
+  using std::runtime_error::runtime_error;
+};
+
+/**
+ * @brief Derivative dq/ds of the piecewise linear joint path with respect to the TCP path length, per segment
+ * @details A segment that repeats its waypoint takes the derivative of the segment before it, or of the first moving
+ * segment if there is none before it. All derivatives are zero if no segment moves.
+ * @param trajectory The joint waypoints
+ * @param lengths The TCP path length of each segment, where segment i joins waypoints i and i + 1
+ * @throws StationaryTCPSegmentError If the joints move over a segment and the TCP does not
+ */
+std::vector<Eigen::VectorXd> computeJointPathDerivatives(const InstructionsTrajectory& trajectory,
+                                                         const std::vector<double>& lengths)
+{
+  std::vector<Eigen::VectorXd> derivatives(lengths.size(), Eigen::VectorXd::Zero(trajectory.dof()));
+  bool has_moved = false;
+  for (std::size_t i = 0; i < lengths.size(); ++i)
   {
-    int error = solver.JntToJacDot(jnt_array, jac_dot_q_dot);
-    if (error != 0)
-      throw std::runtime_error(solver.strError(error));
+    const auto start = static_cast<Eigen::Index>(i);
+    const Eigen::VectorXd step = trajectory.getPosition(start + 1) - trajectory.getPosition(start);
+    if (step.norm() < MIN_JOINT_STEP)
+    {
+      if (has_moved)
+        derivatives[i] = derivatives[i - 1];
+      continue;
+    }
+
+    if (lengths[i] < MIN_SEGMENT_LENGTH)
+      throw StationaryTCPSegmentError("ConstantTCPSpeedParameterization: the joints move between waypoints " +
+                                      std::to_string(i) + " and " + std::to_string(i + 1) +
+                                      " but the TCP does not move relative to the working frame");
+
+    derivatives[i] = step / lengths[i];
+    if (!has_moved)
+      std::fill_n(derivatives.begin(), i, derivatives[i]);
+    has_moved = true;
   }
-
-  // Compute the joint accelerations
-  // d/dt(x_dot) = d/dt(J * q_dot)
-  // x_dot_dot = J_dot * q_dot + J * q_dot_dot
-  // qdotdot = J^(-1) * (x_dot_dot - J_dot_q_dot)
-  Eigen::VectorXd twist = fromKDL(x_dot_dot - jac_dot_q_dot);
-
-  Eigen::Index dof = q.size();
-  Eigen::VectorXd q_dot_dot(dof);
-  // if (dof == 6)
-  // {
-  //   q_dot_dot = jac.colPivHouseholderQr().solve(twist);
-  // }
-  // else
-  // {
-  if (!tesseract::kinematics::solvePInv(jac, twist, q_dot_dot))
-    throw std::runtime_error("Failed to solve pseudo-inverse for acceleration calculation");
-  // }
-
-  return q_dot_dot;
+  return derivatives;
 }
+}  // namespace
 
 /**
  * @brief Returns the time at which path distance s is reached.
@@ -201,13 +189,12 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   const double eqr_acc = max_translational_acc / max_rotational_acc;  // from acceleration ratio
   const double eq_radius = std::min(eqr_vel, eqr_acc);
 
-  // Construct the KDL chain
-  tesseract::kinematics::KDLChainData data;
-  if (!tesseract::kinematics::parseSceneGraph(data, *env.getSceneGraph(), jg->getBaseLinkId(), manip_info.tcp_frame))
-    throw std::runtime_error("Failed to construct KDL chain");
-
-  // Create a Jacobian derivative solver
-  KDL::ChainJntToJacDotSolver solver(data.robot_chain);
+  // The TCP speed is measured relative to the working frame, which the joint group may move as well (e.g. a part on a
+  // positioner). The poses below are all TCP relative to the working frame.
+  // Chain joints outside the joint group, including mimic joints, hold their current environment values, as they do in
+  // the joint group.
+  RelativeTCPKinematics kin =
+      RelativeTCPKinematics::build(env, jg->getJointIds(), manip_info.working_frame, manip_info.tcp_frame, tcp_offset);
 
   try
   {
@@ -215,24 +202,15 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
 
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
     KDL::Path_Composite path;
-    /** @brief Making this thread_local does not help because it is not called enough during planning */
-    tesseract::common::LinkIdTransformMap transforms;
-    Eigen::Isometry3d pose{ Eigen::Isometry3d::Identity() };
+    std::vector<double> lengths;
     for (Eigen::Index i = 1; i < trajectory.size(); ++i)
     {
-      const Eigen::VectorXd& start_joints = trajectory.getPosition(i - 1);
-      const Eigen::VectorXd& end_joints = trajectory.getPosition(i);
-
       // Perform FK to get Cartesian poses
       KDL::Frame start;
-      jg->calcFwdKin(transforms, start_joints);
-      pose = transforms.at(manip_info.tcp_frame) * tcp_offset;
-      tesseract::kinematics::EigenToKDL(pose, start);
+      tesseract::kinematics::EigenToKDL(kin.calcPose(trajectory.getPosition(i - 1)), start);
 
       KDL::Frame end;
-      jg->calcFwdKin(transforms, end_joints);
-      pose = transforms.at(manip_info.tcp_frame) * tcp_offset;
-      tesseract::kinematics::EigenToKDL(pose, end);
+      tesseract::kinematics::EigenToKDL(kin.calcPose(trajectory.getPosition(i)), end);
 
       // Convert to KDL::Path
       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
@@ -241,14 +219,18 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
       KDL::Path* segment = new KDL::Path_Line(start, end, rot_interp, eq_radius);
 
       // Add the segment to the full path
+      lengths.push_back(segment->PathLength());
       path.Add(segment);
     }
+
+    // The joint path as a function of the TCP path length s, which the profile below turns into a function of time
+    const std::vector<Eigen::VectorXd> dq_ds = computeJointPathDerivatives(trajectory, lengths);
 
     // Total "distance" in s-domain (linear + eqradius*rotational)
     double s_total = path.PathLength();
 
-    // A stationary trajectory (a single waypoint, or all waypoints at the same TCP pose) is valid: there is nothing to
-    // time, so parameterize it with zero dynamics like the other time parameterizations do.
+    // A stationary trajectory (a single waypoint, or all waypoints at the same joint positions) is valid: there is
+    // nothing to time, so parameterize it with zero dynamics like the other time parameterizations do.
     if (s_total < std::numeric_limits<double>::epsilon())
     {
       TESSERACT_LOG_DEBUG("ConstantTCPSpeedParameterization: path has zero length, parameterizing with 0.0 dynamics.");
@@ -263,9 +245,6 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     KDL::VelocityProfile_Trap profile(max_translational_vel, max_translational_acc);
     profile.SetProfile(0.0, s_total);
 
-    // Use one Trajectory_Segment for the composite path + profile
-    KDL::Trajectory_Segment traj(&path, &profile, /*aggregate=*/false);
-
     // Get end-distances of each segment
     const auto nseg = static_cast<std::size_t>(path.GetNrOfSegments());
     std::vector<double> s_end(nseg);
@@ -273,7 +252,7 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
       s_end[i] = path.GetLengthToEndOfSegment(static_cast<int>(i));
 
     // The closed-form timing must agree with KDL's own profile, otherwise the timestamps describe a different profile
-    // than traj.Vel(t) / traj.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so
+    // than profile.Vel(t) / profile.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so
     // timeAtDistance() inherently accounts for eqradius.
     assert(std::abs(timeAtDistance(s_total, s_total, max_translational_vel, max_translational_acc) -
                     profile.Duration()) < 1e-6);
@@ -285,7 +264,6 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
       // Compute the joint velocity and acceleration
       const bool is_first = (i == 0);
       const bool is_last = (i == trajectory.size() - 1);
-      const Eigen::VectorXd& joints = trajectory.getPosition(i);
 
       // The last waypoint is pinned to the profile duration to avoid any rounding gap with KDL's internal duration
       const double t =
@@ -295,16 +273,18 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
                    profile.Duration() :
                    timeAtDistance(
                        s_end[static_cast<std::size_t>(i - 1)], s_total, max_translational_vel, max_translational_acc));
-      const KDL::Twist vel = traj.Vel(t);
-      const KDL::Twist acc = traj.Acc(t);
-      const Eigen::MatrixXd jac = jg->calcJacobian(joints, manip_info.tcp_frame, tcp_offset.translation());
-      Eigen::VectorXd joint_vel = computeJointVelocity(jac, vel, joints);
+
+      // Both follow the joint path, q_dot = dq/ds * s_dot and q_dot_dot = dq/ds * s_dot_dot, because dq/ds is constant
+      // along a segment. Solving J * q_dot = x_dot instead leaves the joint path: for a redundant group it returns the
+      // minimum-norm solution, which moves joints the path holds still. A waypoint takes the segment that ends at it.
+      const Eigen::VectorXd& derivative = dq_ds[is_first ? 0 : static_cast<std::size_t>(i - 1)];
+      Eigen::VectorXd joint_vel = derivative * profile.Vel(t);
 
       // The trajectory is rest-to-rest by construction. Guard against numerical residue at the end points.
       if (is_first || is_last)
         joint_vel.setZero();
 
-      const Eigen::VectorXd joint_acc = computeJointAcceleration(solver, jac, acc, joints, joint_vel);
+      const Eigen::VectorXd joint_acc = derivative * profile.Acc(t);
 
       // Update the trajectory container
       trajectory.setData(i, joint_vel, joint_acc, t);
