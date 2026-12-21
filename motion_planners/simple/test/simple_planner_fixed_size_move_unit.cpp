@@ -31,6 +31,7 @@
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/utils.h>
 
 using namespace tesseract::motion_planners;
 using namespace tesseract::command_language;
@@ -429,6 +430,29 @@ TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit, CartToCart_Interp
   auto manip = env_->getJointGroup(manip_info_.manipulator);
   Eigen::Isometry3d final_pose = manip->calcFwdKin(last_position).at(manip_info_.tcp_frame);
   EXPECT_TRUE(wp2.getTransform().isApprox(final_pose, 1e-3));
+}
+
+/** @brief Of two seedless Cartesian waypoints only the target has an IK solution: every state is that solution */
+TEST_F(TesseractPlanningSimplePlannerFixedSizeMoveProfileUnit,
+       CartCart_UnreachableStart_AssignsTargetSolution)  // NOLINT
+{
+  const MoveInstruction instr1 = unreachableMove();
+
+  auto manip = env_->getJointGroup(manip_info_.manipulator);
+  const Eigen::VectorXd& q = far_position_;
+  CartesianWaypoint wp2{ manip->calcFwdKin(q).at(manip_info_.tcp_frame) };
+  MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  SimplePlannerFixedSizeMoveProfile profile(10, 10);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 10);
+  for (const auto& mi : move_instructions)
+  {
+    const Eigen::Isometry3d pose = manip->calcFwdKin(getJointPosition(mi.getWaypoint())).at(manip_info_.tcp_frame);
+    EXPECT_TRUE(wp2.getTransform().isApprox(pose, 1e-3));
+  }
 }
 
 /**

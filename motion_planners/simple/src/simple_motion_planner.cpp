@@ -364,8 +364,9 @@ SimpleMotionPlanner::processCompositeInstruction(tesseract::command_language::Mo
             KinematicGroupInstructionInfo info(
                 prev_instruction, *request.env, request.instructions.getManipulatorInfo());
             auto start_seed = getClosestJointSolution(info, start_state.getJointValues(manip->getJointIds()));
-            start_waypoint.as<tesseract::command_language::CartesianWaypointPoly>().setSeed(
-                tesseract::common::JointState(manip->getJointIds(), start_seed));
+            if (start_seed.size() != 0)
+              start_waypoint.as<tesseract::command_language::CartesianWaypointPoly>().setSeed(
+                  tesseract::common::JointState(manip->getJointIds(), start_seed));
           }
         }
         else

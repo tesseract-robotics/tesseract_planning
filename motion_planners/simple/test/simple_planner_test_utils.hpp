@@ -30,6 +30,10 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/environment/environment.h>
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/resource_locator.h>
+#include <tesseract/command_language/cartesian_waypoint.h>
+#include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/utils.h>
 
 using namespace tesseract::environment;
 
@@ -39,6 +43,9 @@ protected:
   Environment::Ptr env_;
   tesseract::common::ManipulatorInfo manip_info_;
   std::vector<tesseract::common::JointId> joint_ids_;
+
+  /** @brief A reachable joint position far from the current state (zeros), so IK seeded there lands elsewhere */
+  const Eigen::VectorXd far_position_ = (Eigen::VectorXd(7) << 0.5, 0.8, -0.6, -1.2, 0.4, 0.9, -0.3).finished();
 
   void SetUp() override
   {
@@ -55,5 +62,22 @@ protected:
     manip_info_.tcp_frame = "tool0";
     manip_info_.working_frame = "base_link";
     joint_ids_ = env_->getJointGroup("manipulator")->getJointIds();
+  }
+
+  /** @brief A seedless freespace move to a Cartesian position out of the robot's reach, so IK has no solution */
+  tesseract::command_language::MoveInstruction unreachableMove(const Eigen::Vector3d& position = { 5, 0, 1 }) const
+  {
+    tesseract::command_language::CartesianWaypoint wp{ Eigen::Isometry3d::Identity() };
+    wp.getTransform().translation() = position;
+    return tesseract::command_language::MoveInstruction(
+        wp, tesseract::command_language::MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+  }
+
+  /** @brief Expect every generated state, a joint position or a Cartesian seed, to be at a joint position */
+  static void expectAllStatesAt(const std::vector<tesseract::command_language::MoveInstructionPoly>& instructions,
+                                const Eigen::VectorXd& position)
+  {
+    for (const auto& mi : instructions)
+      EXPECT_TRUE(position.isApprox(tesseract::command_language::getJointPosition(mi.getWaypoint()), 1e-5));
   }
 };

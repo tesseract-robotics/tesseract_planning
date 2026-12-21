@@ -31,6 +31,8 @@
 #include <tesseract/command_language/joint_waypoint.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
+#include <tesseract/command_language/utils.h>
+#include <tesseract/common/joint_state.h>
 
 using namespace tesseract::motion_planners;
 using namespace tesseract::command_language;
@@ -858,6 +860,49 @@ TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit,
     EXPECT_TRUE(mi.getWaypoint().isJointWaypoint());
     EXPECT_TRUE(wp2.getPosition().isApprox(mi.getWaypoint().as<JointWaypointPoly>().getPosition(), 1e-5));
   }
+}
+
+/** @brief Of two seedless Cartesian waypoints only the target has an IK solution: max_steps states at that solution */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, CartCart_UnreachableStart_AssignsTargetSolution)  // NOLINT
+{
+  const MoveInstruction instr1 = unreachableMove();
+
+  auto manip = env_->getJointGroup(manip_info_.manipulator);
+  const Eigen::VectorXd& q = far_position_;
+  CartesianWaypoint wp2{ manip->calcFwdKin(q).at(manip_info_.tcp_frame) };
+  MoveInstruction instr2(wp2, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  // The translation alone asks for far more than max_steps
+  SimplePlannerLVSMoveProfile profile(3.14, 0.1, 1.57, 1, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 5);
+  for (const auto& mi : move_instructions)
+  {
+    const Eigen::Isometry3d pose = manip->calcFwdKin(getJointPosition(mi.getWaypoint())).at(manip_info_.tcp_frame);
+    EXPECT_TRUE(wp2.getTransform().isApprox(pose, 1e-3));
+  }
+}
+
+/** @brief Of two Cartesian waypoints only the seeded start has a joint position: max_steps states at that seed */
+TEST_F(TesseractPlanningSimplePlannerLVSMoveProfileUnit, CartCart_UnreachableTarget_HoldsStartSeed)  // NOLINT
+{
+  const Eigen::VectorXd& q = far_position_;
+  auto manip = env_->getJointGroup(manip_info_.manipulator);
+  CartesianWaypoint wp1{ manip->calcFwdKin(q).at(manip_info_.tcp_frame) };
+  wp1.setSeed(tesseract::common::JointState(joint_ids_, q));
+  MoveInstruction instr1(wp1, MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+
+  const MoveInstruction instr2 = unreachableMove();
+
+  // The translation alone asks for far more than max_steps
+  SimplePlannerLVSMoveProfile profile(3.14, 0.1, 1.57, 1, 5);
+  std::vector<MoveInstructionPoly> move_instructions =
+      profile.generate(instr1, instr1, instr2, InstructionPoly(), env_, tesseract::common::ManipulatorInfo());
+
+  ASSERT_EQ(move_instructions.size(), 5);
+  expectAllStatesAt(move_instructions, q);
 }
 
 /**

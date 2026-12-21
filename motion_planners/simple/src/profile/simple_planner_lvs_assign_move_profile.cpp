@@ -124,7 +124,8 @@ SimplePlannerLVSAssignMoveProfile::generate(const tesseract::command_language::M
         j1 = getClosestJointSolution(prev, base.extractJointPosition());
       }
     }
-    tesseract::common::enforceLimits<double>(j1, prev.manip->getLimits().joint_limits);
+    if (j1.size() != 0)
+      tesseract::common::enforceLimits<double>(j1, prev.manip->getLimits().joint_limits);
   }
 
   Eigen::VectorXd j2;
@@ -165,8 +166,20 @@ SimplePlannerLVSAssignMoveProfile::generate(const tesseract::command_language::M
         j2 = getClosestJointSolution(base, prev.extractJointPosition());
       }
     }
+    if (j2.size() != 0)
+      tesseract::common::enforceLimits<double>(j2, base.manip->getLimits().joint_limits);
+  }
+
+  // An unreachable waypoint has no IK solution: substitute the other end, else the current state
+  if (j1.size() == 0 && j2.size() == 0)
+  {
+    j2 = env->getCurrentJointValues(base.manip->getJointIds());
     tesseract::common::enforceLimits<double>(j2, base.manip->getLimits().joint_limits);
   }
+  if (j1.size() == 0)
+    j1 = j2;
+  else if (j2.size() == 0)
+    j2 = j1;
 
   double trans_dist = (p2_world.translation() - p1_world.translation()).norm();
   double rot_dist = Eigen::Quaterniond(p1_world.linear()).angularDistance(Eigen::Quaterniond(p2_world.linear()));
