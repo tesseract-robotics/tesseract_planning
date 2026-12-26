@@ -28,6 +28,7 @@
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <Eigen/Core>
 #include <memory>
+#include <tuple>
 #include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -88,17 +89,38 @@ public:
   /** @brief The number of joints of the group */
   Eigen::Index numJoints() const;
 
+  /** @brief Joint order of the input vectors, output efforts and both axes of each derivative */
+  const std::vector<tesseract::common::JointId>& getJointIds() const;
+
   /**
    * @brief The joint torques (or forces) that produce an acceleration: M(q) a + C(q, v) v + g(q)
    * @param q The joint values
    * @param v The joint velocities
    * @param a The joint accelerations
+   * @throws std::length_error If any input has a size other than numJoints().
    */
   Eigen::VectorXd inverseDynamics(const Eigen::Ref<const Eigen::VectorXd>& q,
                                   const Eigen::Ref<const Eigen::VectorXd>& v,
                                   const Eigen::Ref<const Eigen::VectorXd>& a) const;
 
-  /** @brief The joint torques (or forces) that hold the group still against gravity: g(q) */
+  /**
+   * @brief Analytic partials of inverseDynamics(q, v, a) at a single state
+   * @param q Joint positions (rad or m)
+   * @param v Joint velocities (rad/s or m/s)
+   * @param a Joint accelerations (rad/s^2 or m/s^2)
+   * @return (d_tau/d_q, d_tau/d_v, d_tau/d_a). Row i is the torque (Nm) or force (N) of joint i,
+   * column j differentiates with respect to joint j. The last matrix is the full symmetric inertia M(q).
+   * @throws std::length_error If any input has a size other than numJoints().
+   */
+  std::tuple<Eigen::MatrixXd, Eigen::MatrixXd, Eigen::MatrixXd>
+  inverseDynamicsDerivatives(const Eigen::Ref<const Eigen::VectorXd>& q,
+                             const Eigen::Ref<const Eigen::VectorXd>& v,
+                             const Eigen::Ref<const Eigen::VectorXd>& a) const;
+
+  /**
+   * @brief The joint torques (or forces) that hold the group still against gravity: g(q)
+   * @throws std::length_error If the position vector has a size other than numJoints().
+   */
   Eigen::VectorXd gravity(const Eigen::Ref<const Eigen::VectorXd>& q) const;
 
 private:
