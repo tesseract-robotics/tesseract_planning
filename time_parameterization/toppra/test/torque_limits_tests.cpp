@@ -29,10 +29,12 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <random>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <pinocchio/multibody.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/parsers/urdf.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -212,6 +214,85 @@ TEST(RigidBodyDynamicsUnit, twoLinkArmMatchesClosedForm)  // NOLINT
   const Eigen::VectorXd swapped = reversed.inverseDynamics(q.reverse(), v.reverse(), a.reverse());
   EXPECT_NEAR(swapped[0], tau2, 1e-9);
   EXPECT_NEAR(swapped[1], tau1, 1e-9);
+}
+
+TEST(RigidBodyDynamicsUnit, inverseDynamicsDerivativesInGroupOrder)  // NOLINT
+{
+  // Horizontal two-link arm. Order both axes of each partial elbow first, opposite to the model.
+  const LinkSpec upper{ 3.0, 0.4, 0.2, 0.9 };
+  const LinkSpec forearm{ 1.5, 0.3, 0.05, 0.6 };
+  auto env = createEnvironment(arm({ upper, forearm }, "0 0 1", 100));
+  auto ids = jointIds(2);
+  std::swap(ids[0], ids[1]);
+  const RigidBodyDynamics dynamics(*env->getSceneGraph(), env->getState(), ids, tesseract::common::LinkId("base_link"));
+  EXPECT_EQ(dynamics.getJointIds(), ids);
+
+  const double elbow = -0.8;
+  const double v1 = 1.1;
+  const double v2 = -0.7;
+  const double a1 = -0.5;
+  const double a2 = 2.0;
+  const double coupling = forearm.mass * upper.length * forearm.center_of_mass;
+  const double h = coupling * std::sin(elbow);
+  const double k = coupling * std::cos(elbow);
+  const double i2 = forearm.inertia + (forearm.mass * forearm.center_of_mass * forearm.center_of_mass);
+  const double i1 = upper.inertia + (upper.mass * upper.center_of_mass * upper.center_of_mass) +
+                    (forearm.mass * upper.length * upper.length);
+  Eigen::Matrix2d dq, dv, da;
+  dq << (k * v1 * v1) - (h * a1), 0, -h * ((2 * a1) + a2) - (k * ((2 * v1 * v2) + (v2 * v2))), 0;
+  dv << 0, 2 * h * v1, -2 * h * (v1 + v2), -2 * h * v2;
+  da << i2, i2 + k, i2 + k, i1 + i2 + (2 * k);
+
+  const auto [q_partial, v_partial, a_partial] =
+      dynamics.inverseDynamicsDerivatives(vec({ elbow, 0.3 }), vec({ v2, v1 }), vec({ a2, a1 }));
+  // Relative error for a few dozen double operations on order-one SI quantities.
+  constexpr double REL_TOL = 1e-13;
+  EXPECT_TRUE(q_partial.isApprox(dq, REL_TOL));
+  EXPECT_TRUE(v_partial.isApprox(dv, REL_TOL));
+  EXPECT_TRUE(a_partial.isApprox(da, REL_TOL));
+}
+
+TEST(RigidBodyDynamicsUnit, independentBranchesHaveBlockDiagonalDerivatives)  // NOLINT
+{
+  // Two independent pairs of vertical slides. Each outer slide carries both loads.
+  std::ostringstream urdf;
+  urdf << R"(<robot name="slides" xmlns:tesseract="http://ros.org/wiki/tesseract" tesseract:make_convex="false">)"
+       << R"(<link name="base_link"/>)";
+  std::vector<Payload> payloads;
+  for (int i = 1; i <= 4; ++i)
+  {
+    const bool outer = (i % 2) == 1;
+    const std::string parent = outer ? "base_link" : "link_" + std::to_string(i - 1);
+    const std::string link = "link_" + std::to_string(i);
+    urdf << R"(<link name=")" << link << R"("/><joint name="joint_)" << i << R"(" type="prismatic">)"
+         << R"(<parent link=")" << parent << R"("/><child link=")" << link << R"("/><axis xyz="0 0 1"/>)"
+         << R"(<limit lower="-1" upper="1" velocity="1" effort="100"/></joint>)";
+    payloads.push_back(Payload{ tesseract::common::LinkId(link), outer ? 1.0 : 2.0 });
+  }
+  urdf << "</robot>";
+  tesseract::environment::Environment env;
+  ASSERT_TRUE(env.init(urdf.str(), std::make_shared<tesseract::common::GeneralResourceLocator>()));
+  const RigidBodyDynamics dynamics = createDynamics(env, 4, payloads);
+  const auto zero = Eigen::Vector4d::Zero();
+  const auto [dq, dv, da] = dynamics.inverseDynamicsDerivatives(zero, zero, zero);
+  Eigen::Matrix4d mass;
+  mass << 3, 2, 0, 0, 2, 2, 0, 0, 0, 0, 3, 2, 0, 0, 2, 2;
+  // The axes coincide and the integer masses add exactly.
+  EXPECT_TRUE(dq.isZero(0));
+  EXPECT_TRUE(dv.isZero(0));
+  EXPECT_EQ(da, mass);
+}
+
+TEST(RigidBodyDynamicsUnit, derivativeInputLengths)  // NOLINT
+{
+  auto env = createEnvironment(arm({ PENDULUM }, "0 1 0", 100));
+  const RigidBodyDynamics dynamics = createDynamics(*env, 1);
+  const auto ok = vec({ 0.0 });
+  const auto empty = vec({});
+  const auto extra = vec({ 0.0, 0.0 });
+  EXPECT_THROW(dynamics.inverseDynamicsDerivatives(empty, ok, ok), std::length_error);
+  EXPECT_THROW(dynamics.inverseDynamicsDerivatives(ok, extra, ok), std::length_error);
+  EXPECT_THROW(dynamics.inverseDynamicsDerivatives(ok, ok, empty), std::length_error);
 }
 
 TEST(RigidBodyDynamicsUnit, invalidGroup)  // NOLINT

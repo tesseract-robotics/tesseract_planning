@@ -26,6 +26,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <pinocchio/multibody.hpp>
 #include <pinocchio/spatial.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
+#include <pinocchio/algorithm/rnea-derivatives.hpp>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -62,6 +63,7 @@ struct RigidBodyDynamics::Implementation
 {
   pinocchio::Model model;
   mutable pinocchio::Data data;
+  std::vector<tesseract::common::JointId> joint_ids;
 
   /** @brief For each joint of the group, in order, its index in the velocity vector of the model */
   std::vector<Eigen::Index> velocity_index;
@@ -69,6 +71,9 @@ struct RigidBodyDynamics::Implementation
   /** @brief Maps between the joint order of the group and that of the model */
   Eigen::VectorXd toModel(const Eigen::Ref<const Eigen::VectorXd>& values) const
   {
+    if (values.size() != model.nv)
+      throw std::length_error("RigidBodyDynamics: got " + std::to_string(values.size()) + " joint values, expected " +
+                              std::to_string(model.nv));
     Eigen::VectorXd result(model.nv);
     for (std::size_t i = 0; i < velocity_index.size(); ++i)
       result[velocity_index[i]] = values[static_cast<Eigen::Index>(i)];
@@ -92,6 +97,7 @@ RigidBodyDynamics::RigidBodyDynamics(const tesseract::scene_graph::SceneGraph& s
   : impl_(std::make_unique<Implementation>())
 {
   pinocchio::Model& model = impl_->model;
+  impl_->joint_ids = joint_ids;
 
   std::unordered_map<tesseract::common::JointId, std::size_t> group_index;
   for (std::size_t i = 0; i < joint_ids.size(); ++i)
@@ -113,11 +119,9 @@ RigidBodyDynamics::RigidBodyDynamics(const tesseract::scene_graph::SceneGraph& s
   std::unordered_map<tesseract::common::LinkId, Carrier> carriers;
 
   impl_->velocity_index.assign(joint_ids.size(), -1);
-  std::vector<Carrier> stack{ Carrier{ base_link, 0, pinocchio::SE3::Identity() } };
-  while (!stack.empty())
-  {
-    const Carrier carrier = stack.back();
-    stack.pop_back();
+  // Pinocchio's RNEA derivatives address a subtree as a contiguous block starting at its joint.
+  // Finish each child before registering its siblings, including through fixed links.
+  const auto visit = [&](const auto& visit_child, const Carrier& carrier) -> void {
     carriers.emplace(carrier.link, carrier);
 
     // The base link is fixed to the world and carries nothing that moves
@@ -139,8 +143,10 @@ RigidBodyDynamics::RigidBodyDynamics(const tesseract::scene_graph::SceneGraph& s
         if (parent == state.link_transforms.end() || child == state.link_transforms.end())
           throw std::runtime_error("RigidBodyDynamics: the link '" + joint->child_link_id.name() +
                                    "' is not in the state");
-        stack.push_back(Carrier{
-            joint->child_link_id, carrier.joint, carrier.placement * toSE3(parent->second.inverse() * child->second) });
+        visit_child(visit_child,
+                    Carrier{ joint->child_link_id,
+                             carrier.joint,
+                             carrier.placement * toSE3(parent->second.inverse() * child->second) });
         continue;
       }
 
@@ -161,9 +167,10 @@ RigidBodyDynamics::RigidBodyDynamics(const tesseract::scene_graph::SceneGraph& s
                                    "' is neither revolute, continuous nor prismatic");
       }
       impl_->velocity_index[in_group->second] = model.joints[index].idx_v();
-      stack.push_back(Carrier{ joint->child_link_id, index, pinocchio::SE3::Identity() });
+      visit_child(visit_child, Carrier{ joint->child_link_id, index, pinocchio::SE3::Identity() });
     }
-  }
+  };
+  visit(visit, Carrier{ base_link, 0, pinocchio::SE3::Identity() });
 
   for (std::size_t i = 0; i < joint_ids.size(); ++i)
     if (impl_->velocity_index[i] < 0)
@@ -193,12 +200,31 @@ RigidBodyDynamics& RigidBodyDynamics::operator=(RigidBodyDynamics&&) noexcept = 
 
 Eigen::Index RigidBodyDynamics::numJoints() const { return static_cast<Eigen::Index>(impl_->velocity_index.size()); }
 
+const std::vector<tesseract::common::JointId>& RigidBodyDynamics::getJointIds() const { return impl_->joint_ids; }
+
 Eigen::VectorXd RigidBodyDynamics::inverseDynamics(const Eigen::Ref<const Eigen::VectorXd>& q,
                                                    const Eigen::Ref<const Eigen::VectorXd>& v,
                                                    const Eigen::Ref<const Eigen::VectorXd>& a) const
 {
   return impl_->fromModel(
       pinocchio::rnea(impl_->model, impl_->data, impl_->toModel(q), impl_->toModel(v), impl_->toModel(a)));
+}
+
+std::tuple<Eigen::MatrixXd, Eigen::MatrixXd, Eigen::MatrixXd>
+RigidBodyDynamics::inverseDynamicsDerivatives(const Eigen::Ref<const Eigen::VectorXd>& q,
+                                              const Eigen::Ref<const Eigen::VectorXd>& v,
+                                              const Eigen::Ref<const Eigen::VectorXd>& a) const
+{
+  auto& data = impl_->data;
+  // Pinocchio writes only structurally nonzero entries and the upper triangle of M, in model order.
+  data.dtau_dq.setZero();
+  data.dtau_dv.setZero();
+  data.M.setZero();
+  pinocchio::computeRNEADerivatives(impl_->model, data, impl_->toModel(q), impl_->toModel(v), impl_->toModel(a));
+
+  const Eigen::MatrixXd mass = data.M.selfadjointView<Eigen::Upper>();
+  const auto& order = impl_->velocity_index;
+  return { data.dtau_dq(order, order), data.dtau_dv(order, order), mass(order, order) };
 }
 
 Eigen::VectorXd RigidBodyDynamics::gravity(const Eigen::Ref<const Eigen::VectorXd>& q) const
