@@ -77,14 +77,14 @@ SimplePlannerLVSAssignNoIKMoveProfile::SimplePlannerLVSAssignNoIKMoveProfile(
 }
 
 std::vector<tesseract::command_language::MoveInstructionPoly> SimplePlannerLVSAssignNoIKMoveProfile::generate(
-    const tesseract::command_language::MoveInstructionPoly& prev_instruction,
-    const tesseract::command_language::MoveInstructionPoly& /*prev_seed*/,
+    const tesseract::command_language::MoveInstructionPoly& /*prev_instruction*/,
+    const tesseract::command_language::MoveInstructionPoly& prev_seed,
     const tesseract::command_language::MoveInstructionPoly& base_instruction,
     const tesseract::command_language::InstructionPoly& /*next_instruction*/,
     const std::shared_ptr<const tesseract::environment::Environment>& env,
     const tesseract::common::ManipulatorInfo& global_manip_info) const
 {
-  JointGroupInstructionInfo prev(prev_instruction, *env, global_manip_info);
+  JointGroupInstructionInfo prev(prev_seed, *env, global_manip_info);
   JointGroupInstructionInfo base(base_instruction, *env, global_manip_info);
 
   Eigen::VectorXd j1;
@@ -143,7 +143,7 @@ std::vector<tesseract::command_language::MoveInstructionPoly> SimplePlannerLVSAs
   }
   else if (j1.size() != 0)
   {
-    // Replicate prev_instruction joint position
+    // Replicate the previous waypoint's joint position
     states = j1.replicate(1, steps + 1);
   }
   else

@@ -43,6 +43,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/joint_state.h>
 #include <tesseract/common/kinematic_limits.h>
 #include <tesseract/common/profile_dictionary.h>
+#include <tesseract/common/utils.h>
 
 #include <tesseract/kinematics/joint_group.h>
 
@@ -186,6 +187,36 @@ void enforcePlannedLimits(Eigen::VectorXd& position,
         "SimpleMotionPlanner: Planned state (move instruction " + std::to_string(index) + ")", std::move(violations));
 
   tesseract::common::enforceLimits<double>(position, limits);
+}
+
+/**
+ * @brief Whether a generated instruction's joint position is a configuration at its waypoint
+ * @details A Cartesian seed is one only if it reaches the pose: a no-IK profile, or a target without an IK solution,
+ * leaves a seed that only fills the segment.
+ */
+bool hasConfigurationAtWaypoint(const tesseract::command_language::MoveInstructionPoly& instruction,
+                                const tesseract::environment::Environment& env,
+                                const tesseract::common::ManipulatorInfo& manip_info)
+{
+  if (!instruction.getWaypoint().isCartesianWaypoint())
+    return true;
+
+  const auto& cwp = instruction.getWaypoint().as<tesseract::command_language::CartesianWaypointPoly>();
+  if (!cwp.hasSeed())
+    return false;
+
+  const JointGroupInstructionInfo info(instruction, env, manip_info);
+
+  // Compare in the working frame at the seed: the manipulator can move the working frame
+  const tesseract::common::LinkIdTransformMap transforms = info.manip->calcFwdKin(cwp.getSeed().position);
+  Eigen::Isometry3d reached =
+      transforms.at(info.working_frame).inverse() * transforms.at(info.tcp_frame) * info.tcp_offset;
+  Eigen::Isometry3d target = cwp.getTransform();
+
+  // A rounded, non-unit quaternion in the waypoint or the TCP offset gives no exact rotation: compare the nearest ones
+  reached.linear() = Eigen::Affine3d(reached).rotation();
+  target.linear() = Eigen::Affine3d(target).rotation();
+  return tesseract::common::almostEqualRelativeAndAbs(reached, target, 1e-4, 0, 1e-4);
 }
 }  // namespace
 
@@ -423,7 +454,10 @@ SimpleMotionPlanner::processCompositeInstruction(tesseract::command_language::Mo
         seed.push_back(instr);
 
       prev_instruction = base_instruction;
-      prev_seed = instruction_seed.back();
+      prev_seed =
+          hasConfigurationAtWaypoint(instruction_seed.back(), *request.env, request.instructions.getManipulatorInfo()) ?
+              instruction_seed.back() :
+              base_instruction;
     }
     else
     {

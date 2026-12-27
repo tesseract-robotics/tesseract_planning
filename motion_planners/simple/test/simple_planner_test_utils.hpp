@@ -30,6 +30,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/environment/environment.h>
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/resource_locator.h>
+#include <tesseract/common/joint_state.h>
 #include <tesseract/command_language/cartesian_waypoint.h>
 #include <tesseract/command_language/move_instruction.h>
 #include <tesseract/command_language/poly/move_instruction_poly.h>
@@ -71,6 +72,23 @@ protected:
     wp.getTransform().translation() = position;
     return tesseract::command_language::MoveInstruction(
         wp, tesseract::command_language::MoveInstructionType::FREESPACE, "TEST_PROFILE", manip_info_);
+  }
+
+  /**
+   * @brief A seedless Cartesian instruction at the tool pose of a joint position, and its generated form, which
+   * carries that position as its seed, as the planner passes them to the next segment
+   */
+  std::pair<tesseract::command_language::MoveInstruction, tesseract::command_language::MoveInstruction>
+  seededCartesianStart(const Eigen::VectorXd& position, tesseract::command_language::MoveInstructionType type) const
+  {
+    const auto joint_group = env_->getJointGroup(manip_info_.manipulator);
+    const tesseract::command_language::CartesianWaypoint wp{ joint_group->calcFwdKin(position).at(
+        manip_info_.tcp_frame) };
+    const tesseract::command_language::MoveInstruction instr(wp, type, "TEST_PROFILE", manip_info_);
+    tesseract::command_language::MoveInstruction seed{ instr };
+    seed.getWaypoint().as<tesseract::command_language::CartesianWaypointPoly>().setSeed(
+        tesseract::common::JointState(joint_ids_, position));
+    return { instr, seed };
   }
 
   /** @brief Expect every generated state, a joint position or a Cartesian seed, to be at a joint position */
