@@ -105,6 +105,10 @@ public:
   static std::string getSection();
 };
 
+/** @brief Load task and executor plugins from a configured set of factories.
+ * @note Callers may create nodes concurrently with workers creating child tasks.
+ * Finish configuring the factory before sharing it and do not modify it during use.
+ */
 class TaskComposerPluginFactory
 {
 public:

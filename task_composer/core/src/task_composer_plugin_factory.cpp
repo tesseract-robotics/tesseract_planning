@@ -25,6 +25,7 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <yaml-cpp/yaml.h>
+#include <mutex>
 #include <utility>
 #include <fstream>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
@@ -58,7 +59,7 @@ std::unique_ptr<TaskComposerExecutor> TaskComposerExecutorFactory::create(const 
                                                                           const YAML::Node& config) const
 {
   auto validated_config = schema();
-  auto errors = validated_config.applyConfig(config);
+  auto errors = validated_config.applyConfig(YAML::Clone(config));
   if (!errors.empty())
     throw tesseract::common::PropertyTreeValidationError(std::move(errors));
 
@@ -77,7 +78,9 @@ std::unique_ptr<TaskComposerNode> TaskComposerNodeFactory::create(const std::str
                                                                   const TaskComposerPluginFactory& plugin_factory) const
 {
   auto validated_config = schema();
-  auto errors = validated_config.applyConfig(config);
+  // PropertyTree keeps YAML handles. Assigning them can merge the backing
+  // storage while another submission validates a sibling in the same file.
+  auto errors = validated_config.applyConfig(YAML::Clone(config));
   if (!errors.empty())
     throw tesseract::common::PropertyTreeValidationError(std::move(errors));
 
@@ -86,6 +89,9 @@ std::unique_ptr<TaskComposerNode> TaskComposerNodeFactory::create(const std::str
 
 struct TaskComposerPluginFactory::Implementation
 {
+  // Protect lazy loading and both caches. Constructors can recursively
+  // request children from this factory and must run outside the lock.
+  std::mutex factory_mutex;
   mutable std::map<std::string, TaskComposerExecutorFactory::Ptr> executor_factories;
   mutable std::map<std::string, TaskComposerNodeFactory::Ptr> node_factories;
   tesseract::common::PluginInfoContainer executor_plugin_info;
@@ -389,10 +395,15 @@ TaskComposerPluginFactory::createTaskComposerExecutor(const std::string& name,
 {
   try
   {
+    std::unique_lock<std::mutex> lock(impl_->factory_mutex);
     auto& executor_factories = impl_->executor_factories;
     auto it = executor_factories.find(plugin_info.class_name);
     if (it != executor_factories.end())
-      return it->second->create(name, plugin_info.config);
+    {
+      auto factory = it->second;
+      lock.unlock();
+      return factory->create(name, plugin_info.config);
+    }
 
     // Loading a factory may register schemas containing callbacks implemented by
     // its library. Retain the library until the schema registry is destroyed.
@@ -404,6 +415,7 @@ TaskComposerPluginFactory::createTaskComposerExecutor(const std::string& name,
       return nullptr;
     }
     executor_factories[plugin_info.class_name] = plugin;
+    lock.unlock();
     return plugin->create(name, plugin_info.config);
   }
   catch (const std::exception& e)
@@ -434,10 +446,15 @@ TaskComposerPluginFactory::createTaskComposerNode(const std::string& name,
 {
   try
   {
+    std::unique_lock<std::mutex> lock(impl_->factory_mutex);
     auto& node_factories = impl_->node_factories;
     auto it = node_factories.find(plugin_info.class_name);
     if (it != node_factories.end())
-      return it->second->create(name, plugin_info.config, *this);
+    {
+      auto factory = it->second;
+      lock.unlock();
+      return factory->create(name, plugin_info.config, *this);
+    }
 
     // Loading a factory may register schemas containing callbacks implemented by
     // its library. Retain the library until the schema registry is destroyed.
@@ -449,6 +466,7 @@ TaskComposerPluginFactory::createTaskComposerNode(const std::string& name,
       return nullptr;
     }
     node_factories[plugin_info.class_name] = plugin;
+    lock.unlock();
     return plugin->create(name, plugin_info.config, *this);
   }
   catch (const std::exception& e)
