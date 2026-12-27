@@ -36,10 +36,9 @@ namespace tesseract::time_parameterization
  *
  * The TCP speed is the speed of the TCP relative to the composite's manipulator info working frame, which the joint
  * group may move as well (e.g. a part held by a positioner). The TCP poses of consecutive waypoints are computed in the
- * working frame and joined by straight lines (KDL::Path_Line): the path follows the chord between waypoints in the
- * working frame, not the joint-space interpolation between them, so waypoints should be dense where the relative TCP
- * path is curved. Joints of the chain from the working frame to the TCP frame that are not in the manipulator's joint
- * group, including mimic joints, hold their current environment values, matching the joint group's forward kinematics,
+ * working frame. Each segment follows the translation chord and shortest rotation between these poses. Use dense
+ * waypoints where the relative TCP path is curved. Chain joints outside the manipulator's joint group, including
+ * mimic joints, hold their current environment values, matching the joint group's forward kinematics,
  * e.g. a positioner parked while the arm works on the part it carries (see RelativeTCPKinematics).
  *
  * Joint velocities and accelerations follow the straight joint-space line between waypoints, for any number of joints:

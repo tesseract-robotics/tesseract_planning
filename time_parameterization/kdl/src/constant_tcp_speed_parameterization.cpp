@@ -28,16 +28,11 @@
 #include <tesseract/common/manipulator_info.h>
 #include <tesseract/common/profile_dictionary.h>
 #include <tesseract/kinematics/joint_group.h>
-#include <tesseract/kinematics/kdl/kdl_utils.h>
 #include <tesseract/environment/environment.h>
 #include <tesseract/command_language/composite_instruction.h>
 
 // KDL SDK
-#include <kdl/path_line.hpp>
-#include <kdl/path_composite.hpp>
-#include <kdl/rotational_interpolation_sa.hpp>
 #include <kdl/velocityprofile_trap.hpp>
-#include <kdl/velocityprofile_traphalf.hpp>
 #include <kdl/utilities/error.h>
 
 // Eigen SDK
@@ -47,6 +42,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 namespace tesseract::time_parameterization
 {
@@ -194,7 +190,7 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   checkPositiveFinite(max_translational_acc, "scaled max_translational_acceleration");
   checkPositiveFinite(max_rotational_acc, "scaled max_rotational_acceleration");
 
-  // Path_Line measures each segment as max(distance, radius * angle). At path speed v its duration is then
+  // Measure each segment as max(distance, radius * angle). At path speed v its duration is then
   // max(distance / v, angle / omega), so both speed limits hold and the slower component sets the pace.
   const double eq_radius = max_translational_vel / max_rotational_vel;
   checkPositiveFinite(eq_radius, "equivalent radius");
@@ -210,46 +206,38 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   {
     InstructionsTrajectory trajectory(composite_instruction);
 
-    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-    KDL::Path_Composite path;
+    Eigen::Isometry3d start = kin.calcPose(trajectory.getPosition(0));
     std::vector<double> lengths;
+    lengths.reserve(static_cast<std::size_t>(trajectory.size() - 1));
     double inverse_max_path_acc = 0.0;
     for (Eigen::Index i = 1; i < trajectory.size(); ++i)
     {
-      // Perform FK to get Cartesian poses
-      KDL::Frame start;
-      tesseract::kinematics::EigenToKDL(kin.calcPose(trajectory.getPosition(i - 1)), start);
+      // Measure both components directly from FK. KDL::Path_Line can round either small component to zero
+      // even when that component sets the speed or acceleration limit.
+      const Eigen::Isometry3d end = kin.calcPose(trajectory.getPosition(i));
+      const double distance = (end.translation() - start.translation()).norm();
+      const double angle = Eigen::AngleAxisd(start.linear().transpose() * end.linear()).angle();
+      start = end;
+      const double length = std::max(distance, eq_radius * angle);
+      lengths.push_back(length);
 
-      KDL::Frame end;
-      tesseract::kinematics::EigenToKDL(kin.calcPose(trajectory.getPosition(i)), end);
-
-      // Convert to KDL::Path
-      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-      KDL::RotationalInterpolation* rot_interp = new KDL::RotationalInterpolation_SingleAxis();
-      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-      KDL::Path* segment = new KDL::Path_Line(start, end, rot_interp, eq_radius);
-
-      // Add the segment to the full path
-      lengths.push_back(segment->PathLength());
-      path.Add(segment);
-
-      // On a line with single-axis rotation the twist per unit path length is constant. Multiplying it by
-      // s_ddot gives the two accelerations. Take the tightest bound over the whole path, in reciprocal form
-      // so a component that does not move contributes zero. Repeated waypoints impose no bound.
-      if (lengths.back() > 0.0)
+      // The linear and angular displacements per unit path length are constant on a segment. Multiplying
+      // each by s_ddot gives its acceleration. Take the tightest bound over the path in reciprocal form so
+      // a stationary component contributes zero. Repeated waypoints impose no bound.
+      if (length > 0.0)
       {
-        const KDL::Twist tangent = segment->Vel(0.0, 1.0);
-        const auto magnitude = [](const KDL::Vector& v) { return std::hypot(v.x(), v.y(), v.z()); };
         inverse_max_path_acc = std::max({ inverse_max_path_acc,
-                                          magnitude(tangent.vel) / max_translational_acc,
-                                          magnitude(tangent.rot) / max_rotational_acc });
+                                          (distance / length) / max_translational_acc,
+                                          (angle / length) / max_rotational_acc });
       }
     }
 
     // The joint path as a function of the TCP path length s, which the profile below turns into a function of time
     const std::vector<Eigen::VectorXd> dq_ds = computeJointPathDerivatives(trajectory, lengths);
 
-    const double s_total = path.PathLength();
+    std::vector<double> s_end(lengths.size());
+    std::partial_sum(lengths.begin(), lengths.end(), s_end.begin());
+    const double s_total = s_end.empty() ? 0.0 : s_end.back();
 
     // A stationary trajectory (a single waypoint, or all waypoints at the same joint positions) is valid: there is
     // nothing to time, so parameterize it with zero dynamics like the other time parameterizations do.
@@ -269,12 +257,6 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     KDL::VelocityProfile_Trap profile(max_translational_vel, max_path_acc);
     profile.SetProfile(0.0, s_total);
     checkPositiveFinite(profile.Duration(), "profile duration");
-
-    // Get end-distances of each segment
-    const auto nseg = static_cast<std::size_t>(path.GetNrOfSegments());
-    std::vector<double> s_end(nseg);
-    for (std::size_t i = 0; i < nseg; ++i)
-      s_end[i] = path.GetLengthToEndOfSegment(static_cast<int>(i));
 
     // The closed-form timing must agree with KDL's own profile, otherwise the timestamps describe a different profile
     // than profile.Vel(t) / profile.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so

@@ -1145,6 +1145,24 @@ TEST(ConstantTCPSpeedParameterizationLimits, ScaledTranslationAndRotation)  // N
   checkStraightTCPSweep(*env, profile, 0.075, 1.0);  // Angular speed, linear acceleration.
 }
 
+TEST(ConstantTCPSpeedParameterizationLimits, SubmicrometreSlideLimitsMixedMotion)  // NOLINT
+{
+  // Each step translates 0.9 micrometres and turns 1 microradian. The slide sets the triangular ramp.
+  constexpr double TRAVEL_M = 9e-6;
+  constexpr double ANGLE_RAD = 10e-6;
+  const auto env = createPositionerEnvironment();
+  checkStraightTCPSweep(*env, createProfile(0.1, 1.0, 0.5, 2.5), TRAVEL_M, ANGLE_RAD);
+}
+
+TEST(ConstantTCPSpeedParameterizationLimits, SubmicroradianTurnLimitsMixedMotion)  // NOLINT
+{
+  // Each step translates 2 micrometres and turns 0.4 microradians. The wrist limits both ramp and cruise.
+  constexpr double TRAVEL_M = 20e-6;
+  constexpr double ANGLE_RAD = 4e-6;
+  const auto env = createPositionerEnvironment();
+  checkStraightTCPSweep(*env, createProfile(0.1, 0.0001, 0.5, 0.01), TRAVEL_M, ANGLE_RAD);
+}
+
 TEST(ConstantTCPSpeedParameterizationLimits, InteriorTurnLimitsTheWholeProfile)  // NOLINT
 {
   const auto env = createPositionerEnvironment();
