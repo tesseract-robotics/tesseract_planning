@@ -115,7 +115,8 @@ TEST(TaskflowNestedWait, ChildFailureStaysInItsContextAndExecutorCanRunAgain)  /
     EXPECT_TRUE(run->context->isAborted());
     EXPECT_EQ(run->context->task_infos->getAbortingNode(), leaf_id);
     const auto info = run->context->task_infos->getInfo(leaf_id);
-    ASSERT_TRUE(info.has_value());
+    if (!info)
+      FAIL() << "Missing info for the failing child";
     EXPECT_NE(info->status_message.find("child failed"), std::string::npos);
     saved = executor.run(next, std::make_shared<TaskComposerContext>("retry"))->copy();
     ASSERT_EQ(saved->waitFor(WAIT_LIMIT), std::future_status::ready);
@@ -168,12 +169,19 @@ TEST(TaskflowIdleWait, CountIncludesQueuedRunsAndIdleWaitDrainsThem)  // NOLINT
 TEST(TaskflowIdleWait, WorkerCannotWaitForItsOwnPoolToBecomeIdle)  // NOLINT
 {
   TaskflowTaskComposerExecutor executor(1);
-  ActionTask task([&] { executor.waitForIdle(); });
+  TaskflowTaskComposerExecutor other(1);
+  EXPECT_FALSE(executor.isWorkerThread());
+  ActionTask task([&] {
+    EXPECT_TRUE(executor.isWorkerThread());
+    EXPECT_FALSE(other.isWorkerThread());
+    executor.waitForIdle();
+  });
   auto run = executor.run(task, std::make_shared<TaskComposerContext>("worker"));
   ASSERT_EQ(run->waitFor(WAIT_LIMIT), std::future_status::ready);
   ASSERT_TRUE(run->context->isAborted());
   const auto info = run->context->task_infos->getInfo(task.getUUID());
-  ASSERT_TRUE(info.has_value());
+  if (!info)
+    FAIL() << "Missing info for the rejected wait";
   EXPECT_NE(info->status_message.find("waitForIdle"), std::string::npos);
   executor.waitForIdle();
 }

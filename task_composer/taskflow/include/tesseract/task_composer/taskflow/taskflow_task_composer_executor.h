@@ -85,6 +85,9 @@ public:
    */
   long getTaskCount() const override final;
 
+  /** @brief Whether the calling thread belongs to this pool. */
+  bool isWorkerThread() const;
+
   /** @brief Wait for all submitted topologies to finish, including Taskflow teardown.
    * @throws std::logic_error if called by a worker belonging to this executor.
    */

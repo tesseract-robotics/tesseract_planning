@@ -309,9 +309,11 @@ long TaskflowTaskComposerExecutor::getTaskCount() const
   return static_cast<long>(futures_.size());
 }
 
+bool TaskflowTaskComposerExecutor::isWorkerThread() const { return executor_->this_worker_id() >= 0; }
+
 void TaskflowTaskComposerExecutor::waitForIdle() const
 {
-  if (executor_->this_worker_id() >= 0)
+  if (isWorkerThread())
     throw std::logic_error("TaskflowTaskComposerExecutor::waitForIdle cannot wait for the calling worker");
 
   // Completion callbacks need futures_mutex_. Never hold it while waiting.

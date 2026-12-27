@@ -121,6 +121,12 @@ if(TESSERACT_BUILD_TASK_COMPOSER_TASKFLOW)
   target_compile_options(tesseract_task_composer_nested_wait_unit PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE})
   target_cxx_version(tesseract_task_composer_nested_wait_unit PRIVATE VERSION ${TESSERACT_CXX_VERSION})
   target_clang_tidy(tesseract_task_composer_nested_wait_unit ENABLE ${TESSERACT_ENABLE_CLANG_TIDY})
+  target_code_coverage(
+    tesseract_task_composer_nested_wait_unit
+    PRIVATE
+    ALL
+    EXCLUDE ${COVERAGE_EXCLUDE}
+    ENABLE ${TESSERACT_ENABLE_CODE_COVERAGE})
   add_test(NAME tesseract_task_composer_nested_wait_unit COMMAND tesseract_task_composer_nested_wait_unit)
   set_tests_properties(tesseract_task_composer_nested_wait_unit PROPERTIES TIMEOUT 30)
 endif(TESSERACT_BUILD_TASK_COMPOSER_TASKFLOW)
