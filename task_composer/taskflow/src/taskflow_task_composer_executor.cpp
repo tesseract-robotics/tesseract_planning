@@ -27,6 +27,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <tesseract/common/utils.h>
 #include <tesseract/common/stopwatch.h>
 #include <taskflow/taskflow.hpp>
+#include <stdexcept>
 #include <yaml-cpp/yaml.h>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
@@ -300,7 +301,22 @@ std::unique_ptr<TaskComposerFuture> TaskflowTaskComposerExecutor::runImpl(const 
 
 long TaskflowTaskComposerExecutor::getWorkerCount() const { return static_cast<long>(executor_->num_workers()); }
 
-long TaskflowTaskComposerExecutor::getTaskCount() const { return static_cast<long>(executor_->num_topologies()); }
+long TaskflowTaskComposerExecutor::getTaskCount() const
+{
+  // In Taskflow 3.11 under C++17, num_topologies() reads a non-atomic counter
+  // without the lock used by its writers. We already track each submission.
+  const std::lock_guard<std::mutex> lock(futures_mutex_);
+  return static_cast<long>(futures_.size());
+}
+
+void TaskflowTaskComposerExecutor::waitForIdle() const
+{
+  if (executor_->this_worker_id() >= 0)
+    throw std::logic_error("TaskflowTaskComposerExecutor::waitForIdle cannot wait for the calling worker");
+
+  // Completion callbacks need futures_mutex_. Never hold it while waiting.
+  executor_->wait_for_all();
+}
 
 tesseract::common::PropertyTree TaskflowTaskComposerExecutor::schema()
 {

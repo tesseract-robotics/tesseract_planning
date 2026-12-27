@@ -80,13 +80,21 @@ public:
 
   long getWorkerCount() const override final;
 
+  /** @brief Queued and running topologies, one per submission until its completion callback.
+   * @note This snapshot does not synchronize teardown. Use waitForIdle() for that.
+   */
   long getTaskCount() const override final;
+
+  /** @brief Wait for all submitted topologies to finish, including Taskflow teardown.
+   * @throws std::logic_error if called by a worker belonging to this executor.
+   */
+  void waitForIdle() const;
 
 private:
   std::size_t num_threads_;
   std::shared_ptr<tf::Executor> executor_;
 
-  std::mutex futures_mutex_;
+  mutable std::mutex futures_mutex_;
   std::map<boost::uuids::uuid, std::unique_ptr<TaskComposerFuture>> futures_;
   void removeFuture(const boost::uuids::uuid& uuid);
 

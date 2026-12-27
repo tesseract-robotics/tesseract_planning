@@ -123,5 +123,59 @@ TEST(TaskflowNestedWait, ChildFailureStaysInItsContextAndExecutorCanRunAgain)  /
   saved->wait();
   EXPECT_TRUE(saved->context->isSuccessful());
 }
+
+TEST(TaskflowIdleWait, ObserveTopologiesDuringCompletion)  // NOLINT
+{
+  // Under ThreadSanitizer, exercise the gap between setting the promise and
+  // retiring the topology. A ready future need not mean an idle executor.
+  constexpr std::size_t REPETITIONS{ 100 };
+  ActionTask task([] {});
+  TaskflowTaskComposerExecutor executor(2);
+  for (std::size_t i = 0; i < REPETITIONS; ++i)
+  {
+    auto run = executor.run(task, std::make_shared<TaskComposerContext>("observe"));
+    const long count = executor.getTaskCount();
+    EXPECT_TRUE(count == 0 || count == 1);
+    run->wait();
+    EXPECT_EQ(executor.getTaskCount(), 0);
+  }
+}
+
+TEST(TaskflowIdleWait, CountIncludesQueuedRunsAndIdleWaitDrainsThem)  // NOLINT
+{
+  constexpr std::size_t WORKERS{ 2 };
+  constexpr std::size_t RUNS{ WORKERS + 1 };
+  std::promise<void> release;
+  const auto gate = release.get_future().share();
+  std::atomic<std::size_t> completed{ 0 };
+  ActionTask task([&] {
+    gate.wait();
+    ++completed;
+  });
+  TaskflowTaskComposerExecutor executor(WORKERS);
+  std::vector<TaskComposerFuture::UPtr> runs;
+  for (std::size_t i = 0; i < RUNS; ++i)
+    runs.push_back(executor.run(task, std::make_shared<TaskComposerContext>("drain")));
+  EXPECT_EQ(executor.getTaskCount(), static_cast<long>(RUNS));
+  release.set_value();
+  executor.waitForIdle();
+  EXPECT_EQ(completed.load(), RUNS);
+  EXPECT_EQ(executor.getTaskCount(), 0);
+  for (const auto& run : runs)
+    EXPECT_TRUE(run->ready());
+}
+
+TEST(TaskflowIdleWait, WorkerCannotWaitForItsOwnPoolToBecomeIdle)  // NOLINT
+{
+  TaskflowTaskComposerExecutor executor(1);
+  ActionTask task([&] { executor.waitForIdle(); });
+  auto run = executor.run(task, std::make_shared<TaskComposerContext>("worker"));
+  ASSERT_EQ(run->waitFor(WAIT_LIMIT), std::future_status::ready);
+  ASSERT_TRUE(run->context->isAborted());
+  const auto info = run->context->task_infos->getInfo(task.getUUID());
+  ASSERT_TRUE(info.has_value());
+  EXPECT_NE(info->status_message.find("waitForIdle"), std::string::npos);
+  executor.waitForIdle();
+}
 }  // namespace
 }  // namespace tesseract::task_composer
