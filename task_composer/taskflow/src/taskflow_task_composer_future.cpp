@@ -62,7 +62,14 @@ void TaskflowTaskComposerFuture::wait() const
   // Help the submitting pool until the existing run completes. Resubmission
   // would execute the child twice. External and foreign workers simply wait.
   if (auto executor = executor_.lock(); executor && executor->this_worker_id() >= 0)
+  {
+    // Taskflow 3.6 renamed loop_until to corun_until. Jammy ships 3.5.
+#if TF_MAJOR_VERSION == 3 && TF_MINOR_VERSION < 6
+    executor->loop_until([this] { return ready(); });
+#else
     executor->corun_until([this] { return ready(); });
+#endif
+  }
   else
     future_.wait();
 }
