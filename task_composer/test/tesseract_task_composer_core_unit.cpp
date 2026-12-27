@@ -2,6 +2,7 @@
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
+#include <future>
 #include <sstream>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/common/joint_state.h>
@@ -359,6 +360,55 @@ TEST(TesseractTaskComposerCoreUnit, NodePortSchemaTests)  // NOLINT
             property_type::STRING);
   EXPECT_EQ(getRequiredStringAttribute(port_mapping_schema.at("multiple"), property_attribute::TYPE),
             property_type::createList(property_type::STRING));
+}
+
+TEST(TesseractTaskComposerCoreUnit, NodeFactoryGivesEachTaskPrivateConfig)  // NOLINT
+{
+  // Copying a YAML handle still aliases its storage. A plugin using its own
+  // validated settings must not rewrite the next submission's input.
+  class LocalRemapFactory final : public TaskComposerTaskFactory<RemapTask>
+  {
+    std::unique_ptr<TaskComposerNode> createImpl(const std::string& name,
+                                                 const tesseract::common::PropertyTree& config,
+                                                 const TaskComposerPluginFactory& plugins) const override
+    {
+      auto keys = config.at("inputs").at("storage_keys").getValue();
+      keys[0] = "local";
+      return TaskComposerTaskFactory<RemapTask>::createImpl(name, config, plugins);
+    }
+  };
+
+  const YAML::Node settings = YAML::Load("inputs: {storage_keys: [source]}\noutputs: {storage_keys: [destination]}");
+  const TaskComposerPluginFactory plugins;
+  const auto local = LocalRemapFactory{}.create("local", settings, plugins);
+  const auto next = TaskComposerTaskFactory<RemapTask>{}.create("next", settings, plugins);
+  EXPECT_EQ(local->getInputPortMappings().multiple("storage_keys").at(0), "local");
+  EXPECT_EQ(next->getInputPortMappings().multiple("storage_keys").at(0), "source");
+}
+
+TEST(TesseractTaskComposerCoreUnit, NodeFactorySupportsConcurrentFirstUse)  // NOLINT
+{
+  TaskComposerPluginFactory plugins;
+  plugins.addSearchLibrary("tesseract_task_composer_factories");
+  tesseract::common::PluginInfo remap;
+  remap.class_name = "RemapTaskFactory";
+  remap.config = YAML::Load("inputs: {storage_keys: [source]}\noutputs: {storage_keys: [destination]}");
+  plugins.addTaskComposerNodePlugin("remap", remap);
+
+  // The caller can construct the next pipeline while a worker creates a raster child.
+  std::promise<void> start;
+  const auto gate = start.get_future().share();
+  auto child = std::async(std::launch::async, [&] {
+    gate.wait();
+    return plugins.createTaskComposerNode("remap");
+  });
+  start.set_value();
+  const auto caller = plugins.createTaskComposerNode("remap");
+  const auto worker = child.get();
+  ASSERT_NE(caller, nullptr);
+  ASSERT_NE(worker, nullptr);
+  EXPECT_NE(caller->getUUID(), worker->getUUID());
+  EXPECT_EQ(caller->getInputPortMappings(), worker->getInputPortMappings());
 }
 
 TEST(TesseractTaskComposerCoreUnit, NodeFactoryAggregatesSchemaValidationErrors)  // NOLINT

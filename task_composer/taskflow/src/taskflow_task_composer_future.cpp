@@ -43,6 +43,7 @@ TaskflowTaskComposerFuture::~TaskflowTaskComposerFuture() = default;
 
 void TaskflowTaskComposerFuture::clear()
 {
+  executor_.reset();
   future_ = std::shared_future<void>();
   taskflow_ = nullptr;
   context = nullptr;
@@ -55,7 +56,23 @@ bool TaskflowTaskComposerFuture::ready() const
   return (future_.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
 }
 
-void TaskflowTaskComposerFuture::wait() const { future_.wait(); }
+void TaskflowTaskComposerFuture::wait() const
+{
+  // A pipeline may occupy the last worker that can execute its child graph.
+  // Help the submitting pool until the existing run completes. Resubmission
+  // would execute the child twice. External and foreign workers simply wait.
+  if (auto executor = executor_.lock(); executor && executor->this_worker_id() >= 0)
+  {
+    // Taskflow 3.6 renamed loop_until to corun_until. Jammy ships 3.5.
+#if TF_MAJOR_VERSION == 3 && TF_MINOR_VERSION < 6
+    executor->loop_until([this] { return ready(); });
+#else
+    executor->corun_until([this] { return ready(); });
+#endif
+  }
+  else
+    future_.wait();
+}
 
 std::future_status TaskflowTaskComposerFuture::waitFor(const std::chrono::duration<double>& duration) const
 {

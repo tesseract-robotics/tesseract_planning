@@ -34,8 +34,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tf
 {
+class Executor;
 class Taskflow;
-}
+}  // namespace tf
 
 namespace tesseract::task_composer
 {
@@ -72,6 +73,11 @@ public:
   void dump(std::ostream& os) const;
 
 private:
+  friend class TaskflowTaskComposerExecutor;
+
+  /** @brief Identify workers of the submitting pool without keeping that pool alive. */
+  std::weak_ptr<tf::Executor> executor_;
+
   /** @brief This is the future return from taskflow executor.run */
   std::shared_future<void> future_;
 
