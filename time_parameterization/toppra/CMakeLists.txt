@@ -1,6 +1,10 @@
 find_package(toppra REQUIRED)
 
-add_library(time_parameterization_toppra src/toppra_parameterization.cpp src/toppra_parameterization_profiles.cpp)
+# The rigid-body dynamics of the torque limits
+find_package(pinocchio 4 REQUIRED)
+
+add_library(time_parameterization_toppra src/rigid_body_dynamics.cpp src/toppra_parameterization.cpp
+                                         src/toppra_parameterization_profiles.cpp)
 add_library(tesseract::time_parameterization_toppra ALIAS time_parameterization_toppra)
 if(NOT WIN32 AND NOT APPLE)
   # Compile the cereal polymorphic-type registration. On Windows and macOS it is registered in the header instead.
@@ -8,7 +12,7 @@ if(NOT WIN32 AND NOT APPLE)
 endif()
 set_target_properties(time_parameterization_toppra PROPERTIES OUTPUT_NAME tesseract_time_parameterization_toppra)
 target_link_libraries(time_parameterization_toppra PUBLIC tesseract::time_parameterization cereal::cereal)
-target_link_libraries(time_parameterization_toppra PRIVATE toppra::toppra Boost::boost)
+target_link_libraries(time_parameterization_toppra PRIVATE toppra::toppra pinocchio::pinocchio Boost::boost)
 target_include_directories(time_parameterization_toppra PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
                                                                "$<INSTALL_INTERFACE:include>")
 target_compile_options(time_parameterization_toppra PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE})
@@ -34,7 +38,11 @@ configure_component(
   COMPONENT time_parameterization_toppra
   NAMESPACE tesseract
   TARGETS time_parameterization_toppra
-  DEPENDENCIES "tesseract_planning COMPONENTS time_parameterization" cereal toppra)
+  DEPENDENCIES
+    "tesseract_planning COMPONENTS time_parameterization"
+    cereal
+    toppra
+    pinocchio)
 
 if(TESSERACT_PACKAGE)
   cpack_component(
