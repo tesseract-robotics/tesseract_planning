@@ -84,7 +84,7 @@ public:
 
 private:
   std::size_t num_threads_;
-  std::unique_ptr<tf::Executor> executor_;
+  std::shared_ptr<tf::Executor> executor_;
 
   std::mutex futures_mutex_;
   std::map<boost::uuids::uuid, std::unique_ptr<TaskComposerFuture>> futures_;

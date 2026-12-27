@@ -113,6 +113,16 @@ if(TESSERACT_BUILD_TASK_COMPOSER_TASKFLOW)
     ENABLE ${TESSERACT_ENABLE_CODE_COVERAGE})
   add_gtest_discover_tests(tesseract_task_composer_taskflow_unit)
   add_dependencies(tesseract_task_composer_taskflow_unit task_composer)
+
+  # A stalled pool can also block its destructor after a timed assertion fails. Give this regression its own process and
+  # an outer deadline.
+  add_executable(tesseract_task_composer_nested_wait_unit taskflow_nested_wait_unit.cpp)
+  target_link_libraries(tesseract_task_composer_nested_wait_unit PRIVATE GTest::Main task_composer_taskflow)
+  target_compile_options(tesseract_task_composer_nested_wait_unit PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE})
+  target_cxx_version(tesseract_task_composer_nested_wait_unit PRIVATE VERSION ${TESSERACT_CXX_VERSION})
+  target_clang_tidy(tesseract_task_composer_nested_wait_unit ENABLE ${TESSERACT_ENABLE_CLANG_TIDY})
+  add_test(NAME tesseract_task_composer_nested_wait_unit COMMAND tesseract_task_composer_nested_wait_unit)
+  set_tests_properties(tesseract_task_composer_nested_wait_unit PROPERTIES TIMEOUT 30)
 endif(TESSERACT_BUILD_TASK_COMPOSER_TASKFLOW)
 
 # Planning Tests

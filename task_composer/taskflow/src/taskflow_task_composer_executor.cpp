@@ -228,13 +228,13 @@ void convertToTaskflow(const TaskComposerTask& task,
 TaskflowTaskComposerExecutor::TaskflowTaskComposerExecutor(size_t num_threads)
   : TaskComposerExecutor("TaskflowExecutor")
   , num_threads_(num_threads)
-  , executor_(std::make_unique<tf::Executor>(num_threads_))
+  , executor_(std::make_shared<tf::Executor>(num_threads_))
 {
 }
 TaskflowTaskComposerExecutor::TaskflowTaskComposerExecutor(std::string name, size_t num_threads)
   : TaskComposerExecutor(std::move(name))
   , num_threads_(num_threads)
-  , executor_(std::make_unique<tf::Executor>(num_threads_))
+  , executor_(std::make_shared<tf::Executor>(num_threads_))
 {
 }
 
@@ -252,7 +252,7 @@ TaskflowTaskComposerExecutor::TaskflowTaskComposerExecutor(std::string name, con
         throw std::runtime_error("TaskflowTaskComposerExecutor: entry 'threads' must be greater than zero");
     }
 
-    executor_ = std::make_unique<tf::Executor>(num_threads_);
+    executor_ = std::make_shared<tf::Executor>(num_threads_);
   }
   catch (const std::exception& e)
   {
@@ -261,7 +261,12 @@ TaskflowTaskComposerExecutor::TaskflowTaskComposerExecutor(std::string name, con
   }
 }
 
-TaskflowTaskComposerExecutor::~TaskflowTaskComposerExecutor() = default;
+TaskflowTaskComposerExecutor::~TaskflowTaskComposerExecutor()
+{
+  // Drain while nested waits can still identify this pool and completion callbacks
+  // can still remove their entries from futures_.
+  executor_->wait_for_all();
+}
 
 void TaskflowTaskComposerExecutor::removeFuture(const boost::uuids::uuid& uuid)
 {
@@ -288,6 +293,7 @@ std::unique_ptr<TaskComposerFuture> TaskflowTaskComposerExecutor::runImpl(const 
   boost::uuids::uuid uuid = boost::uuids::random_generator()();
   std::shared_future<void> f = executor_->run(*taskflow, [this, uuid]() { removeFuture(uuid); });
   auto future = std::make_unique<TaskflowTaskComposerFuture>(f, std::move(taskflow), std::move(context));
+  future->executor_ = executor_;
   futures_[uuid] = future->copy();
   return future;
 }
