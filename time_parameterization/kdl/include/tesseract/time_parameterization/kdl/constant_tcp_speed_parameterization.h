@@ -36,7 +36,9 @@ namespace tesseract::time_parameterization
  *
  * The TCP speed is the speed of the TCP relative to the composite's manipulator info working frame, which the joint
  * group may move as well (e.g. a part held by a positioner). The TCP poses of consecutive waypoints are computed in the
- * working frame. Each segment follows the translation chord and shortest rotation between these poses. Use dense
+ * working frame. Translation follows the chord. A single moving rotary joint on this chain contributes its full turn,
+ * including turns beyond pi. With multiple moving rotary joints the shortest rotation is used only if the sum of
+ * their absolute displacements is at most pi radians. Otherwise add intermediate joint waypoints. Use dense
  * waypoints where the relative TCP path is curved. Chain joints outside the manipulator's joint group, including
  * mimic joints, hold their current environment values, matching the joint group's forward kinematics,
  * e.g. a positioner parked while the arm works on the part it carries (see RelativeTCPKinematics).
@@ -48,7 +50,8 @@ namespace tesseract::time_parameterization
  *
  * Each state waypoint must list every group joint exactly once, in the same order throughout the program, with one
  * finite position per joint. The order may differ from the group's order. Velocities and accelerations use the
- * waypoint order. Invalid waypoints cause compute() to return false before writing any timing or dynamics.
+ * waypoint order. Invalid waypoints, ambiguous coupled turns, nonfinite dynamics and a failure to advance time
+ * on a moving segment cause compute() to return false before writing any timing or dynamics.
  *
  * compute() returns false if the joints move between two waypoints while the TCP does not move relative to the working
  * frame, because such a motion has no TCP path length to time it with.

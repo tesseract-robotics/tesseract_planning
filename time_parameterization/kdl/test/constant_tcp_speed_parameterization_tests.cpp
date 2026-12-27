@@ -1239,6 +1239,123 @@ TEST(ConstantTCPSpeedParameterizationLimits, PureRotation)  // NOLINT
   }
 }
 
+TEST(ConstantTCPSpeedParameterizationLimits, BoundedWristTurnPreservesTravel)  // NOLINT
+{
+  // The tool lies on joint_6's axis. Its angular travel equals the commanded wrist travel, even when
+  // the two endpoint orientations are closer in the opposite direction. A midpoint cannot change it.
+  const auto env = createPositionerEnvironment();
+  const tesseract::common::ManipulatorInfo manip("full_manipulator", "positioner_tool0", "tool0");
+  const auto group = env->getJointGroup(manip.manipulator);
+  const Eigen::Index wrist = jointIndex(*group, "joint_6");
+  const Eigen::VectorXd start = irb2400Configuration(*group);
+  ConstantTCPSpeedParameterization timer("BoundedWristTurn");
+  const auto nominal = createProfile(0.1, 1.0, 0.5, 5.0);
+  const auto scaled = createProfile(0.1, 1.0, 0.5, 5.0);
+  scaled->max_velocity_scaling_factor = 0.5;
+  scaled->max_acceleration_scaling_factor = 0.4;
+
+  for (const auto& profile : { nominal, scaled })
+  {
+    const double speed = profile->max_rotational_velocity * profile->max_velocity_scaling_factor;
+    const double acceleration = profile->max_rotational_acceleration * profile->max_acceleration_scaling_factor;
+    tesseract::common::ProfileDictionary profiles;
+    profiles.addProfile(timer.getName(), DEFAULT_PROFILE_KEY, profile);
+    // Straddle the half-turn boundary and include the long sweep between -2.9 and +2.9 rad.
+    for (double travel : { -5.8, -3.2, -M_PI, -3.0, 3.0, M_PI, 3.2, 5.8 })
+    {
+      const double duration = trapezoidDuration(std::abs(travel), speed, acceleration);
+      for (int segments : { 1, 2, 10 })
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "travel " << travel << " rad, speed " << speed << " rad/s, segments " << segments);
+        auto program = createJointSweep(*group, start, "joint_6", -0.5 * travel, 0.5 * travel, segments);
+        program.setManipulatorInfo(manip);
+        ASSERT_TRUE(timer.compute(program, *env, profiles));
+        ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+        const auto last = static_cast<std::size_t>(segments);
+        ASSERT_EQ(program.size(), last + 1);
+        EXPECT_NEAR(stateAt(program, last).getTime(), duration, TIME_TOL);
+        EXPECT_NEAR(stateAt(program, 0).getAcceleration()[wrist], std::copysign(acceleration, travel), JOINT_PATH_TOL);
+        if (segments > 1)
+        {
+          const auto& midpoint = stateAt(program, last / 2);
+          EXPECT_NEAR(midpoint.getTime(), 0.5 * duration, TIME_TOL);
+          EXPECT_NEAR(midpoint.getVelocity()[wrist], std::copysign(speed, travel), JOINT_PATH_TOL);
+        }
+        for (int i = 0; i <= segments; ++i)
+        {
+          const auto& state = stateAt(program, static_cast<std::size_t>(i));
+          EXPECT_EQ(state.getJointIds(), group->getJointIds());
+          EXPECT_DOUBLE_EQ(state.getPosition()[wrist], -0.5 * travel + travel * i / segments);
+          EXPECT_LE(std::abs(state.getVelocity()[wrist]), speed + JOINT_PATH_TOL);
+          EXPECT_LE(std::abs(state.getAcceleration()[wrist]), acceleration + JOINT_PATH_TOL);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, WindingUsesOnlyRelativeChainAxes)  // NOLINT
+{
+  // Both the wrist and the turntable move. Only the wrist rotates tool0 relative to base_link.
+  // Switching the working frame to the table couples two axes over more than half a turn.
+  addTurntable(*env_);
+  const auto group = env_->getJointGroup(TURNTABLE_GROUP);
+  constexpr double WRIST_END = 2.9;  // rad, the two endpoints are inside the wrist limits and 5.8 rad apart.
+  constexpr double TABLE_END = 0.1;  // rad, a small simultaneous rotation of the working frame.
+  const auto profile = createProfile(0.1, 1.0, 0.5, 5.0);
+  ConstantTCPSpeedParameterization timer(name_);
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, profile);
+  auto program = createJointSweep(*group, irb2400Configuration(*group), "joint_6", -WRIST_END, WRIST_END, 1);
+  auto& last = program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+  last.getPosition()[jointIndex(*group, "table_joint")] = TABLE_END;
+  program.setManipulatorInfo(tesseract::common::ManipulatorInfo(TURNTABLE_GROUP, "table", "tool0"));
+  EXPECT_FALSE(timer.compute(program, *env_, profiles));
+  for (std::size_t i = 0; i < program.size(); ++i)
+  {
+    EXPECT_DOUBLE_EQ(stateAt(program, i).getTime(), 0.0);
+    EXPECT_EQ(stateAt(program, i).getVelocity().size(), 0);
+    EXPECT_EQ(stateAt(program, i).getAcceleration().size(), 0);
+  }
+
+  program.setManipulatorInfo(tesseract::common::ManipulatorInfo(TURNTABLE_GROUP, "base_link", "tool0"));
+  ASSERT_TRUE(timer.compute(program, *env_, profiles));
+  EXPECT_NEAR(
+      stateAt(program, 1).getTime(),
+      trapezoidDuration(2.0 * WRIST_END, profile->max_rotational_velocity, profile->max_rotational_acceleration),
+      TIME_TOL);
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, RejectOverflowInOffChainJointBeforeWriting)  // NOLINT
+{
+  // Exercise the arithmetic range independently of the physical joint limits. The table is outside
+  // the measured chain, so neither the wrist rotation nor the finite FK poses expose its overflow.
+  addTurntable(*env_);
+  const auto group = env_->getJointGroup(TURNTABLE_GROUP);
+  const Eigen::Index table = jointIndex(*group, "table_joint");
+  ConstantTCPSpeedParameterization timer(name_);
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+  const double largest = std::numeric_limits<double>::max();
+  // Overflow the joint subtraction first, then only its derivative for a 0.1 m equivalent path.
+  for (const double travel : { largest, largest / 2.0 })
+  {
+    auto q = irb2400Configuration(*group);
+    q[table] = -travel;
+    auto program = createJointSweep(*group, q, "joint_6", 0.0, 1.0, 1);
+    program.setManipulatorInfo(tesseract::common::ManipulatorInfo(TURNTABLE_GROUP, "base_link", "tool0"));
+    program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>().getPosition()[table] = travel;
+    ASSERT_FALSE(timer.compute(program, *env_, profiles));
+    for (std::size_t i = 0; i < program.size(); ++i)
+    {
+      EXPECT_DOUBLE_EQ(stateAt(program, i).getTime(), 0.0);
+      EXPECT_EQ(stateAt(program, i).getVelocity().size(), 0);
+      EXPECT_EQ(stateAt(program, i).getAcceleration().size(), 0);
+    }
+  }
+}
+
 TEST(ConstantTCPSpeedParameterizationLimits, ScaledTranslationAndRotation)  // NOLINT
 {
   const auto env = createPositionerEnvironment();

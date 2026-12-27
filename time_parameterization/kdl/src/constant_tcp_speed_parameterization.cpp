@@ -62,7 +62,7 @@ constexpr double MIN_JOINT_STEP = 1e-9;
 constexpr double MIN_SEGMENT_LENGTH = 1e-12;
 
 /** @brief Agreement of the two evaluations of the profile duration [s], within one microsecond */
-[[maybe_unused]] constexpr double PROFILE_TIME_TOL = 1e-6;
+constexpr double PROFILE_TIME_TOL = 1e-6;
 
 /** @brief A speed or acceleration limit cannot define a finite, positive profile */
 class InvalidTCPLimitError : public std::runtime_error
@@ -122,6 +122,62 @@ waypointJointOrder(const std::vector<std::reference_wrapper<tesseract::command_l
     }
   }
   return order;
+}
+
+/** @brief A coupled turn is too large to infer its rotation from endpoint poses. */
+class AmbiguousTCPRotationError : public std::runtime_error
+{
+public:
+  using std::runtime_error::runtime_error;
+};
+
+/** @brief Indices of revolute joints on the working-frame to TCP chain, in waypoint order.
+ * @details In the relative Jacobian an angular column is a unit axis or exactly zero for a slide or an
+ * off-chain joint. Its direction can change with configuration but membership is constant.
+ */
+std::vector<Eigen::Index> rotaryColumns(const Eigen::MatrixXd& jacobian)
+{
+  std::vector<Eigen::Index> columns;
+  for (Eigen::Index j = 0; j < jacobian.cols(); ++j)
+    if (!jacobian.col(j).tail<3>().isZero(0.0))
+      columns.push_back(j);
+  return columns;
+}
+
+/** @brief Relative angular travel in radians, preserving the winding of a single moving rotary joint.
+ * @details The sum of absolute joint turns bounds angular travel along a straight joint segment. With
+ * multiple moving axes it cannot exclude a turn beyond pi unless that sum is at most pi. In that case
+ * the ordinary shortest rotation models the segment. Otherwise require intermediate joint waypoints.
+ */
+double segmentRotation(const InstructionsTrajectory& trajectory,
+                       Eigen::Index end_index,
+                       const std::vector<Eigen::Index>& rotary_columns,
+                       const Eigen::Isometry3d& start,
+                       const Eigen::Isometry3d& end)
+{
+  const auto& q0 = trajectory.getPosition(end_index - 1);
+  const auto& q1 = trajectory.getPosition(end_index);
+  double travel_bound = 0.0;
+  std::size_t moving_axes = 0;
+  for (const Eigen::Index j : rotary_columns)
+  {
+    if (q1[j] != q0[j])
+    {
+      travel_bound += std::abs(q1[j] - q0[j]);
+      ++moving_axes;
+    }
+  }
+  if (!std::isfinite(travel_bound))
+    throw AmbiguousTCPRotationError("ConstantTCPSpeedParameterization: nonfinite joint travel at waypoint " +
+                                    std::to_string(end_index));
+  if (moving_axes <= 1)
+    return travel_bound;
+  if (travel_bound > M_PI)
+    throw AmbiguousTCPRotationError("ConstantTCPSpeedParameterization: combined rotary travel exceeds pi radians "
+                                    "between waypoints " +
+                                    std::to_string(end_index - 1) + " and " + std::to_string(end_index) +
+                                    ". Add intermediate joint waypoints");
+  return Eigen::AngleAxisd(start.linear().transpose() * end.linear()).angle();
 }
 
 /** @brief The joints move over a segment while the TCP does not, so there is no TCP path length to time it with */
@@ -262,17 +318,17 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   {
     InstructionsTrajectory trajectory(std::move(flattened));
 
+    const auto rotary_columns = rotaryColumns(kin.calcJacobian(trajectory.getPosition(0)));
     Eigen::Isometry3d start = kin.calcPose(trajectory.getPosition(0));
     std::vector<double> lengths;
     lengths.reserve(static_cast<std::size_t>(trajectory.size() - 1));
     double inverse_max_path_acc = 0.0;
     for (Eigen::Index i = 1; i < trajectory.size(); ++i)
     {
-      // Measure both components directly from FK. KDL::Path_Line can round either small component to zero
-      // even when that component sets the speed or acceleration limit.
+      // KDL::Path_Line can round small components to zero and loses whole turns at the endpoints.
       const Eigen::Isometry3d end = kin.calcPose(trajectory.getPosition(i));
       const double distance = (end.translation() - start.translation()).norm();
-      const double angle = Eigen::AngleAxisd(start.linear().transpose() * end.linear()).angle();
+      const double angle = segmentRotation(trajectory, i, rotary_columns, start, end);
       start = end;
       const double length = std::max(distance, eq_radius * angle);
       lengths.push_back(length);
@@ -308,8 +364,10 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     }
 
     // Create a single trapezoidal profile over the full path
+    checkPositiveFinite(s_total, "total path length");
     checkPositiveFinite(inverse_max_path_acc, "inverse path acceleration limit");
     const double max_path_acc = 1.0 / inverse_max_path_acc;
+    checkPositiveFinite(max_path_acc, "path acceleration limit");
     KDL::VelocityProfile_Trap profile(max_translational_vel, max_path_acc);
     profile.SetProfile(0.0, s_total);
     checkPositiveFinite(profile.Duration(), "profile duration");
@@ -317,10 +375,22 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     // The closed-form timing must agree with KDL's own profile, otherwise the timestamps describe a different profile
     // than profile.Vel(t) / profile.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so
     // timeAtDistance() inherently accounts for eqradius.
-    assert(std::abs(timeAtDistance(s_total, s_total, max_translational_vel, max_path_acc) - profile.Duration()) <
-           PROFILE_TIME_TOL);
+    const double duration = timeAtDistance(s_total, s_total, max_translational_vel, max_path_acc);
+    if (!std::isfinite(duration) || std::abs(duration - profile.Duration()) >= PROFILE_TIME_TOL)
+    {
+      TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: the calculated duration disagrees with the KDL profile");
+      return false;
+    }
 
-    // Update the trajectory
+    // Validate the entire profile before the first write. Store only scalar path samples, independent of joint count.
+    struct PathSample
+    {
+      double time;
+      double speed;
+      double acceleration;
+    };
+    std::vector<PathSample> samples;
+    samples.reserve(static_cast<std::size_t>(trajectory.size()));
     assert(s_end.size() == trajectory.size() - 1);
     for (Eigen::Index i = 0; i < trajectory.size(); ++i)
     {
@@ -336,20 +406,35 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
                          timeAtDistance(
                              s_end[static_cast<std::size_t>(i - 1)], s_total, max_translational_vel, max_path_acc));
 
+      // A repeated waypoint may share a timestamp. A positive segment must advance even on a very long path.
+      const auto segment = is_first ? 0 : static_cast<std::size_t>(i - 1);
+      if (!std::isfinite(t) ||
+          (!is_first && (t < samples.back().time || (lengths[segment] > 0.0 && t <= samples.back().time))))
+      {
+        TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: unrepresentable segment time at waypoint {}", i);
+        return false;
+      }
+
       // Both follow the joint path, q_dot = dq/ds * s_dot and q_dot_dot = dq/ds * s_dot_dot, because dq/ds is constant
       // along a segment. Solving J * q_dot = x_dot instead leaves the joint path: for a redundant group it returns the
       // minimum-norm solution, which moves joints the path holds still. A waypoint takes the segment that ends at it.
-      const Eigen::VectorXd& derivative = dq_ds[is_first ? 0 : static_cast<std::size_t>(i - 1)];
-      Eigen::VectorXd joint_vel = derivative * profile.Vel(t);
+      const Eigen::VectorXd& derivative = dq_ds[segment];
+      const double speed = (is_first || is_last) ? 0.0 : profile.Vel(t);
+      const double acceleration = profile.Acc(t);
+      if (!(derivative * speed).allFinite() || !(derivative * acceleration).allFinite())
+      {
+        TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: nonfinite joint dynamics at waypoint {}", i);
+        return false;
+      }
+      samples.push_back({ t, speed, acceleration });
+    }
 
-      // The trajectory is rest-to-rest by construction. Guard against numerical residue at the end points.
-      if (is_first || is_last)
-        joint_vel.setZero();
-
-      const Eigen::VectorXd joint_acc = derivative * profile.Acc(t);
-
-      // Update the trajectory container
-      trajectory.setData(i, joint_vel, joint_acc, t);
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+      const auto& sample = samples[i];
+      const auto& derivative = dq_ds[i == 0 ? 0 : i - 1];
+      trajectory.setData(
+          static_cast<Eigen::Index>(i), derivative * sample.speed, derivative * sample.acceleration, sample.time);
     }
   }
   catch (KDL::Error& e)
