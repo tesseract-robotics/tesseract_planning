@@ -28,9 +28,11 @@
 namespace tesseract::time_parameterization
 {
 /**
- * @brief Time parameterization based on trapazodal profile leveraging KDL
- * @details This was migrated from scan_n_plan_workshop but believe further improvements are needed.
- * - Does this approach ensure it does not violate the kinematic limits?
+ * @brief Time a TCP path with one rest-to-rest trapezoidal or triangular KDL profile.
+ * @details Each segment is sized by the longer of its translation and rotation times at the scaled speed limits.
+ * The tightest linear or angular acceleration bound over all segments determines the acceleration of the single
+ * profile. These bounds apply along each straight segment. They do not account for changes of direction at corners
+ * or enforce joint limits. Speed and acceleration limits must be finite and positive.
  *
  * The TCP speed is the speed of the TCP relative to the composite's manipulator info working frame, which the joint
  * group may move as well (e.g. a part held by a positioner). The TCP poses of consecutive waypoints are computed in the

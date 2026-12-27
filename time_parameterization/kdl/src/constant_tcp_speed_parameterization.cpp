@@ -45,6 +45,7 @@
 
 // Standard
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace tesseract::time_parameterization
@@ -57,6 +58,23 @@ constexpr double MIN_JOINT_STEP = 1e-9;
 /** @brief Path length below which the TCP does not move [m]: the rounding of forward kinematics at a few meters reach
  */
 constexpr double MIN_SEGMENT_LENGTH = 1e-12;
+
+/** @brief Agreement of the two evaluations of the profile duration [s], within one microsecond */
+[[maybe_unused]] constexpr double PROFILE_TIME_TOL = 1e-6;
+
+/** @brief A speed or acceleration limit cannot define a finite, positive profile */
+class InvalidTCPLimitError : public std::runtime_error
+{
+public:
+  using std::runtime_error::runtime_error;
+};
+
+void checkPositiveFinite(double value, const char* field)
+{
+  if (!std::isfinite(value) || value <= 0.0)
+    throw InvalidTCPLimitError(std::string("ConstantTCPSpeedParameterization: ") + field +
+                               " must be finite and greater than zero");
+}
 
 /** @brief The joints move over a segment while the TCP does not, so there is no TCP path length to time it with */
 class StationaryTCPSegmentError : public std::runtime_error
@@ -156,27 +174,13 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   if (!ci_profile)
     throw std::runtime_error("ConstantTCPSpeedParameterization: Invalid composite profile");
 
-  if (ci_profile->max_translational_velocity < 0.0)
-    throw std::runtime_error("ConstantTCPSpeedParameterization, max_translational_velocity must be greater than zero!");
-
-  if (ci_profile->max_rotational_velocity < 0.0)
-    throw std::runtime_error("ConstantTCPSpeedParameterization, max_rotational_velocity must be greater than zero!");
-
-  if (ci_profile->max_translational_acceleration < 0.0)
-    throw std::runtime_error("ConstantTCPSpeedParameterization, max_translational_acceleration must be greater than "
-                             "zero!");
-
-  if (ci_profile->max_rotational_acceleration < 0.0)
-    throw std::runtime_error("ConstantTCPSpeedParameterization, max_rotational_acceleration must be greater than "
-                             "zero!");
-
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_velocity_scaling_factor > 0.0) && (ci_profile->max_velocity_scaling_factor <= 1.0)))
-    throw std::runtime_error("ConstantTCPSpeedParameterization, velocity scale factor must be greater than zero!");
+    throw InvalidTCPLimitError("ConstantTCPSpeedParameterization: velocity scale factor must be in (0, 1]");
 
   // NOLINTNEXTLINE(readability-simplify-boolean-expr)
   if (!((ci_profile->max_acceleration_scaling_factor > 0.0) && (ci_profile->max_acceleration_scaling_factor <= 1.0)))
-    throw std::runtime_error("ConstantTCPSpeedParameterization, acceleration scale factor must be greater than zero!");
+    throw InvalidTCPLimitError("ConstantTCPSpeedParameterization: acceleration scale factor must be in (0, 1]");
 
   // Compute
   const double max_translational_vel = ci_profile->max_velocity_scaling_factor * ci_profile->max_translational_velocity;
@@ -185,9 +189,15 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   const double max_rotational_vel = ci_profile->max_velocity_scaling_factor * ci_profile->max_rotational_velocity;
   const double max_rotational_acc =
       ci_profile->max_acceleration_scaling_factor * ci_profile->max_rotational_acceleration;
-  const double eqr_vel = max_translational_vel / max_rotational_vel;  // from velocity ratio
-  const double eqr_acc = max_translational_acc / max_rotational_acc;  // from acceleration ratio
-  const double eq_radius = std::min(eqr_vel, eqr_acc);
+  checkPositiveFinite(max_translational_vel, "scaled max_translational_velocity");
+  checkPositiveFinite(max_rotational_vel, "scaled max_rotational_velocity");
+  checkPositiveFinite(max_translational_acc, "scaled max_translational_acceleration");
+  checkPositiveFinite(max_rotational_acc, "scaled max_rotational_acceleration");
+
+  // Path_Line measures each segment as max(distance, radius * angle). At path speed v its duration is then
+  // max(distance / v, angle / omega), so both speed limits hold and the slower component sets the pace.
+  const double eq_radius = max_translational_vel / max_rotational_vel;
+  checkPositiveFinite(eq_radius, "equivalent radius");
 
   // The TCP speed is measured relative to the working frame, which the joint group may move as well (e.g. a part on a
   // positioner). The poses below are all TCP relative to the working frame.
@@ -203,6 +213,7 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
     KDL::Path_Composite path;
     std::vector<double> lengths;
+    double inverse_max_path_acc = 0.0;
     for (Eigen::Index i = 1; i < trajectory.size(); ++i)
     {
       // Perform FK to get Cartesian poses
@@ -221,13 +232,24 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
       // Add the segment to the full path
       lengths.push_back(segment->PathLength());
       path.Add(segment);
+
+      // On a line with single-axis rotation the twist per unit path length is constant. Multiplying it by
+      // s_ddot gives the two accelerations. Take the tightest bound over the whole path, in reciprocal form
+      // so a component that does not move contributes zero. Repeated waypoints impose no bound.
+      if (lengths.back() > 0.0)
+      {
+        const KDL::Twist tangent = segment->Vel(0.0, 1.0);
+        const auto magnitude = [](const KDL::Vector& v) { return std::hypot(v.x(), v.y(), v.z()); };
+        inverse_max_path_acc = std::max({ inverse_max_path_acc,
+                                          magnitude(tangent.vel) / max_translational_acc,
+                                          magnitude(tangent.rot) / max_rotational_acc });
+      }
     }
 
     // The joint path as a function of the TCP path length s, which the profile below turns into a function of time
     const std::vector<Eigen::VectorXd> dq_ds = computeJointPathDerivatives(trajectory, lengths);
 
-    // Total "distance" in s-domain (linear + eqradius*rotational)
-    double s_total = path.PathLength();
+    const double s_total = path.PathLength();
 
     // A stationary trajectory (a single waypoint, or all waypoints at the same joint positions) is valid: there is
     // nothing to time, so parameterize it with zero dynamics like the other time parameterizations do.
@@ -242,8 +264,11 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     }
 
     // Create a single trapezoidal profile over the full path
-    KDL::VelocityProfile_Trap profile(max_translational_vel, max_translational_acc);
+    checkPositiveFinite(inverse_max_path_acc, "inverse path acceleration limit");
+    const double max_path_acc = 1.0 / inverse_max_path_acc;
+    KDL::VelocityProfile_Trap profile(max_translational_vel, max_path_acc);
     profile.SetProfile(0.0, s_total);
+    checkPositiveFinite(profile.Duration(), "profile duration");
 
     // Get end-distances of each segment
     const auto nseg = static_cast<std::size_t>(path.GetNrOfSegments());
@@ -254,8 +279,8 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     // The closed-form timing must agree with KDL's own profile, otherwise the timestamps describe a different profile
     // than profile.Vel(t) / profile.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so
     // timeAtDistance() inherently accounts for eqradius.
-    assert(std::abs(timeAtDistance(s_total, s_total, max_translational_vel, max_translational_acc) -
-                    profile.Duration()) < 1e-6);
+    assert(std::abs(timeAtDistance(s_total, s_total, max_translational_vel, max_path_acc) - profile.Duration()) <
+           PROFILE_TIME_TOL);
 
     // Update the trajectory
     assert(s_end.size() == trajectory.size() - 1);
@@ -269,10 +294,9 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
       const double t =
           is_first ?
               0.0 :
-              (is_last ?
-                   profile.Duration() :
-                   timeAtDistance(
-                       s_end[static_cast<std::size_t>(i - 1)], s_total, max_translational_vel, max_translational_acc));
+              (is_last ? profile.Duration() :
+                         timeAtDistance(
+                             s_end[static_cast<std::size_t>(i - 1)], s_total, max_translational_vel, max_path_acc));
 
       // Both follow the joint path, q_dot = dq/ds * s_dot and q_dot_dot = dq/ds * s_dot_dot, because dq/ds is constant
       // along a segment. Solving J * q_dot = x_dot instead leaves the joint path: for a redundant group it returns the
