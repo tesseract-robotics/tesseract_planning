@@ -30,6 +30,8 @@
 #include <tesseract/kinematics/joint_group.h>
 #include <tesseract/environment/environment.h>
 #include <tesseract/command_language/composite_instruction.h>
+#include <tesseract/command_language/poly/move_instruction_poly.h>
+#include <tesseract/command_language/poly/state_waypoint_poly.h>
 
 // KDL SDK
 #include <kdl/velocityprofile_trap.hpp>
@@ -41,8 +43,12 @@
 // Standard
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace tesseract::time_parameterization
 {
@@ -70,6 +76,52 @@ void checkPositiveFinite(double value, const char* field)
   if (!std::isfinite(value) || value <= 0.0)
     throw InvalidTCPLimitError(std::string("ConstantTCPSpeedParameterization: ") + field +
                                " must be finite and greater than zero");
+}
+
+/**
+ * @brief Verify the common joint order before computing FK or writing dynamics.
+ * @details A permutation of the group's joints is valid. The order must stay fixed because the joint path
+ * derivatives subtract consecutive position vectors and the outputs use those same columns.
+ */
+std::optional<std::vector<tesseract::common::JointId>>
+waypointJointOrder(const std::vector<std::reference_wrapper<tesseract::command_language::InstructionPoly>>& moves,
+                   const std::vector<tesseract::common::JointId>& group_ids)
+{
+  using namespace tesseract::command_language;
+  std::vector<tesseract::common::JointId> order;
+  for (std::size_t i = 0; i < moves.size(); ++i)
+  {
+    const auto& waypoint = moves[i].get().as<MoveInstructionPoly>().getWaypoint();
+    if (!waypoint.isStateWaypoint())
+    {
+      TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: waypoint {} must be a state waypoint", i);
+      return std::nullopt;
+    }
+
+    const auto& state = waypoint.as<StateWaypointPoly>();
+    if (i == 0)
+    {
+      order = state.getJointIds();
+      if (!std::is_permutation(order.begin(), order.end(), group_ids.begin(), group_ids.end()))
+      {
+        TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: waypoint 0 must list each group joint exactly once");
+        return std::nullopt;
+      }
+    }
+    else if (state.getJointIds() != order)
+    {
+      TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: waypoint {} must match waypoint 0's joint order", i);
+      return std::nullopt;
+    }
+
+    const auto& position = state.getPosition();
+    if (position.size() != static_cast<Eigen::Index>(order.size()) || !position.allFinite())
+    {
+      TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: waypoint {} needs one finite position per joint", i);
+      return std::nullopt;
+    }
+  }
+  return order;
 }
 
 /** @brief The joints move over a segment while the TCP does not, so there is no TCP path length to time it with */
@@ -195,16 +247,20 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
   const double eq_radius = max_translational_vel / max_rotational_vel;
   checkPositiveFinite(eq_radius, "equivalent radius");
 
+  const auto joint_ids = waypointJointOrder(flattened, jg->getJointIds());
+  if (!joint_ids)
+    return false;
+
   // The TCP speed is measured relative to the working frame, which the joint group may move as well (e.g. a part on a
   // positioner). The poses below are all TCP relative to the working frame.
   // Chain joints outside the joint group, including mimic joints, hold their current environment values, as they do in
   // the joint group.
   RelativeTCPKinematics kin =
-      RelativeTCPKinematics::build(env, jg->getJointIds(), manip_info.working_frame, manip_info.tcp_frame, tcp_offset);
+      RelativeTCPKinematics::build(env, *joint_ids, manip_info.working_frame, manip_info.tcp_frame, tcp_offset);
 
   try
   {
-    InstructionsTrajectory trajectory(composite_instruction);
+    InstructionsTrajectory trajectory(std::move(flattened));
 
     Eigen::Isometry3d start = kin.calcPose(trajectory.getPosition(0));
     std::vector<double> lengths;

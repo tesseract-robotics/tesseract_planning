@@ -1122,6 +1122,112 @@ void checkStraightTCPSweep(const tesseract::environment::Environment& env,
   EXPECT_NEAR(stateAt(program, 0).getAcceleration()[wrist], angle * acceleration, JOINT_PATH_TOL);
 }
 
+TEST(ConstantTCPSpeedParameterizationLimits, PermutedSlideAndWrist)  // NOLINT
+{
+  const auto env = createPositionerEnvironment();
+  const tesseract::common::ManipulatorInfo manip("full_manipulator", "positioner_tool0", "tool0");
+  const auto group = env->getJointGroup(manip.manipulator);
+  auto ids = group->getJointIds();
+  // The slide occupies the column the group uses for the wrist. Its displacement is in metres.
+  const Eigen::Index slide = jointIndex(*group, "joint_6");
+  const Eigen::Index wrist = jointIndex(*group, "positioner_joint_2");
+  std::swap(ids[static_cast<std::size_t>(slide)], ids[static_cast<std::size_t>(wrist)]);
+  constexpr std::size_t SEGMENTS = 10;
+  constexpr double TRAVEL_M = 0.1;
+  CompositeInstruction program;
+  program.setManipulatorInfo(manip);
+  for (std::size_t i = 0; i <= SEGMENTS; ++i)
+  {
+    StateWaypoint waypoint{ ids, Eigen::VectorXd::Zero(group->numJoints()) };
+    waypoint.getPosition()[slide] = TRAVEL_M * static_cast<double>(i) / SEGMENTS;
+    program.push_back(MoveInstruction(waypoint, MoveInstructionType::FREESPACE));
+  }
+
+  ConstantTCPSpeedParameterization timer("PermutedSlideAndWrist");
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(timer.getName(), DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+  ASSERT_TRUE(timer.compute(program, *env, profiles));
+  ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+  EXPECT_NEAR(stateAt(program, SEGMENTS).getTime(), trapezoidDuration(TRAVEL_M, 0.1, 0.5), TIME_TOL);
+  EXPECT_NEAR(stateAt(program, 0).getAcceleration()[slide], 0.5, JOINT_PATH_TOL);
+  EXPECT_NEAR(stateAt(program, SEGMENTS / 2).getVelocity()[slide], 0.1, JOINT_PATH_TOL);
+  for (std::size_t i = 0; i <= SEGMENTS; ++i)
+  {
+    const auto& state = stateAt(program, i);
+    EXPECT_EQ(state.getJointIds(), ids);
+    EXPECT_DOUBLE_EQ(state.getPosition()[slide], TRAVEL_M * static_cast<double>(i) / SEGMENTS);
+    EXPECT_DOUBLE_EQ(state.getPosition()[wrist], 0.0);
+    EXPECT_DOUBLE_EQ(state.getVelocity()[wrist], 0.0);
+    EXPECT_DOUBLE_EQ(state.getAcceleration()[wrist], 0.0);
+  }
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, InvalidWaypointLeavesProgramUntimed)  // NOLINT
+{
+  addTurntable(*env_);  // A real joint in the scene, outside the arm group.
+  ConstantTCPSpeedParameterization timer(name_);
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+  auto check_rejected = [&](const char* description, const auto& change) {
+    SCOPED_TRACE(description);
+    CompositeInstruction program = createStraightTrajectory();
+    program.setManipulatorInfo(manip_);
+    for (std::size_t i = 0; i < program.size(); ++i)
+    {
+      auto& state = program.at(i).as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+      change(state, i + 1 == program.size());
+    }
+
+    EXPECT_FALSE(timer.compute(program, *env_, profiles));
+    for (std::size_t i = 0; i < program.size(); ++i)
+    {
+      const auto& state = stateAt(program, i);
+      EXPECT_EQ(state.getVelocity().size(), 0);
+      EXPECT_EQ(state.getAcceleration().size(), 0);
+      EXPECT_DOUBLE_EQ(state.getTime(), 0.0);
+    }
+  };
+  check_rejected("duplicate", [](StateWaypointPoly& state, bool) { state.getJointIds()[0] = state.getJointIds()[1]; });
+  check_rejected("wrong group", [](StateWaypointPoly& state, bool) {
+    state.getJointIds().back() = tesseract::common::JointId("table_joint");
+  });
+  check_rejected("order changes", [](StateWaypointPoly& state, bool last) {
+    if (last)
+      std::swap(state.getJointIds()[0], state.getJointIds()[1]);
+  });
+  check_rejected("missing label", [](StateWaypointPoly& state, bool last) {
+    if (last)
+      state.getJointIds().pop_back();
+  });
+  check_rejected("missing position", [](StateWaypointPoly& state, bool last) {
+    if (last)
+      state.getPosition().conservativeResize(state.getPosition().size() - 1);
+  });
+  check_rejected("nonfinite position", [](StateWaypointPoly& state, bool last) {
+    if (last)
+      state.getPosition()[0] = std::numeric_limits<double>::quiet_NaN();
+  });
+}
+
+TEST_F(ConstantTCPSpeedParameterizationUnit, NonfiniteJointOutsideTCPChain)  // NOLINT
+{
+  // FK of the arm ignores the table, but its position still enters the joint path derivatives.
+  addTurntable(*env_);
+  const tesseract::common::ManipulatorInfo manip(TURNTABLE_GROUP, "base_link", "tool0");
+  const auto group = env_->getJointGroup(manip.manipulator);
+  CompositeInstruction program = createJointSweep(*group, irb2400Configuration(*group), "joint_1", 0.0, 0.1, 2);
+  program.setManipulatorInfo(manip);
+  auto& last = program.back().as<MoveInstructionPoly>().getWaypoint().as<StateWaypointPoly>();
+  last.getPosition()[jointIndex(*group, "table_joint")] = std::numeric_limits<double>::infinity();
+
+  ConstantTCPSpeedParameterization timer(name_);
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(name_, DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+  EXPECT_FALSE(timer.compute(program, *env_, profiles));
+  EXPECT_EQ(stateAt(program, 0).getVelocity().size(), 0);
+  EXPECT_EQ(last.getAcceleration().size(), 0);
+}
+
 TEST(ConstantTCPSpeedParameterizationLimits, PureRotation)  // NOLINT
 {
   const auto env = createPositionerEnvironment();

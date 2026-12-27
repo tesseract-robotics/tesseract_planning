@@ -46,6 +46,10 @@ namespace tesseract::time_parameterization
  * the profile gives it, so on a curved relative TCP path, where the TCP travels the longer arc, its speed at a waypoint
  * exceeds the profile speed by the ratio of arc to chord, e.g. 0.04% for 0.1 rad steps about a fixed axis.
  *
+ * Each state waypoint must list every group joint exactly once, in the same order throughout the program, with one
+ * finite position per joint. The order may differ from the group's order. Velocities and accelerations use the
+ * waypoint order. Invalid waypoints cause compute() to return false before writing any timing or dynamics.
+ *
  * compute() returns false if the joints move between two waypoints while the TCP does not move relative to the working
  * frame, because such a motion has no TCP path length to time it with.
  */
