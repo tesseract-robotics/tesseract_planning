@@ -387,9 +387,8 @@ TEST_F(ContactCheckProgramTest, DiscreteSingleStateIsTime0)  // NOLINT
                              << counts.str();
 }
 
-// The LVS discrete walk subdivides each segment and steps over the sub-states. On the last segment it
-// runs one further than on the others, so the program's final state is reached by the walk itself and
-// typed Time1 -- no separate end-state check is involved.
+// The LVS discrete walk subdivides each segment and steps over the sub-states. The program's final state
+// is checked as its own step (the last entry of the results, as checkTrajectory documents) and typed Time1.
 TEST_F(ContactCheckProgramTest, LvsDiscreteWalkEndStateIsTime1)  // NOLINT
 {
   const auto state_solver = env->getStateSolver();
@@ -408,8 +407,7 @@ TEST_F(ContactCheckProgramTest, LvsDiscreteWalkEndStateIsTime1)  // NOLINT
 
   ASSERT_FALSE(contacts.empty());
   const CcTypeCounts counts = checkCcTypeInvariants(contacts);
-  EXPECT_GT(counts.time1, 0) << "The walk reaches the program's final state on the last segment. Types seen: "
-                             << counts.str();
+  EXPECT_GT(counts.time1, 0) << "The program's final state is checked and typed Time1. Types seen: " << counts.str();
   EXPECT_GT(counts.time0, 0) << "Types seen: " << counts.str();
 }
 

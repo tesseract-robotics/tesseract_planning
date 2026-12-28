@@ -83,13 +83,20 @@ bool formatProgram(tesseract::command_language::CompositeInstruction& composite_
                    const tesseract::environment::Environment& env);
 
 /**
- * @brief Should perform a continuous collision check over the trajectory.
- * @param contacts A vector of vector of ContactMap where each index corresponds to a timestep
+ * @brief Perform a continuous collision check over the program.
+ *
+ * The program's move instructions are flattened into one joint trajectory and checked with
+ * tesseract::environment::checkTrajectory, so results follow its indexing: contacts has one entry per segment, and
+ * an LVS step's total_substeps is the number of casts the walk visits.
+ *
+ * @param contacts A vector of ContactResultMap where each index corresponds to a segment of the trajectory
  * @param manager A continuous contact manager
  * @param state_solver The environment state solver
  * @param program The program to check for contacts
  * @param config CollisionCheckConfig used to specify collision check settings
  * @return ContactTrajectoryResults containing contact step/substep locations and joint values.
+ * @throws InconsistentJointIdsError if the waypoints do not all name the same set of joints
+ * @throws JointPositionSizeError if a waypoint does not hold one value per joint id
  */
 tesseract::collision::ContactTrajectoryResults
 contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contacts,
@@ -99,13 +106,21 @@ contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contact
                     const tesseract::collision::CollisionCheckConfig& config);
 
 /**
- * @brief Should perform a discrete collision check over the trajectory
- * @param contacts A vector of vector of ContactMap where each index corresponds to a timestep
- * @param manager A continuous contact manager
+ * @brief Perform a discrete collision check over the program.
+ *
+ * The program's move instructions are flattened into one joint trajectory and checked with
+ * tesseract::environment::checkTrajectory, so results follow its indexing: contacts has one entry per trajectory
+ * state, the final state included as its own entry and step, and an LVS step's total_substeps is the number of
+ * sub-states the walk visits.
+ *
+ * @param contacts A vector of ContactResultMap where each index corresponds to a trajectory state
+ * @param manager A discrete contact manager
  * @param state_solver The environment state solver
  * @param program The program to check for contacts
  * @param config CollisionCheckConfig used to specify collision check settings
  * @return ContactTrajectoryResults containing contact step/substep locations and joint values.
+ * @throws InconsistentJointIdsError if the waypoints do not all name the same set of joints
+ * @throws JointPositionSizeError if a waypoint does not hold one value per joint id
  */
 tesseract::collision::ContactTrajectoryResults
 contactCheckProgram(std::vector<tesseract::collision::ContactResultMap>& contacts,
