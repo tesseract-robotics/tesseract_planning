@@ -36,7 +36,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::motion_planners
 {
-class DescartesVertexEvaluator;
 class DescartesCollision;
 
 template <typename FloatType>
@@ -51,7 +50,9 @@ public:
    * @param collision The collision interface
    * @param robot_tcp The robot tcp to be used.
    * @param allow_collision If true and no valid solution was found it will return the best of the worst
-   * @param is_valid This is a user defined function to filter out solution
+   * @param use_redundant_joint_solutions If true, add the redundant solutions of each valid IK solution
+   * @details The sampler keeps every IK solution the kinematic group returns that passes the collision check. Filter
+   * the samples further with a descartes_light::StateEvaluator, which the solver applies before it builds edges.
    */
   DescartesRobotSampler(tesseract::common::LinkId target_working_frame,
                         const Eigen::Isometry3d& target_pose,  // NOLINT(modernize-pass-by-value)
@@ -61,7 +62,6 @@ public:
                         tesseract::common::LinkId tcp_frame,
                         const Eigen::Isometry3d& tcp_offset,  // NOLINT(modernize-pass-by-value)
                         bool allow_collision,
-                        std::shared_ptr<DescartesVertexEvaluator> is_valid,
                         bool use_redundant_joint_solutions);
 
   std::vector<descartes_light::StateSample<FloatType>> sample() const override;
@@ -101,9 +101,6 @@ private:
 
   /** @brief The seed for inverse kinematics which is zeros */
   Eigen::VectorXd ik_seed_;
-
-  /** @brief This is the vertex evaluator to filter out solution */
-  std::shared_ptr<DescartesVertexEvaluator> is_valid_;
 
   /** @brief Should redundant solutions be used */
   bool use_redundant_joint_solutions_{ false };
