@@ -87,12 +87,14 @@ public:
   std::unique_ptr<descartes_light::WaypointSampler<FloatType>>
   createWaypointSampler(const tesseract::command_language::MoveInstructionPoly& move_instruction,
                         const tesseract::common::ManipulatorInfo& composite_manip_info,
-                        const std::shared_ptr<const tesseract::environment::Environment>& env) const override;
+                        const std::shared_ptr<const tesseract::environment::Environment>& env,
+                        DescartesCollisionCache<FloatType>& collision_cache) const override;
 
   std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>>
   createEdgeEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,
                       const tesseract::common::ManipulatorInfo& composite_manip_info,
-                      const std::shared_ptr<const tesseract::environment::Environment>& env) const override;
+                      const std::shared_ptr<const tesseract::environment::Environment>& env,
+                      DescartesCollisionCache<FloatType>& collision_cache) const override;
 
   std::unique_ptr<descartes_light::StateEvaluator<FloatType>>
   createStateEvaluator(const tesseract::command_language::MoveInstructionPoly& move_instruction,

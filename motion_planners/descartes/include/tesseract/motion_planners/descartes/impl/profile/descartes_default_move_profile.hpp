@@ -37,6 +37,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/motion_planners/descartes/impl/profile/descartes_profile.hpp>
 #include <tesseract/motion_planners/descartes/descartes_robot_sampler.h>
 #include <tesseract/motion_planners/descartes/descartes_collision.h>
+#include <tesseract/motion_planners/descartes/descartes_collision_cache.h>
 #include <tesseract/motion_planners/descartes/descartes_collision_edge_evaluator.h>
 #include <tesseract/motion_planners/descartes/descartes_vertex_evaluator.h>
 
@@ -81,7 +82,8 @@ std::unique_ptr<descartes_light::WaypointSampler<FloatType>>
 DescartesDefaultMoveProfile<FloatType>::createWaypointSampler(
     const tesseract::command_language::MoveInstructionPoly& move_instruction,
     const tesseract::common::ManipulatorInfo& composite_manip_info,
-    const std::shared_ptr<const tesseract::environment::Environment>& env) const
+    const std::shared_ptr<const tesseract::environment::Environment>& env,
+    DescartesCollisionCache<FloatType>& collision_cache) const
 {
   // If plan instruction has manipulator information then use it over the one provided by the composite.
   tesseract::common::ManipulatorInfo manip_info =
@@ -114,8 +116,8 @@ DescartesDefaultMoveProfile<FloatType>::createWaypointSampler(
 
   DescartesCollision::Ptr descartes_collision = nullptr;
   if (enable_collision)
-    descartes_collision = std::make_shared<DescartesCollision>(
-        *env, manip, vertex_contact_manager_config, vertex_collision_check_config, debug);
+    descartes_collision =
+        collision_cache.getCollision(manip, vertex_contact_manager_config, vertex_collision_check_config, debug);
 
   auto ve = createVertexEvaluator(move_instruction, manip, env);
   auto pose_sampler = createPoseSampler(move_instruction, manip, env);
@@ -136,7 +138,8 @@ template <typename FloatType>
 std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>> DescartesDefaultMoveProfile<FloatType>::createEdgeEvaluator(
     const tesseract::command_language::MoveInstructionPoly& move_instruction,
     const tesseract::common::ManipulatorInfo& composite_manip_info,
-    const std::shared_ptr<const tesseract::environment::Environment>& env) const
+    const std::shared_ptr<const tesseract::environment::Environment>& env,
+    DescartesCollisionCache<FloatType>& collision_cache) const
 {
   // If plan instruction has manipulator information then use it over the one provided by the composite.
   tesseract::common::ManipulatorInfo manip_info =
@@ -155,8 +158,8 @@ std::unique_ptr<descartes_light::EdgeEvaluator<FloatType>> DescartesDefaultMoveP
   auto compound_evaluator = std::make_unique<descartes_light::CompoundEdgeEvaluator<FloatType>>();
   compound_evaluator->evaluators.push_back(
       std::make_shared<descartes_light::EuclideanDistanceEdgeEvaluator<FloatType>>());
-  compound_evaluator->evaluators.push_back(std::make_shared<DescartesCollisionEdgeEvaluator<FloatType>>(
-      *env, manip, edge_contact_manager_config, edge_collision_check_config, allow_collision, debug));
+  compound_evaluator->evaluators.push_back(collision_cache.getEdgeEvaluator(
+      manip, edge_contact_manager_config, edge_collision_check_config, allow_collision, debug));
 
   return compound_evaluator;
 }
