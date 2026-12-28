@@ -370,13 +370,14 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     checkPositiveFinite(max_path_acc, "path acceleration limit");
     KDL::VelocityProfile_Trap profile(max_translational_vel, max_path_acc);
     profile.SetProfile(0.0, s_total);
-    checkPositiveFinite(profile.Duration(), "profile duration");
+    const double profile_duration = profile.Duration();
+    checkPositiveFinite(profile_duration, "profile duration");
 
     // The closed-form timing must agree with KDL's own profile, otherwise the timestamps describe a different profile
     // than profile.Vel(t) / profile.Acc(t). Note: s_end and s_total already include eqradius scaling for rotations, so
     // timeAtDistance() inherently accounts for eqradius.
     const double duration = timeAtDistance(s_total, s_total, max_translational_vel, max_path_acc);
-    if (!std::isfinite(duration) || std::abs(duration - profile.Duration()) >= PROFILE_TIME_TOL)
+    if (!std::isfinite(duration) || std::abs(duration - profile_duration) >= PROFILE_TIME_TOL)
     {
       TESSERACT_LOG_ERROR("ConstantTCPSpeedParameterization: the calculated duration disagrees with the KDL profile");
       return false;
@@ -394,20 +395,17 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
     assert(s_end.size() == trajectory.size() - 1);
     for (Eigen::Index i = 0; i < trajectory.size(); ++i)
     {
-      // Compute the joint velocity and acceleration
       const bool is_first = (i == 0);
-      const bool is_last = (i == trajectory.size() - 1);
-
-      // The last waypoint is pinned to the profile duration to avoid any rounding gap with KDL's internal duration
-      const double t =
-          is_first ?
-              0.0 :
-              (is_last ? profile.Duration() :
-                         timeAtDistance(
-                             s_end[static_cast<std::size_t>(i - 1)], s_total, max_translational_vel, max_path_acc));
-
-      // A repeated waypoint may share a timestamp. A positive segment must advance even on a very long path.
       const auto segment = is_first ? 0 : static_cast<std::size_t>(i - 1);
+      const double s = is_first ? 0.0 : s_end[segment];
+      const bool at_start = (s == 0.0);
+      const bool at_end = (s == s_total);
+
+      // All waypoints at a profile endpoint share its exact KDL time, including repeated waypoints.
+      const double t =
+          at_start ? 0.0 : (at_end ? profile_duration : timeAtDistance(s, s_total, max_translational_vel, max_path_acc));
+
+      // A positive segment must advance time even if its length rounded away in the cumulative distance.
       if (!std::isfinite(t) ||
           (!is_first && (t < samples.back().time || (lengths[segment] > 0.0 && t <= samples.back().time))))
       {
@@ -419,7 +417,7 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
       // along a segment. Solving J * q_dot = x_dot instead leaves the joint path: for a redundant group it returns the
       // minimum-norm solution, which moves joints the path holds still. A waypoint takes the segment that ends at it.
       const Eigen::VectorXd& derivative = dq_ds[segment];
-      const double speed = (is_first || is_last) ? 0.0 : profile.Vel(t);
+      const double speed = (at_start || at_end) ? 0.0 : profile.Vel(t);
       const double acceleration = profile.Acc(t);
       if (!(derivative * speed).allFinite() || !(derivative * acceleration).allFinite())
       {

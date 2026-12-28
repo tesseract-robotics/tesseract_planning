@@ -1239,6 +1239,107 @@ TEST(ConstantTCPSpeedParameterizationLimits, PureRotation)  // NOLINT
   }
 }
 
+TEST(ConstantTCPSpeedParameterizationLimits, RepeatedWristWaypoints)  // NOLINT
+{
+  const auto env = createPositionerEnvironment();
+  const tesseract::common::ManipulatorInfo manip("full_manipulator", "positioner_tool0", "tool0");
+  const auto group = env->getJointGroup(manip.manipulator);
+  const Eigen::Index wrist = jointIndex(*group, "joint_6");
+  const Eigen::VectorXd start = irb2400Configuration(*group);
+  ConstantTCPSpeedParameterization timer("RepeatedWristWaypoints");
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(timer.getName(), DEFAULT_PROFILE_KEY, createProfile(0.1, 1.0, 0.5, 5.0));
+
+  struct RepeatCase
+  {
+    int segments;
+    std::size_t waypoint;
+  };
+  constexpr std::array<RepeatCase, 3> cases{ { { 1, 0 }, { 2, 1 }, { 1, 1 } } };
+  // Signed triangular and trapezoidal wrist profiles, with and without a repeated waypoint.
+  for (const double travel : { 0.07, -0.07, 1.0, -1.0 })
+  {
+    const double duration = trapezoidDuration(std::abs(travel), 1.0, 5.0);
+    const double wrist_acceleration = std::copysign(5.0, travel);
+    for (const auto& [segments, repeated] : cases)
+    {
+      SCOPED_TRACE(::testing::Message() << "wrist travel " << travel << ", segments " << segments << ", repeat "
+                                        << repeated);
+      const auto sweep = createJointSweep(*group, start, "joint_6", 0.0, travel, segments);
+      auto reference = sweep;
+      reference.setManipulatorInfo(manip);
+      ASSERT_TRUE(timer.compute(reference, *env, profiles));
+      CompositeInstruction program;
+      program.setManipulatorInfo(manip);
+      for (std::size_t i = 0; i < sweep.size(); ++i)
+      {
+        program.push_back(sweep.at(i));
+        if (i == repeated)
+          program.push_back(sweep.at(i));
+      }
+
+      ASSERT_TRUE(timer.compute(program, *env, profiles));
+      ASSERT_TRUE(checkForVelocityAndAcceleration(program));
+      const auto& first = stateAt(program, 0);
+      const auto& last = stateAt(program, program.size() - 1);
+      EXPECT_DOUBLE_EQ(first.getTime(), 0.0);
+      EXPECT_NEAR(last.getTime(), duration, TIME_TOL);
+      EXPECT_EQ(last.getTime(), stateAt(reference, reference.size() - 1).getTime());
+      EXPECT_DOUBLE_EQ(first.getVelocity().norm(), 0.0);
+      EXPECT_DOUBLE_EQ(last.getVelocity().norm(), 0.0);
+      EXPECT_NEAR(first.getAcceleration()[wrist], wrist_acceleration, JOINT_PATH_TOL);
+      EXPECT_NEAR(last.getAcceleration()[wrist], -wrist_acceleration, JOINT_PATH_TOL);
+
+      const auto& before = stateAt(program, repeated);
+      const auto& after = stateAt(program, repeated + 1);
+      EXPECT_EQ(before.getTime(), after.getTime());
+      EXPECT_DOUBLE_EQ((before.getVelocity() - after.getVelocity()).norm(), 0.0);
+      EXPECT_DOUBLE_EQ((before.getAcceleration() - after.getAcceleration()).norm(), 0.0);
+      if (segments == 2)
+      {
+        EXPECT_NEAR(before.getTime(), 0.5 * duration, TIME_TOL);
+        const double peak_velocity = std::copysign(std::min(1.0, std::sqrt(5.0 * std::abs(travel))), travel);
+        EXPECT_NEAR(before.getVelocity()[wrist], peak_velocity, JOINT_PATH_TOL);
+      }
+    }
+  }
+}
+
+TEST(ConstantTCPSpeedParameterizationLimits, RejectCollapsedPositiveSlide)  // NOLINT
+{
+  const auto env = createPositionerEnvironment();
+  const tesseract::common::ManipulatorInfo manip("full_manipulator", "positioner_tool0", "tool0");
+  const auto group = env->getJointGroup(manip.manipulator);
+  // At this angular speed [rad/s], one radian takes long enough that a one-second slide
+  // cannot advance the accumulated clock. Both joints stay inside their travel limits.
+  constexpr double SLOW_WRIST_SPEED_RAD_S = std::numeric_limits<double>::epsilon() / 16;
+  constexpr double SLIDE_SPEED_M_S = 0.1;
+  constexpr double SLIDE_DURATION_S = 1.0;
+  auto program = createJointSweep(*group, irb2400Configuration(*group), "joint_6", 0.0, 1.0, 1);
+  program.setManipulatorInfo(manip);
+  StateWaypoint tail{ group->getJointIds(), stateAt(program, 1).getPosition() };
+  tail.getPosition()[jointIndex(*group, "positioner_joint_2")] = SLIDE_SPEED_M_S * SLIDE_DURATION_S;
+
+  ConstantTCPSpeedParameterization timer("CollapsedPositiveSlide");
+  tesseract::common::ProfileDictionary profiles;
+  profiles.addProfile(
+      timer.getName(), DEFAULT_PROFILE_KEY, createProfile(SLIDE_SPEED_M_S, SLOW_WRIST_SPEED_RAD_S, 0.5, 5.0));
+  auto dwell = program;
+  dwell.push_back(program.back());
+  ASSERT_TRUE(timer.compute(dwell, *env, profiles));
+  EXPECT_GT(stateAt(dwell, 1).getTime(), 0.0);
+  EXPECT_EQ(stateAt(dwell, 1).getTime(), stateAt(dwell, 2).getTime());
+
+  program.push_back(MoveInstruction(tail, MoveInstructionType::FREESPACE));
+  ASSERT_FALSE(timer.compute(program, *env, profiles));
+  for (std::size_t i = 0; i < program.size(); ++i)
+  {
+    EXPECT_DOUBLE_EQ(stateAt(program, i).getTime(), 0.0);
+    EXPECT_EQ(stateAt(program, i).getVelocity().size(), 0);
+    EXPECT_EQ(stateAt(program, i).getAcceleration().size(), 0);
+  }
+}
+
 TEST(ConstantTCPSpeedParameterizationLimits, BoundedWristTurnPreservesTravel)  // NOLINT
 {
   // The tool lies on joint_6's axis. Its angular travel equals the commanded wrist travel, even when

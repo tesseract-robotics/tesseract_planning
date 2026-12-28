@@ -50,7 +50,8 @@ namespace tesseract::time_parameterization
  *
  * Each state waypoint must list every group joint exactly once, in the same order throughout the program, with one
  * finite position per joint. The order may differ from the group's order. Velocities and accelerations use the
- * waypoint order. Invalid waypoints, ambiguous coupled turns, nonfinite dynamics and a failure to advance time
+ * waypoint order. Repeated waypoints share time and dynamics, including the exact profile duration for repeated
+ * final waypoints. Invalid waypoints, ambiguous coupled turns, nonfinite dynamics and a failure to advance time
  * on a moving segment cause compute() to return false before writing any timing or dynamics.
  *
  * compute() returns false if the joints move between two waypoints while the TCP does not move relative to the working
