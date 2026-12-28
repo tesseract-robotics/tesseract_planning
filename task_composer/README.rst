@@ -580,6 +580,25 @@ Perform time optimal time parameterization
        outputs:
          program: output_data
 
+Toppra Parameterization Task
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Perform time optimal path parameterization under joint limits and limits on the speed and acceleration of the tool center point. Available when tesseract_planning is built with toppra. The status message states how far the limits are used along the resulting motion.
+
+.. code-block:: yaml
+
+   ToppraParameterizationTask:
+     class: ToppraParameterizationTaskFactory
+     config:
+       namespace: ToppraParameterizationTask # (optional, defaults to parent yaml key name "ToppraParameterizationTask")
+       conditional: true
+       inputs:
+         program: output_data
+         environment: environment
+         profiles: profiles
+       outputs:
+         program: output_data
+
 Ruckig Trajectory Smoothing Task
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -114,6 +114,13 @@ if(tesseract_planning_time_parameterization_totg_FOUND OR TARGET tesseract::time
   list(APPEND FACTORIES_SOURCE_LINK_LIBRARIES tesseract::time_parameterization_totg)
 endif()
 
+if(tesseract_planning_time_parameterization_toppra_FOUND OR TARGET tesseract::time_parameterization_toppra)
+  list(APPEND LIB_SOURCE_FILES src/nodes/toppra_parameterization_task.cpp)
+  list(APPEND LIB_SOURCE_LINK_LIBRARIES tesseract::time_parameterization_toppra)
+  list(APPEND FACTORIES_SOURCE_FILES src/factories/planning_task_composer_toppra_plugin_factory.cpp)
+  list(APPEND FACTORIES_SOURCE_LINK_LIBRARIES tesseract::time_parameterization_toppra)
+endif()
+
 if(tesseract_planning_time_parameterization_ruckig_FOUND OR TARGET tesseract::time_parameterization_ruckig)
   list(APPEND LIB_SOURCE_FILES src/nodes/ruckig_trajectory_smoothing_task.cpp)
   list(APPEND LIB_SOURCE_LINK_LIBRARIES tesseract::time_parameterization_ruckig)
@@ -207,7 +214,7 @@ configure_component(
   DEPENDENCIES
     trajopt
     cereal
-    "tesseract_planning COMPONENTS command_language motion_planners motion_planners_simple task_composer time_parameterization OPTIONAL_COMPONENTS motion_planners_descartes motion_planners_ompl motion_planners_trajopt motion_planners_trajopt_ifopt time_parameterization_isp time_parameterization_kdl time_parameterization_totg time_parameterization_ruckig"
+    "tesseract_planning COMPONENTS command_language motion_planners motion_planners_simple task_composer time_parameterization OPTIONAL_COMPONENTS motion_planners_descartes motion_planners_ompl motion_planners_trajopt motion_planners_trajopt_ifopt time_parameterization_isp time_parameterization_kdl time_parameterization_totg time_parameterization_ruckig time_parameterization_toppra"
 )
 
 if(TESSERACT_PACKAGE)
