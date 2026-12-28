@@ -28,22 +28,31 @@
 namespace tesseract::time_parameterization
 {
 /**
- * @brief Time parameterization based on trapazodal profile leveraging KDL
- * @details This was migrated from scan_n_plan_workshop but believe further improvements are needed.
- * - Does this approach ensure it does not violate the kinematic limits?
+ * @brief Time a TCP path with one rest-to-rest trapezoidal or triangular KDL profile.
+ * @details Each segment is sized by the longer of its translation and rotation times at the scaled speed limits.
+ * The tightest linear or angular acceleration bound over all segments determines the acceleration of the single
+ * profile. These bounds apply along each straight segment. They do not account for changes of direction at corners
+ * or enforce joint limits. Speed and acceleration limits must be finite and positive.
  *
  * The TCP speed is the speed of the TCP relative to the composite's manipulator info working frame, which the joint
  * group may move as well (e.g. a part held by a positioner). The TCP poses of consecutive waypoints are computed in the
- * working frame and joined by straight lines (KDL::Path_Line): the path follows the chord between waypoints in the
- * working frame, not the joint-space interpolation between them, so waypoints should be dense where the relative TCP
- * path is curved. Joints of the chain from the working frame to the TCP frame that are not in the manipulator's joint
- * group, including mimic joints, hold their current environment values, matching the joint group's forward kinematics,
+ * working frame. Translation follows the chord. A single moving rotary joint on this chain contributes its full turn,
+ * including turns beyond pi. With multiple moving rotary joints the shortest rotation is used only if the sum of
+ * their absolute displacements is at most pi radians. Otherwise add intermediate joint waypoints. Use dense
+ * waypoints where the relative TCP path is curved. Chain joints outside the manipulator's joint group, including
+ * mimic joints, hold their current environment values, matching the joint group's forward kinematics,
  * e.g. a positioner parked while the arm works on the part it carries (see RelativeTCPKinematics).
  *
  * Joint velocities and accelerations follow the straight joint-space line between waypoints, for any number of joints:
  * a joint that does not move over a segment has zero velocity and acceleration. The TCP covers each chord in the time
  * the profile gives it, so on a curved relative TCP path, where the TCP travels the longer arc, its speed at a waypoint
  * exceeds the profile speed by the ratio of arc to chord, e.g. 0.04% for 0.1 rad steps about a fixed axis.
+ *
+ * Each state waypoint must list every group joint exactly once, in the same order throughout the program, with one
+ * finite position per joint. The order may differ from the group's order. Velocities and accelerations use the
+ * waypoint order. Repeated waypoints share time and dynamics, including the exact profile duration for repeated
+ * final waypoints. Invalid waypoints, ambiguous coupled turns, nonfinite dynamics and a failure to advance time
+ * on a moving segment cause compute() to return false before writing any timing or dynamics.
  *
  * compute() returns false if the joints move between two waypoints while the TCP does not move relative to the working
  * frame, because such a motion has no TCP path length to time it with.
