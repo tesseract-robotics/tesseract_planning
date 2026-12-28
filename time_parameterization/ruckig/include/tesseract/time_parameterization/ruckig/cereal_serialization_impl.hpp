@@ -11,4 +11,9 @@ CEREAL_REGISTER_TYPE(tesseract::time_parameterization::RuckigTrajectorySmoothing
 CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile,
                                      tesseract::time_parameterization::RuckigTrajectorySmoothingCompositeProfile)
 
+CEREAL_REGISTER_TYPE(tesseract::time_parameterization::RuckigTrajectorySmoothingMoveProfile)
+
+CEREAL_REGISTER_POLYMORPHIC_RELATION(tesseract::common::Profile,
+                                     tesseract::time_parameterization::RuckigTrajectorySmoothingMoveProfile)
+
 #endif  // TESSERACT_TIME_PARAMETERIZATION_RUCKIG_CEREAL_SERIALIZATION_IMPL_HPP

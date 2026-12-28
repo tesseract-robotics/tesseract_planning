@@ -43,6 +43,29 @@ public:
   RuckigTrajectorySmoothing(RuckigTrajectorySmoothing&&) = delete;
   RuckigTrajectorySmoothing& operator=(RuckigTrajectorySmoothing&&) = delete;
 
+  /**
+   * @brief Check each segment of the program with Ruckig and stretch the segments that fail
+   * @details A segment passes if Ruckig reaches its end state from its start state within the limits in exactly the
+   * segment's duration. A stretched waypoint's state is scaled as a time scaling scales it, velocity by 1 / f and
+   * acceleration by 1 / f^2, with the larger factor f of its two segments. Waypoint velocities and accelerations are
+   * first clamped into the limits in use, which changes a state beyond them without reporting it, so the program must
+   * be timed against the same limits. Ruckig plans each segment to these limits, scaled by the profile's factors, so a
+   * program timed below them, by lower factors or tighter limits in the stage that timed it, can reach them between its
+   * waypoints: time it with the same limits, factors and move profiles. A move whose profile name selects a
+   * RuckigTrajectorySmoothingMoveProfile in this stage's namespace scales the limits of the segment into its waypoint
+   * by that profile's factors instead of the composite profile's; each waypoint's state is checked against the limits
+   * of both its segments. With upsample_dt set, samples of each segment's Ruckig trajectory are inserted between the
+   * waypoints. Each is a copy of the move it precedes, placed directly before it (after any non-move instruction, in
+   * that move's composite), with a new UUID, no effort, and as parent UUID that move's parent UUID, or that move's UUID
+   * when it has none. They are not checked again, and many would not pass this check on their own interval, so running
+   * this stage on its own output stretches or rejects them. Writing also keeps the program within the position limits
+   * of the joints that are not continuous: a waypoint beyond them fails, and a segment whose trajectory leaves them is
+   * stretched like any other failure, so that the written program's Ruckig trajectory stays within them, up to Ruckig's
+   * position precision. With upsample_dt set, a segment longer than Ruckig's limit of 7600 s fails, though the same
+   * program passes without it, and so does an upsample_dt too fine for the sample times to increase. When it returns
+   * false, the cause is logged and the program is unchanged.
+   * @return True if successful, otherwise false
+   */
   bool compute(tesseract::command_language::CompositeInstruction& composite_instruction,
                const tesseract::environment::Environment& env,
                const tesseract::common::ProfileDictionary& profiles) const override;
