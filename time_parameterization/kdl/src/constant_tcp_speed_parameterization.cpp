@@ -403,7 +403,8 @@ bool ConstantTCPSpeedParameterization::compute(tesseract::command_language::Comp
 
       // All waypoints at a profile endpoint share its exact KDL time, including repeated waypoints.
       const double t =
-          at_start ? 0.0 : (at_end ? profile_duration : timeAtDistance(s, s_total, max_translational_vel, max_path_acc));
+          at_start ? 0.0 :
+                     (at_end ? profile_duration : timeAtDistance(s, s_total, max_translational_vel, max_path_acc));
 
       // A positive segment must advance time even if its length rounded away in the cumulative distance.
       if (!std::isfinite(t) ||
