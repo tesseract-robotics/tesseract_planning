@@ -17,6 +17,7 @@ requirements:
       - gtest
       - gmock
       - cmake
+      - git
       - ninja
       - pkg-config
       - swig
