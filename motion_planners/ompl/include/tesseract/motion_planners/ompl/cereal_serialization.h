@@ -165,6 +165,7 @@ void serialize(Archive& ar, OMPLRealVectorMoveProfile& obj)
   ar(cereal::make_nvp("solver_config", obj.solver_config));
   ar(cereal::make_nvp("contact_manager_config", obj.contact_manager_config));
   ar(cereal::make_nvp("collision_check_config", obj.collision_check_config));
+  ar(cereal::make_nvp("clearance_distance", obj.clearance_distance));
 }
 }  // namespace tesseract::motion_planners
 

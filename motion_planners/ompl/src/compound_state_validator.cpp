@@ -24,7 +24,9 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <ompl/base/SpaceInformation.h>
+#include <algorithm>
 #include <functional>
+#include <iterator>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/ompl/compound_state_validator.h>
@@ -54,8 +56,37 @@ bool CompoundStateValidator::isValid(const ompl::base::State* state) const
   return true;
 }
 
+double CompoundStateValidator::clearance(const ompl::base::State* state) const
+{
+  if (clearance_validators_.empty())
+    return StateValidityChecker::clearance(state);
+
+  double distance = clearance_validators_.front()->clearance(state);
+  for (auto it = std::next(clearance_validators_.begin()); it != clearance_validators_.end(); ++it)
+    distance = std::min(distance, (*it)->clearance(state));
+
+  return distance;
+}
+
 void CompoundStateValidator::addStateValidator(ompl::base::StateValidityCheckerPtr validator)
 {
+  using Specs = ompl::base::StateValidityCheckerSpecs;
+  const Specs::ClearanceComputationType child_type = validator->getSpecs().clearanceComputationType;
+  if (child_type != Specs::NONE)
+  {
+    Specs::ClearanceComputationType& type = specs_.clearanceComputationType;
+    if (clearance_validators_.empty())
+      type = child_type;
+    else if (type == Specs::APPROXIMATE || child_type == Specs::APPROXIMATE)
+      type = Specs::APPROXIMATE;
+    else if (type == Specs::BOUNDED_APPROXIMATE || child_type == Specs::BOUNDED_APPROXIMATE)
+      type = Specs::BOUNDED_APPROXIMATE;
+    else
+      type = Specs::EXACT;
+
+    clearance_validators_.push_back(validator);
+  }
+
   auto fn = [validator](const ompl::base::State* state) { return validator->isValid(state); };
 
   cache_.push_back(std::move(validator));
