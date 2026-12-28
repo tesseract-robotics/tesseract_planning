@@ -32,6 +32,9 @@ struct PRMConfigurator;
 struct PRMstarConfigurator;
 struct LazyPRMstarConfigurator;
 struct SPARSConfigurator;
+struct BITstarConfigurator;
+struct AITstarConfigurator;
+struct EITstarConfigurator;
 
 // ompl_solver_config.h
 struct OMPLSolverConfig;

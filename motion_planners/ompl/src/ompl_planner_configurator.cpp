@@ -41,6 +41,9 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <ompl/geometric/planners/prm/PRMstar.h>
 #include <ompl/geometric/planners/prm/LazyPRMstar.h>
 #include <ompl/geometric/planners/prm/SPARS.h>
+#include <ompl/geometric/planners/informedtrees/BITstar.h>
+#include <ompl/geometric/planners/informedtrees/AITstar.h>
+#include <ompl/geometric/planners/informedtrees/EITstar.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/ompl/ompl_planner_configurator.h>
@@ -195,5 +198,53 @@ ompl::base::PlannerPtr SPARSConfigurator::create(ompl::base::SpaceInformationPtr
 }
 
 OMPLPlannerType SPARSConfigurator::getType() const { return OMPLPlannerType::SPARS; }
+
+ompl::base::PlannerPtr BITstarConfigurator::create(ompl::base::SpaceInformationPtr si) const
+{
+  auto planner = std::make_shared<ompl::geometric::BITstar>(si);
+  planner->setRewireFactor(rewire_factor);
+  planner->setAverageNumOfAllowedFailedAttemptsWhenSampling(average_num_of_allowed_failed_attempts_when_sampling);
+  planner->setSamplesPerBatch(samples_per_batch);
+  planner->setUseKNearest(use_k_nearest);
+  planner->setPruning(pruning);
+  planner->setPruneThresholdFraction(prune_threshold_fraction);
+  planner->setJustInTimeSampling(just_in_time_sampling);
+  planner->setDropSamplesOnPrune(drop_samples_on_prune);
+  planner->setStopOnSolnImprovement(stop_on_soln_improvement);
+  planner->setConsiderApproximateSolutions(consider_approximate_solutions);
+  return planner;
+}
+
+OMPLPlannerType BITstarConfigurator::getType() const { return OMPLPlannerType::BITstar; }
+
+ompl::base::PlannerPtr AITstarConfigurator::create(ompl::base::SpaceInformationPtr si) const
+{
+  auto planner = std::make_shared<ompl::geometric::AITstar>(si);
+  planner->setBatchSize(batch_size);
+  planner->setRewireFactor(rewire_factor);
+  planner->trackApproximateSolutions(track_approximate_solutions);
+  planner->enablePruning(enable_pruning);
+  planner->setUseKNearest(use_k_nearest);
+  planner->setMaxNumberOfGoals(max_number_of_goals);
+  return planner;
+}
+
+OMPLPlannerType AITstarConfigurator::getType() const { return OMPLPlannerType::AITstar; }
+
+ompl::base::PlannerPtr EITstarConfigurator::create(ompl::base::SpaceInformationPtr si) const
+{
+  auto planner = std::make_shared<ompl::geometric::EITstar>(si);
+  planner->setBatchSize(batch_size);
+  planner->setInitialNumberOfSparseCollisionChecks(initial_number_of_sparse_collision_checks);
+  planner->setRadiusFactor(radius_factor);
+  planner->setSuboptimalityFactor(suboptimality_factor);
+  planner->enablePruning(enable_pruning);
+  planner->trackApproximateSolutions(track_approximate_solutions);
+  planner->setUseKNearest(use_k_nearest);
+  planner->setMaxNumberOfGoals(max_number_of_goals);
+  return planner;
+}
+
+OMPLPlannerType EITstarConfigurator::getType() const { return OMPLPlannerType::EITstar; }
 
 }  // namespace tesseract::motion_planners
