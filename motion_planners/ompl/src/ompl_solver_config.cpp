@@ -27,6 +27,17 @@
 
 namespace tesseract::motion_planners
 {
+bool OMPLCostConvergence::operator==(const OMPLCostConvergence& rhs) const
+{
+  static auto max_diff = static_cast<double>(std::numeric_limits<float>::epsilon());
+
+  bool equal = true;
+  equal &= (solutions_window == rhs.solutions_window);
+  equal &= tesseract::common::almostEqualRelativeAndAbs(epsilon, rhs.epsilon, max_diff);
+  return equal;
+}
+bool OMPLCostConvergence::operator!=(const OMPLCostConvergence& rhs) const { return !operator==(rhs); }
+
 bool OMPLSolverConfig::operator==(const OMPLSolverConfig& rhs) const
 {
   static auto max_diff = static_cast<double>(std::numeric_limits<float>::epsilon());
@@ -38,6 +49,10 @@ bool OMPLSolverConfig::operator==(const OMPLSolverConfig& rhs) const
   equal &= tesseract::common::almostEqualRelativeAndAbs(simplify_time, rhs.simplify_time, max_diff);
   equal &= (optimize == rhs.optimize);
   equal &= (planners.size() == rhs.planners.size());
+  equal &= (cost_threshold.has_value() == rhs.cost_threshold.has_value());
+  if (cost_threshold.has_value() && rhs.cost_threshold.has_value())
+    equal &= tesseract::common::almostEqualRelativeAndAbs(*cost_threshold, *rhs.cost_threshold, max_diff);
+  equal &= (cost_convergence == rhs.cost_convergence);
 
   return equal;
 }

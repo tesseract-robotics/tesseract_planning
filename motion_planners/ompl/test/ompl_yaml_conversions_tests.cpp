@@ -43,6 +43,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <cmath>
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
+#include <optional>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/types.h>
@@ -79,6 +80,9 @@ using namespace tesseract::geometry;
 using namespace tesseract::kinematics;
 using namespace tesseract::motion_planners;
 using namespace tesseract::command_language;
+
+/** @brief Absolute tolerance for doubles read back from YAML; yaml-cpp writes doubles with full precision */
+static const double YAML_TEST_TOLERANCE = 1e-6;
 
 class OMPLYAMLTestFixture : public ::testing::Test
 {
@@ -542,6 +546,213 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLSPARSConfiguratorConversionsUnit)  // NOLINT
   }
 }
 
+TEST(OMPLYAMLTestFixture, OMPLYAMLBITstarConfiguratorConversionsUnit)  // NOLINT
+{
+  {  // Constructor: OMPL 1.7 defaults
+    BITstarConfigurator configurator;
+    EXPECT_NEAR(configurator.rewire_factor, 1.1, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.average_num_of_allowed_failed_attempts_when_sampling, 2);
+    EXPECT_EQ(configurator.samples_per_batch, 100);
+    EXPECT_EQ(configurator.use_k_nearest, true);
+    EXPECT_EQ(configurator.pruning, true);
+    EXPECT_NEAR(configurator.prune_threshold_fraction, 0.05, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.just_in_time_sampling, false);
+    EXPECT_EQ(configurator.drop_samples_on_prune, false);
+    EXPECT_EQ(configurator.stop_on_soln_improvement, false);
+    EXPECT_EQ(configurator.consider_approximate_solutions, false);
+    EXPECT_EQ(configurator.getType(), OMPLPlannerType::BITstar);
+  }
+
+  const std::string yaml_string = R"(
+                                     rewire_factor: 1.5
+                                     average_num_of_allowed_failed_attempts_when_sampling: 7
+                                     samples_per_batch: 250
+                                     use_k_nearest: false
+                                     pruning: false
+                                     prune_threshold_fraction: 0.2
+                                     just_in_time_sampling: true
+                                     drop_samples_on_prune: true
+                                     stop_on_soln_improvement: true
+                                     consider_approximate_solutions: true
+                                    )";
+  {  // decode
+    YAML::Node n = YAML::Load(yaml_string);
+    auto configurator = n.as<BITstarConfigurator>();
+    EXPECT_NEAR(configurator.rewire_factor, 1.5, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.average_num_of_allowed_failed_attempts_when_sampling, 7);
+    EXPECT_EQ(configurator.samples_per_batch, 250);
+    EXPECT_EQ(configurator.use_k_nearest, false);
+    EXPECT_EQ(configurator.pruning, false);
+    EXPECT_NEAR(configurator.prune_threshold_fraction, 0.2, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.just_in_time_sampling, true);
+    EXPECT_EQ(configurator.drop_samples_on_prune, true);
+    EXPECT_EQ(configurator.stop_on_soln_improvement, true);
+    EXPECT_EQ(configurator.consider_approximate_solutions, true);
+
+    // encode and decode again: every field survives the round trip
+    YAML::Node round_trip(configurator);
+    auto decoded = round_trip.as<BITstarConfigurator>();
+    EXPECT_NEAR(decoded.rewire_factor, configurator.rewire_factor, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(decoded.average_num_of_allowed_failed_attempts_when_sampling,
+              configurator.average_num_of_allowed_failed_attempts_when_sampling);
+    EXPECT_EQ(decoded.samples_per_batch, configurator.samples_per_batch);
+    EXPECT_EQ(decoded.use_k_nearest, configurator.use_k_nearest);
+    EXPECT_EQ(decoded.pruning, configurator.pruning);
+    EXPECT_NEAR(decoded.prune_threshold_fraction, configurator.prune_threshold_fraction, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(decoded.just_in_time_sampling, configurator.just_in_time_sampling);
+    EXPECT_EQ(decoded.drop_samples_on_prune, configurator.drop_samples_on_prune);
+    EXPECT_EQ(decoded.stop_on_soln_improvement, configurator.stop_on_soln_improvement);
+    EXPECT_EQ(decoded.consider_approximate_solutions, configurator.consider_approximate_solutions);
+  }
+
+  {  // encode
+    BITstarConfigurator configurator;
+    configurator.rewire_factor = 1.5;
+    configurator.samples_per_batch = 250;
+    configurator.stop_on_soln_improvement = true;
+
+    YAML::Node n(configurator);
+    EXPECT_NEAR(n["rewire_factor"].as<double>(), 1.5, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(n["average_num_of_allowed_failed_attempts_when_sampling"].as<std::size_t>(), 2);
+    EXPECT_EQ(n["samples_per_batch"].as<unsigned int>(), 250);
+    EXPECT_EQ(n["use_k_nearest"].as<bool>(), true);
+    EXPECT_EQ(n["pruning"].as<bool>(), true);
+    EXPECT_NEAR(n["prune_threshold_fraction"].as<double>(), 0.05, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(n["just_in_time_sampling"].as<bool>(), false);
+    EXPECT_EQ(n["drop_samples_on_prune"].as<bool>(), false);
+    EXPECT_EQ(n["stop_on_soln_improvement"].as<bool>(), true);
+    EXPECT_EQ(n["consider_approximate_solutions"].as<bool>(), false);
+  }
+}
+
+TEST(OMPLYAMLTestFixture, OMPLYAMLAITstarConfiguratorConversionsUnit)  // NOLINT
+{
+  {  // Constructor: OMPL 1.7 defaults
+    AITstarConfigurator configurator;
+    EXPECT_EQ(configurator.batch_size, 100);
+    EXPECT_NEAR(configurator.rewire_factor, 1.0, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.track_approximate_solutions, true);
+    EXPECT_EQ(configurator.enable_pruning, true);
+    EXPECT_EQ(configurator.use_k_nearest, true);
+    EXPECT_EQ(configurator.max_number_of_goals, 10);
+    EXPECT_EQ(configurator.getType(), OMPLPlannerType::AITstar);
+  }
+
+  const std::string yaml_string = R"(
+                                     batch_size: 250
+                                     rewire_factor: 1.5
+                                     track_approximate_solutions: false
+                                     enable_pruning: false
+                                     use_k_nearest: false
+                                     max_number_of_goals: 3
+                                    )";
+  {  // decode
+    YAML::Node n = YAML::Load(yaml_string);
+    auto configurator = n.as<AITstarConfigurator>();
+    EXPECT_EQ(configurator.batch_size, 250);
+    EXPECT_NEAR(configurator.rewire_factor, 1.5, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.track_approximate_solutions, false);
+    EXPECT_EQ(configurator.enable_pruning, false);
+    EXPECT_EQ(configurator.use_k_nearest, false);
+    EXPECT_EQ(configurator.max_number_of_goals, 3);
+
+    // encode and decode again: every field survives the round trip
+    YAML::Node round_trip(configurator);
+    auto decoded = round_trip.as<AITstarConfigurator>();
+    EXPECT_EQ(decoded.batch_size, configurator.batch_size);
+    EXPECT_NEAR(decoded.rewire_factor, configurator.rewire_factor, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(decoded.track_approximate_solutions, configurator.track_approximate_solutions);
+    EXPECT_EQ(decoded.enable_pruning, configurator.enable_pruning);
+    EXPECT_EQ(decoded.use_k_nearest, configurator.use_k_nearest);
+    EXPECT_EQ(decoded.max_number_of_goals, configurator.max_number_of_goals);
+  }
+
+  {  // encode
+    AITstarConfigurator configurator;
+    configurator.batch_size = 250;
+    configurator.max_number_of_goals = 3;
+
+    YAML::Node n(configurator);
+    EXPECT_EQ(n["batch_size"].as<std::size_t>(), 250);
+    EXPECT_NEAR(n["rewire_factor"].as<double>(), 1.0, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(n["track_approximate_solutions"].as<bool>(), true);
+    EXPECT_EQ(n["enable_pruning"].as<bool>(), true);
+    EXPECT_EQ(n["use_k_nearest"].as<bool>(), true);
+    EXPECT_EQ(n["max_number_of_goals"].as<unsigned int>(), 3);
+  }
+}
+
+TEST(OMPLYAMLTestFixture, OMPLYAMLEITstarConfiguratorConversionsUnit)  // NOLINT
+{
+  {  // Constructor: OMPL 1.7 defaults
+    EITstarConfigurator configurator;
+    EXPECT_EQ(configurator.batch_size, 100);
+    EXPECT_EQ(configurator.initial_number_of_sparse_collision_checks, 1);
+    EXPECT_NEAR(configurator.radius_factor, 1.001, YAML_TEST_TOLERANCE);
+    EXPECT_TRUE(std::isinf(configurator.suboptimality_factor));
+    EXPECT_EQ(configurator.enable_pruning, true);
+    EXPECT_EQ(configurator.track_approximate_solutions, true);
+    EXPECT_EQ(configurator.use_k_nearest, true);
+    EXPECT_EQ(configurator.max_number_of_goals, 1);
+    EXPECT_EQ(configurator.getType(), OMPLPlannerType::EITstar);
+  }
+
+  const std::string yaml_string = R"(
+                                     batch_size: 250
+                                     initial_number_of_sparse_collision_checks: 4
+                                     radius_factor: 1.5
+                                     suboptimality_factor: 2.5
+                                     enable_pruning: false
+                                     track_approximate_solutions: false
+                                     use_k_nearest: false
+                                     max_number_of_goals: 3
+                                    )";
+  {  // decode
+    YAML::Node n = YAML::Load(yaml_string);
+    auto configurator = n.as<EITstarConfigurator>();
+    EXPECT_EQ(configurator.batch_size, 250);
+    EXPECT_EQ(configurator.initial_number_of_sparse_collision_checks, 4);
+    EXPECT_NEAR(configurator.radius_factor, 1.5, YAML_TEST_TOLERANCE);
+    EXPECT_NEAR(configurator.suboptimality_factor, 2.5, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(configurator.enable_pruning, false);
+    EXPECT_EQ(configurator.track_approximate_solutions, false);
+    EXPECT_EQ(configurator.use_k_nearest, false);
+    EXPECT_EQ(configurator.max_number_of_goals, 3);
+
+    // encode and decode again: every field survives the round trip
+    YAML::Node round_trip(configurator);
+    auto decoded = round_trip.as<EITstarConfigurator>();
+    EXPECT_EQ(decoded.batch_size, configurator.batch_size);
+    EXPECT_EQ(decoded.initial_number_of_sparse_collision_checks,
+              configurator.initial_number_of_sparse_collision_checks);
+    EXPECT_NEAR(decoded.radius_factor, configurator.radius_factor, YAML_TEST_TOLERANCE);
+    EXPECT_NEAR(decoded.suboptimality_factor, configurator.suboptimality_factor, YAML_TEST_TOLERANCE);
+    EXPECT_EQ(decoded.enable_pruning, configurator.enable_pruning);
+    EXPECT_EQ(decoded.track_approximate_solutions, configurator.track_approximate_solutions);
+    EXPECT_EQ(decoded.use_k_nearest, configurator.use_k_nearest);
+    EXPECT_EQ(decoded.max_number_of_goals, configurator.max_number_of_goals);
+  }
+
+  {  // encode, including the infinite default suboptimality factor
+    EITstarConfigurator configurator;
+    configurator.batch_size = 250;
+    configurator.max_number_of_goals = 3;
+
+    YAML::Node n(configurator);
+    EXPECT_EQ(n["batch_size"].as<unsigned int>(), 250);
+    EXPECT_EQ(n["initial_number_of_sparse_collision_checks"].as<std::size_t>(), 1);
+    EXPECT_NEAR(n["radius_factor"].as<double>(), 1.001, YAML_TEST_TOLERANCE);
+    EXPECT_TRUE(std::isinf(n["suboptimality_factor"].as<double>()));
+    EXPECT_EQ(n["enable_pruning"].as<bool>(), true);
+    EXPECT_EQ(n["track_approximate_solutions"].as<bool>(), true);
+    EXPECT_EQ(n["use_k_nearest"].as<bool>(), true);
+    EXPECT_EQ(n["max_number_of_goals"].as<unsigned int>(), 3);
+
+    auto decoded = YAML::Load(YAML::Dump(n)).as<EITstarConfigurator>();
+    EXPECT_TRUE(std::isinf(decoded.suboptimality_factor));
+  }
+}
+
 bool containsType(OMPLPlannerType type, const std::vector<std::shared_ptr<const OMPLPlannerConfigurator>>& planners)
 {
   for (const auto& planner : planners)
@@ -594,6 +805,9 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigConversionsUnit)  // NOLINT
                                        - PRMstarConfigurator: {}
                                        - LazyPRMstarConfigurator: {}
                                        - SPARSConfigurator: {}
+                                       - BITstarConfigurator: {}
+                                       - AITstarConfigurator: {}
+                                       - EITstarConfigurator: {}
                                     )";
 
   {  // decode
@@ -618,6 +832,9 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigConversionsUnit)  // NOLINT
     EXPECT_EQ(containsType(OMPLPlannerType::PRMstar, configurator.planners), true);
     EXPECT_EQ(containsType(OMPLPlannerType::LazyPRMstar, configurator.planners), true);
     EXPECT_EQ(containsType(OMPLPlannerType::SPARS, configurator.planners), true);
+    EXPECT_EQ(containsType(OMPLPlannerType::BITstar, configurator.planners), true);
+    EXPECT_EQ(containsType(OMPLPlannerType::AITstar, configurator.planners), true);
+    EXPECT_EQ(containsType(OMPLPlannerType::EITstar, configurator.planners), true);
   }
 
   {  // encode
@@ -655,6 +872,12 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigConversionsUnit)  // NOLINT
         std::static_pointer_cast<const OMPLPlannerConfigurator>(std::make_shared<LazyPRMstarConfigurator>()));
     configurator.planners.push_back(
         std::static_pointer_cast<const OMPLPlannerConfigurator>(std::make_shared<SPARSConfigurator>()));
+    configurator.planners.push_back(
+        std::static_pointer_cast<const OMPLPlannerConfigurator>(std::make_shared<BITstarConfigurator>()));
+    configurator.planners.push_back(
+        std::static_pointer_cast<const OMPLPlannerConfigurator>(std::make_shared<AITstarConfigurator>()));
+    configurator.planners.push_back(
+        std::static_pointer_cast<const OMPLPlannerConfigurator>(std::make_shared<EITstarConfigurator>()));
 
     YAML::Node output_n(configurator);
     EXPECT_NEAR(output_n["planning_time"].as<double>(), 2.0, 1e-6);
@@ -676,6 +899,62 @@ TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigConversionsUnit)  // NOLINT
     EXPECT_TRUE(containsPlanner("PRMstarConfigurator", output_n["planners"]));
     EXPECT_TRUE(containsPlanner("LazyPRMstarConfigurator", output_n["planners"]));
     EXPECT_TRUE(containsPlanner("SPARSConfigurator", output_n["planners"]));
+    EXPECT_TRUE(containsPlanner("BITstarConfigurator", output_n["planners"]));
+    EXPECT_TRUE(containsPlanner("AITstarConfigurator", output_n["planners"]));
+    EXPECT_TRUE(containsPlanner("EITstarConfigurator", output_n["planners"]));
+  }
+}
+
+TEST(OMPLYAMLTestFixture, OMPLYAMLOMPLSolverConfigCostTerminationConversionsUnit)  // NOLINT
+{
+  {  // Absent by default, in both directions
+    YAML::Node n = YAML::Load(R"(planning_time: 2.0)");
+    auto config = n.as<OMPLSolverConfig>();
+    EXPECT_FALSE(config.cost_threshold.has_value());
+    EXPECT_FALSE(config.cost_convergence.has_value());
+
+    YAML::Node output_n(OMPLSolverConfig{});
+    EXPECT_FALSE(output_n["cost_threshold"]);
+    EXPECT_FALSE(output_n["cost_convergence"]);
+  }
+
+  const std::string yaml_string = R"(
+                                     cost_threshold: 2.5
+                                     cost_convergence:
+                                       solutions_window: 20
+                                       epsilon: 0.05
+                                    )";
+
+  {  // decode
+    YAML::Node n = YAML::Load(yaml_string);
+    auto config = n.as<OMPLSolverConfig>();
+    EXPECT_EQ(config.cost_threshold, std::optional<double>(2.5));
+    OMPLCostConvergence expected;
+    expected.solutions_window = 20;
+    expected.epsilon = 0.05;
+    EXPECT_EQ(config.cost_convergence, std::optional<OMPLCostConvergence>(expected));
+  }
+
+  {  // decode: an empty cost_convergence map enables convergence with OMPL's defaults
+    YAML::Node n = YAML::Load(R"(cost_convergence: {})");
+    auto config = n.as<OMPLSolverConfig>();
+    EXPECT_EQ(config.cost_convergence, std::optional<OMPLCostConvergence>(OMPLCostConvergence{}));
+  }
+
+  {  // encode
+    OMPLSolverConfig config;
+    config.cost_threshold = 2.5;
+    config.cost_convergence = OMPLCostConvergence{};
+    config.cost_convergence->solutions_window = 20;
+    config.cost_convergence->epsilon = 0.05;
+
+    YAML::Node output_n(config);
+    EXPECT_NEAR(output_n["cost_threshold"].as<double>(), 2.5, 1e-6);
+    EXPECT_EQ(output_n["cost_convergence"]["solutions_window"].as<std::size_t>(), 20U);
+    EXPECT_NEAR(output_n["cost_convergence"]["epsilon"].as<double>(), 0.05, 1e-6);
+
+    // round trip
+    EXPECT_EQ(output_n.as<OMPLSolverConfig>(), config);
   }
 }
 

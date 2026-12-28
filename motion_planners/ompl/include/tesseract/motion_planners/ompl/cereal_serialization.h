@@ -10,6 +10,7 @@
 #include <tesseract/collision/cereal_serialization.h>
 
 #include <cereal/cereal.hpp>
+#include <cereal/types/optional.hpp>
 #include <cereal/types/polymorphic.hpp>
 
 namespace tesseract::motion_planners
@@ -142,6 +143,56 @@ void serialize(Archive& ar, SPARSConfigurator& obj)
 }
 
 template <class Archive>
+void serialize(Archive& ar, OMPLCostConvergence& obj)
+{
+  ar(cereal::make_nvp("solutions_window", obj.solutions_window));
+  ar(cereal::make_nvp("epsilon", obj.epsilon));
+}
+
+template <class Archive>
+void serialize(Archive& ar, BITstarConfigurator& obj)
+{
+  ar(cereal::base_class<OMPLPlannerConfigurator>(&obj));
+  ar(cereal::make_nvp("rewire_factor", obj.rewire_factor));
+  ar(cereal::make_nvp("average_num_of_allowed_failed_attempts_when_sampling",
+                      obj.average_num_of_allowed_failed_attempts_when_sampling));
+  ar(cereal::make_nvp("samples_per_batch", obj.samples_per_batch));
+  ar(cereal::make_nvp("use_k_nearest", obj.use_k_nearest));
+  ar(cereal::make_nvp("pruning", obj.pruning));
+  ar(cereal::make_nvp("prune_threshold_fraction", obj.prune_threshold_fraction));
+  ar(cereal::make_nvp("just_in_time_sampling", obj.just_in_time_sampling));
+  ar(cereal::make_nvp("drop_samples_on_prune", obj.drop_samples_on_prune));
+  ar(cereal::make_nvp("stop_on_soln_improvement", obj.stop_on_soln_improvement));
+  ar(cereal::make_nvp("consider_approximate_solutions", obj.consider_approximate_solutions));
+}
+
+template <class Archive>
+void serialize(Archive& ar, AITstarConfigurator& obj)
+{
+  ar(cereal::base_class<OMPLPlannerConfigurator>(&obj));
+  ar(cereal::make_nvp("batch_size", obj.batch_size));
+  ar(cereal::make_nvp("rewire_factor", obj.rewire_factor));
+  ar(cereal::make_nvp("track_approximate_solutions", obj.track_approximate_solutions));
+  ar(cereal::make_nvp("enable_pruning", obj.enable_pruning));
+  ar(cereal::make_nvp("use_k_nearest", obj.use_k_nearest));
+  ar(cereal::make_nvp("max_number_of_goals", obj.max_number_of_goals));
+}
+
+template <class Archive>
+void serialize(Archive& ar, EITstarConfigurator& obj)
+{
+  ar(cereal::base_class<OMPLPlannerConfigurator>(&obj));
+  ar(cereal::make_nvp("batch_size", obj.batch_size));
+  ar(cereal::make_nvp("initial_number_of_sparse_collision_checks", obj.initial_number_of_sparse_collision_checks));
+  ar(cereal::make_nvp("radius_factor", obj.radius_factor));
+  ar(cereal::make_nvp("suboptimality_factor", obj.suboptimality_factor));
+  ar(cereal::make_nvp("enable_pruning", obj.enable_pruning));
+  ar(cereal::make_nvp("track_approximate_solutions", obj.track_approximate_solutions));
+  ar(cereal::make_nvp("use_k_nearest", obj.use_k_nearest));
+  ar(cereal::make_nvp("max_number_of_goals", obj.max_number_of_goals));
+}
+
+template <class Archive>
 void serialize(Archive& ar, OMPLSolverConfig& obj)
 {
   ar(cereal::make_nvp("planning_time", obj.planning_time));
@@ -150,6 +201,8 @@ void serialize(Archive& ar, OMPLSolverConfig& obj)
   ar(cereal::make_nvp("simplify_time", obj.simplify_time));
   ar(cereal::make_nvp("optimize", obj.optimize));
   ar(cereal::make_nvp("planners", obj.planners));
+  ar(cereal::make_nvp("cost_threshold", obj.cost_threshold));
+  ar(cereal::make_nvp("cost_convergence", obj.cost_convergence));
 }
 
 template <class Archive>

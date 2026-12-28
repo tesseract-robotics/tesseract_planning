@@ -32,6 +32,7 @@
 
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
+#include <cstddef>
 #include <memory>
 #include <limits>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
@@ -62,7 +63,10 @@ enum class OMPLPlannerType
   PRM = 10,
   PRMstar = 11,
   LazyPRMstar = 12,
-  SPARS = 13
+  SPARS = 13,
+  BITstar = 14,
+  AITstar = 15,
+  EITstar = 16
 };
 
 struct OMPLPlannerConfigurator
@@ -400,6 +404,153 @@ struct SPARSConfigurator : public OMPLPlannerConfigurator
 
   /** @brief The stretch factor in terms of graph spanners for SPARS to check against */
   double stretch_factor = 3;
+
+  /** @brief Create the planner */
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override;
+
+  OMPLPlannerType getType() const override;
+};
+
+/**
+ * @brief Configurator for OMPL's Batch Informed Trees (BIT*)
+ * @details Fields are the settings of ompl::geometric::BITstar (OMPL 1.7). Defaults are the OMPL 1.7 member
+ * initializers, cited per field as header:line under ompl/geometric/planners/informedtrees/.
+ *
+ * Not exposed: setStrictQueueOrdering and setDelayRewiringUntilInitialSolution have no effect in OMPL 1.7 (both
+ * only log "This option no longer has any effect", BITstar.cpp:1206,1245), setNearestNeighbors is a template, and
+ * the ABIT* inflation/truncation settings are protected.
+ */
+struct BITstarConfigurator : public OMPLPlannerConfigurator
+{
+  BITstarConfigurator() = default;
+  ~BITstarConfigurator() override = default;
+  BITstarConfigurator(const BITstarConfigurator&) = default;
+  BITstarConfigurator& operator=(const BITstarConfigurator&) = default;
+  BITstarConfigurator(BITstarConfigurator&&) = default;
+  BITstarConfigurator& operator=(BITstarConfigurator&&) = default;
+
+  /** @brief Rewiring scale factor s, such that r_rrg = s * r_rrg* (bitstar/ImplicitGraph.h:461) */
+  double rewire_factor = 1.1;
+
+  /** @brief Average number of allowed failed attempts when sampling (bitstar/ImplicitGraph.h:480) */
+  std::size_t average_num_of_allowed_failed_attempts_when_sampling = 2;
+
+  /** @brief Number of samples per batch (BITstar.h:548) */
+  unsigned int samples_per_batch = 100;
+
+  /** @brief Use a k-nearest instead of an r-disc connection model (bitstar/ImplicitGraph.h:464) */
+  bool use_k_nearest = true;
+
+  /** @brief Prune vertices and samples that cannot improve the current solution (BITstar.h:551) */
+  bool pruning = true;
+
+  /** @brief Fractional change in solution cost and problem measure required to prune (BITstar.h:554) */
+  double prune_threshold_fraction = 0.05;
+
+  /** @brief Generate samples only when needed; r-disc and path length only (bitstar/ImplicitGraph.h:467) */
+  bool just_in_time_sampling = false;
+
+  /** @brief Drop all unconnected samples when pruning (bitstar/ImplicitGraph.h:470) */
+  bool drop_samples_on_prune = false;
+
+  /** @brief Return from solve each time the solution improves (BITstar.h:557) */
+  bool stop_on_soln_improvement = false;
+
+  /** @brief Consider approximate solutions during the initial search (bitstar/ImplicitGraph.h:476) */
+  bool consider_approximate_solutions = false;
+
+  /** @brief Create the planner */
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override;
+
+  OMPLPlannerType getType() const override;
+};
+
+/**
+ * @brief Configurator for OMPL's Adaptively Informed Trees (AIT*)
+ * @details Fields are the settings of ompl::geometric::AITstar (OMPL 1.7). Defaults are the OMPL 1.7 member
+ * initializers, cited per field as header:line under ompl/geometric/planners/informedtrees/.
+ */
+struct AITstarConfigurator : public OMPLPlannerConfigurator
+{
+  AITstarConfigurator() = default;
+  ~AITstarConfigurator() override = default;
+  AITstarConfigurator(const AITstarConfigurator&) = default;
+  AITstarConfigurator& operator=(const AITstarConfigurator&) = default;
+  AITstarConfigurator(AITstarConfigurator&&) = default;
+  AITstarConfigurator& operator=(AITstarConfigurator&&) = default;
+
+  /** @brief Number of samples per batch (AITstar.h:321) */
+  std::size_t batch_size = 100;
+
+  /** @brief Rewire factor of the random geometric graph (aitstar/ImplicitGraph.h:182) */
+  double rewire_factor = 1.0;
+
+  /** @brief Track approximate solutions (AITstar.h:324) */
+  bool track_approximate_solutions = true;
+
+  /** @brief Prune states that cannot improve the current solution (AITstar.h:327) */
+  bool enable_pruning = true;
+
+  /** @brief Use a k-nearest instead of an r-disc connection model (aitstar/ImplicitGraph.h:191) */
+  bool use_k_nearest = true;
+
+  /** @brief Maximum number of goals sampled from sampleable goal regions (aitstar/ImplicitGraph.h:194) */
+  unsigned int max_number_of_goals = 10;
+
+  /** @brief Create the planner */
+  ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override;
+
+  OMPLPlannerType getType() const override;
+};
+
+/**
+ * @brief Configurator for OMPL's Effort Informed Trees (EIT*)
+ * @details Fields are the settings of ompl::geometric::EITstar (OMPL 1.7). Defaults are the OMPL 1.7 member
+ * initializers, cited per field as header:line under ompl/geometric/planners/informedtrees/.
+ *
+ * Requires collision checking in the state validity checker (CollisionEvaluatorType DISCRETE or LVS_DISCRETE).
+ * In OMPL 1.7, EIT* stores the motion validator (EITstar.cpp:57) but never calls it: EITstar::isValid
+ * (EITstar.cpp:1272-1279) checks the space's validSegmentCount - 1 interpolated states with
+ * SpaceInformation::isValid (EITstar.cpp:1362-1365). With CONTINUOUS or LVS_CONTINUOUS, collision lives only in the
+ * motion validator, so EIT* would return paths through obstacles. OMPLMotionPlanner refuses any EIT* (or EIRM*)
+ * planner whose motion validator is not exactly a discrete one, with PlannerValidatorIncompatibleError
+ * (planner_validator_compatibility.h).
+ *
+ * Not exposed: enableMultiquery and setStartGoalPruningThreshold are protected (the EIRM* settings).
+ */
+struct EITstarConfigurator : public OMPLPlannerConfigurator
+{
+  EITstarConfigurator() = default;
+  ~EITstarConfigurator() override = default;
+  EITstarConfigurator(const EITstarConfigurator&) = default;
+  EITstarConfigurator& operator=(const EITstarConfigurator&) = default;
+  EITstarConfigurator(EITstarConfigurator&&) = default;
+  EITstarConfigurator& operator=(EITstarConfigurator&&) = default;
+
+  /** @brief Number of samples per batch (EITstar.h:366) */
+  unsigned int batch_size = 100;
+
+  /** @brief Initial number of collision checks on the reverse search (EITstar.h:372) */
+  std::size_t initial_number_of_sparse_collision_checks = 1;
+
+  /** @brief Radius factor of the random geometric graph (eitstar/RandomGeometricGraph.h:292) */
+  double radius_factor = 1.001;
+
+  /** @brief Initial suboptimality factor (EITstar.h:369) */
+  double suboptimality_factor = std::numeric_limits<double>::infinity();
+
+  /** @brief Prune states that cannot improve the current solution (eitstar/RandomGeometricGraph.h:270; the getter
+   * and setter delegate to the graph, EITstar.cpp:337-345, so EITstar.h:386 is unused) */
+  bool enable_pruning = true;
+
+  /** @brief Track approximate solutions (EITstar.h:389) */
+  bool track_approximate_solutions = true;
+
+  /** @brief Use a k-nearest instead of an r-disc connection model (eitstar/RandomGeometricGraph.h:276) */
+  bool use_k_nearest = true;
+
+  /** @brief Maximum number of goals sampled from sampleable goal regions (eitstar/RandomGeometricGraph.h:279) */
+  unsigned int max_number_of_goals = 1;
 
   /** @brief Create the planner */
   ompl::base::PlannerPtr create(ompl::base::SpaceInformationPtr si) const override;

@@ -393,6 +393,127 @@ struct convert<tesseract::motion_planners::SPARSConfigurator>
   }
 };
 
+//=========================== BITstarConfigurator ===========================
+template <>
+struct convert<tesseract::motion_planners::BITstarConfigurator>
+{
+  static Node encode(const tesseract::motion_planners::BITstarConfigurator& rhs)
+  {
+    Node node;
+    node["rewire_factor"] = rhs.rewire_factor;
+    node["average_num_of_allowed_failed_attempts_when_sampling"] =
+        rhs.average_num_of_allowed_failed_attempts_when_sampling;
+    node["samples_per_batch"] = rhs.samples_per_batch;
+    node["use_k_nearest"] = rhs.use_k_nearest;
+    node["pruning"] = rhs.pruning;
+    node["prune_threshold_fraction"] = rhs.prune_threshold_fraction;
+    node["just_in_time_sampling"] = rhs.just_in_time_sampling;
+    node["drop_samples_on_prune"] = rhs.drop_samples_on_prune;
+    node["stop_on_soln_improvement"] = rhs.stop_on_soln_improvement;
+    node["consider_approximate_solutions"] = rhs.consider_approximate_solutions;
+    return node;
+  }
+
+  static bool decode(const Node& node, tesseract::motion_planners::BITstarConfigurator& rhs)
+  {
+    if (const YAML::Node& n = node["rewire_factor"])
+      rhs.rewire_factor = n.as<double>();
+    if (const YAML::Node& n = node["average_num_of_allowed_failed_attempts_when_sampling"])
+      rhs.average_num_of_allowed_failed_attempts_when_sampling = n.as<std::size_t>();
+    if (const YAML::Node& n = node["samples_per_batch"])
+      rhs.samples_per_batch = n.as<unsigned int>();
+    if (const YAML::Node& n = node["use_k_nearest"])
+      rhs.use_k_nearest = n.as<bool>();
+    if (const YAML::Node& n = node["pruning"])
+      rhs.pruning = n.as<bool>();
+    if (const YAML::Node& n = node["prune_threshold_fraction"])
+      rhs.prune_threshold_fraction = n.as<double>();
+    if (const YAML::Node& n = node["just_in_time_sampling"])
+      rhs.just_in_time_sampling = n.as<bool>();
+    if (const YAML::Node& n = node["drop_samples_on_prune"])
+      rhs.drop_samples_on_prune = n.as<bool>();
+    if (const YAML::Node& n = node["stop_on_soln_improvement"])
+      rhs.stop_on_soln_improvement = n.as<bool>();
+    if (const YAML::Node& n = node["consider_approximate_solutions"])
+      rhs.consider_approximate_solutions = n.as<bool>();
+    return true;
+  }
+};
+
+//=========================== AITstarConfigurator ===========================
+template <>
+struct convert<tesseract::motion_planners::AITstarConfigurator>
+{
+  static Node encode(const tesseract::motion_planners::AITstarConfigurator& rhs)
+  {
+    Node node;
+    node["batch_size"] = rhs.batch_size;
+    node["rewire_factor"] = rhs.rewire_factor;
+    node["track_approximate_solutions"] = rhs.track_approximate_solutions;
+    node["enable_pruning"] = rhs.enable_pruning;
+    node["use_k_nearest"] = rhs.use_k_nearest;
+    node["max_number_of_goals"] = rhs.max_number_of_goals;
+    return node;
+  }
+
+  static bool decode(const Node& node, tesseract::motion_planners::AITstarConfigurator& rhs)
+  {
+    if (const YAML::Node& n = node["batch_size"])
+      rhs.batch_size = n.as<std::size_t>();
+    if (const YAML::Node& n = node["rewire_factor"])
+      rhs.rewire_factor = n.as<double>();
+    if (const YAML::Node& n = node["track_approximate_solutions"])
+      rhs.track_approximate_solutions = n.as<bool>();
+    if (const YAML::Node& n = node["enable_pruning"])
+      rhs.enable_pruning = n.as<bool>();
+    if (const YAML::Node& n = node["use_k_nearest"])
+      rhs.use_k_nearest = n.as<bool>();
+    if (const YAML::Node& n = node["max_number_of_goals"])
+      rhs.max_number_of_goals = n.as<unsigned int>();
+    return true;
+  }
+};
+
+//=========================== EITstarConfigurator ===========================
+template <>
+struct convert<tesseract::motion_planners::EITstarConfigurator>
+{
+  static Node encode(const tesseract::motion_planners::EITstarConfigurator& rhs)
+  {
+    Node node;
+    node["batch_size"] = rhs.batch_size;
+    node["initial_number_of_sparse_collision_checks"] = rhs.initial_number_of_sparse_collision_checks;
+    node["radius_factor"] = rhs.radius_factor;
+    node["suboptimality_factor"] = rhs.suboptimality_factor;
+    node["enable_pruning"] = rhs.enable_pruning;
+    node["track_approximate_solutions"] = rhs.track_approximate_solutions;
+    node["use_k_nearest"] = rhs.use_k_nearest;
+    node["max_number_of_goals"] = rhs.max_number_of_goals;
+    return node;
+  }
+
+  static bool decode(const Node& node, tesseract::motion_planners::EITstarConfigurator& rhs)
+  {
+    if (const YAML::Node& n = node["batch_size"])
+      rhs.batch_size = n.as<unsigned int>();
+    if (const YAML::Node& n = node["initial_number_of_sparse_collision_checks"])
+      rhs.initial_number_of_sparse_collision_checks = n.as<std::size_t>();
+    if (const YAML::Node& n = node["radius_factor"])
+      rhs.radius_factor = n.as<double>();
+    if (const YAML::Node& n = node["suboptimality_factor"])
+      rhs.suboptimality_factor = n.as<double>();
+    if (const YAML::Node& n = node["enable_pruning"])
+      rhs.enable_pruning = n.as<bool>();
+    if (const YAML::Node& n = node["track_approximate_solutions"])
+      rhs.track_approximate_solutions = n.as<bool>();
+    if (const YAML::Node& n = node["use_k_nearest"])
+      rhs.use_k_nearest = n.as<bool>();
+    if (const YAML::Node& n = node["max_number_of_goals"])
+      rhs.max_number_of_goals = n.as<unsigned int>();
+    return true;
+  }
+};
+
 //=========================== OMPLPlannerConfigurator ===========================
 template <>
 struct convert<std::vector<std::shared_ptr<const tesseract::motion_planners::OMPLPlannerConfigurator>>>
@@ -503,6 +624,27 @@ struct convert<std::vector<std::shared_ptr<const tesseract::motion_planners::OMP
           p_node["SPARSConfigurator"] = *planner;
           break;
         }
+        case tesseract::motion_planners::OMPLPlannerType::BITstar:
+        {
+          auto planner =
+              std::dynamic_pointer_cast<const tesseract::motion_planners::BITstarConfigurator>(ompl_configurator);
+          p_node["BITstarConfigurator"] = *planner;
+          break;
+        }
+        case tesseract::motion_planners::OMPLPlannerType::AITstar:
+        {
+          auto planner =
+              std::dynamic_pointer_cast<const tesseract::motion_planners::AITstarConfigurator>(ompl_configurator);
+          p_node["AITstarConfigurator"] = *planner;
+          break;
+        }
+        case tesseract::motion_planners::OMPLPlannerType::EITstar:
+        {
+          auto planner =
+              std::dynamic_pointer_cast<const tesseract::motion_planners::EITstarConfigurator>(ompl_configurator);
+          p_node["EITstarConfigurator"] = *planner;
+          break;
+        }
         default:
           throw std::runtime_error("Unsupported OMPLConfigurator");
       }
@@ -588,8 +730,45 @@ struct convert<std::vector<std::shared_ptr<const tesseract::motion_planners::OMP
         rhs.push_back(std::make_shared<tesseract::motion_planners::SPARSConfigurator>(
             n.as<tesseract::motion_planners::SPARSConfigurator>()));
       }
+      else if (const YAML::Node& n = planner["BITstarConfigurator"])
+      {
+        rhs.push_back(std::make_shared<tesseract::motion_planners::BITstarConfigurator>(
+            n.as<tesseract::motion_planners::BITstarConfigurator>()));
+      }
+      else if (const YAML::Node& n = planner["AITstarConfigurator"])
+      {
+        rhs.push_back(std::make_shared<tesseract::motion_planners::AITstarConfigurator>(
+            n.as<tesseract::motion_planners::AITstarConfigurator>()));
+      }
+      else if (const YAML::Node& n = planner["EITstarConfigurator"])
+      {
+        rhs.push_back(std::make_shared<tesseract::motion_planners::EITstarConfigurator>(
+            n.as<tesseract::motion_planners::EITstarConfigurator>()));
+      }
     }
 
+    return true;
+  }
+};
+
+//=========================== OMPLCostConvergence ===========================
+template <>
+struct convert<tesseract::motion_planners::OMPLCostConvergence>
+{
+  static Node encode(const tesseract::motion_planners::OMPLCostConvergence& rhs)
+  {
+    Node node;
+    node["solutions_window"] = rhs.solutions_window;
+    node["epsilon"] = rhs.epsilon;
+    return node;
+  }
+
+  static bool decode(const Node& node, tesseract::motion_planners::OMPLCostConvergence& rhs)
+  {
+    if (const YAML::Node& n = node["solutions_window"])
+      rhs.solutions_window = n.as<std::size_t>();
+    if (const YAML::Node& n = node["epsilon"])
+      rhs.epsilon = n.as<double>();
     return true;
   }
 };
@@ -608,6 +787,10 @@ struct convert<tesseract::motion_planners::OMPLSolverConfig>
     node["simplify_time"] = rhs.simplify_time;
     node["optimize"] = rhs.optimize;
     node["planners"] = rhs.planners;
+    if (rhs.cost_threshold.has_value())
+      node["cost_threshold"] = *rhs.cost_threshold;
+    if (rhs.cost_convergence)
+      node["cost_convergence"] = *rhs.cost_convergence;
 
     return node;
   }
@@ -627,6 +810,10 @@ struct convert<tesseract::motion_planners::OMPLSolverConfig>
       rhs.optimize = n.as<bool>();
     if (const YAML::Node& n = node["planners"])
       rhs.planners = n.as<std::vector<std::shared_ptr<const tesseract::motion_planners::OMPLPlannerConfigurator>>>();
+    if (const YAML::Node& n = node["cost_threshold"])
+      rhs.cost_threshold = n.as<double>();
+    if (const YAML::Node& n = node["cost_convergence"])
+      rhs.cost_convergence = n.as<tesseract::motion_planners::OMPLCostConvergence>();
     return true;
   }
 };
