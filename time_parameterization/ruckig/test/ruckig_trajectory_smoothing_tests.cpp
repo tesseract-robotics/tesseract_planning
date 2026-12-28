@@ -147,7 +147,7 @@ TEST_F(RuckigTrajectorySmoothingUnit, Example)  // NOLINT
             << new_position[2] << "\n";
 
   // Get some info about the position extrema of the trajectory
-  std::array<ruckig::PositionExtrema, 3> position_extrema = trajectory.get_position_extrema();
+  std::array<ruckig::Bound, 3> position_extrema = trajectory.get_position_extrema();
   std::cout << "Position extremas for DoF 4 are " << position_extrema[2].min << " (min) to " << position_extrema[2].max
             << " (max)\n";
 }

@@ -4,7 +4,10 @@ target_link_libraries(
   PRIVATE GTest::GTest
           GTest::Main
           time_parameterization_ruckig
-          time_parameterization_isp)
+          time_parameterization_isp
+          ruckig_static)
+target_include_directories(time_parameterization_ruckig_trajectory_smoothing_tests SYSTEM BEFORE
+                           PRIVATE "${RUCKIG_INCLUDE_DIR}")
 target_compile_options(time_parameterization_ruckig_trajectory_smoothing_tests
                        PRIVATE ${TESSERACT_COMPILE_OPTIONS_PRIVATE})
 target_compile_options(time_parameterization_ruckig_trajectory_smoothing_tests
