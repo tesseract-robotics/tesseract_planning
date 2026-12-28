@@ -41,18 +41,55 @@ struct RuckigTrajectorySmoothingCompositeProfile : public tesseract::common::Pro
   RuckigTrajectorySmoothingCompositeProfile();
   RuckigTrajectorySmoothingCompositeProfile(double duration_extension_fraction, double max_duration_extension_factor);
 
-  /** @brief The duration extension fraction */
+  /**
+   * @brief The factor a failing segment's duration is multiplied by before it is checked again
+   * @details Must be finite and greater than 1.
+   */
   double duration_extension_fraction{ 1.1 };
-  /** @brief The max duration extension factor */
+  /**
+   * @brief The largest factor a segment's duration is stretched by. Smoothing fails if a segment fails at it.
+   * @details Must be finite and at least 1. At 1 the program is checked and never stretched.
+   */
   double max_duration_extension_factor{ 10 };
 
-  /** @brief Indicate if overriding limits, otherwise manipulator limits will be used. */
+  /**
+   * @brief The factor the velocity limits are scaled by
+   * @details Must be greater than 0 and at most 1. Applies to the limits in use, overridden or not. Only stretching
+   * brings a waypoint velocity within the scaled limit, so a program with a velocity at the full limit needs this
+   * factor to be at least 1 / max_duration_extension_factor.
+   */
+  double max_velocity_scaling_factor{ 1 };
+  /**
+   * @brief The factor the acceleration limits are scaled by
+   * @details Must be greater than 0 and at most 1. Applies to the limits in use, overridden or not. Jerk limits are
+   * never scaled. Only stretching brings a waypoint acceleration within the scaled limit, so a program with an
+   * acceleration at the full limit needs this factor to be at least 1 / max_duration_extension_factor^2.
+   */
+  double max_acceleration_scaling_factor{ 1 };
+
+  /**
+   * @brief Indicate if overriding limits, otherwise manipulator limits will be used.
+   * @details The limits used, these or the manipulator's, must meet the conditions below. A joint without a jerk
+   * limit (infinite on both sides) must not have a zero acceleration limit on either side, nor an infinite velocity
+   * limit and an infinite acceleration limit, each on either side.
+   */
   bool override_limits{ false };
-  /** @brief The min/max velocities for each joint */
+  /**
+   * @brief The min/max velocities for each joint
+   * @details Requires min < 0 < max. Either may be infinite.
+   */
   Eigen::MatrixX2d velocity_limits;
-  /** @brief The min/max acceleration for each joint */
+  /**
+   * @brief The min/max acceleration for each joint
+   * @details Requires min <= 0 <= max. Either may be infinite. A zero limit holds the joint at a constant velocity.
+   */
   Eigen::MatrixX2d acceleration_limits;
-  /** @brief The min/max jerk for each joint */
+  /**
+   * @brief The min/max jerk for each joint
+   * @details Requires min <= 0 <= max. A negative max (unset) is rejected. Ruckig applies the tighter side,
+   * min(-min, max), in both directions. Zero holds the joint's acceleration constant, and +inf on both sides
+   * removes the jerk limit.
+   */
   Eigen::MatrixX2d jerk_limits;
 
   bool operator==(const RuckigTrajectorySmoothingCompositeProfile& rhs) const;

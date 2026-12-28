@@ -1,0 +1,2 @@
+# Apply patches byte for byte, whatever the checkout line endings
+*.patch -text
