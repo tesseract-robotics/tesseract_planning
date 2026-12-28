@@ -1,0 +1,198 @@
+From f1671e9c619504cc5578588bf283cea680f4fa15 Mon Sep 17 00:00:00 2001
+From: Roelof Oomen <roelof.oomen@tta-iso.com>
+Date: Mon, 30 Nov 2026 10:04:26 +0100
+Subject: [PATCH] Merge duplicate profiles when step 1 runs out of room
+
+Step 1 advanced into the next slot of a fixed-size profile array without a bound, writing past its end
+when more candidate profiles validate than the array holds. The surplus candidates are numerical
+duplicates: profiles of the same duration found by different profile types or directions.
+
+When the array is full, drop profiles whose duration repeats an earlier one to make room. If none
+repeats, fail step 1 instead of storing. Inputs that fit run the unchanged code.
+
+Durations count as equal within 256 * epsilon * max(1, t): calculate_block's largest tolerance up to
+1 s, relative beyond, since rounding grows with the duration. Direction is ignored, unlike
+calculate_block's four-profile case: duplicates of the same direction are what fill the array, and
+any of them passed the profile check for that duration.
+---
+ include/ruckig/block.hpp             | 22 ++++++++++++++++++++++
+ include/ruckig/position.hpp          | 16 ++++++++++++++++
+ include/ruckig/velocity.hpp          |  9 +++++++++
+ src/ruckig/position_second_step1.cpp |  4 ++++
+ src/ruckig/position_third_step1.cpp  |  4 ++++
+ src/ruckig/velocity_third_step1.cpp  |  4 ++++
+ 6 files changed, 59 insertions(+)
+
+diff --git a/include/ruckig/block.hpp b/include/ruckig/block.hpp
+index 0adc838..4b3340b 100644
+--- a/include/ruckig/block.hpp
++++ b/include/ruckig/block.hpp
+@@ -22,6 +22,28 @@ class Block {
+     }
+ 
+ public:
++    //! For a full profile array ending at profile: drop profiles whose duration repeats an earlier one and point
++    //! profile at the last one kept. Return false if no duration repeats.
++    template<class ProfileIter>
++    static bool merge_duplicate_profiles(ProfileIter& profile, size_t size) {
++        const ProfileIter first = profile - (size - 1);
++        ProfileIter last = first;
++        for (ProfileIter it = first; it <= profile; ++it) {
++            const double t = it->t_sum.back();
++            if (std::none_of(first, last, [t](const Profile& kept) {
++                return std::abs(kept.t_sum.back() - t) <= 256 * std::numeric_limits<double>::epsilon() * std::max(1.0, t);
++            })) {
++                *last++ = *it;
++            }
++        }
++        if (last > profile) {
++            return false;
++        }
++
++        profile = last - 1;
++        return true;
++    }
++
+     struct Interval {
+         double left, right; // [s]
+         Profile profile; // Profile corresponding to right (end) time
+diff --git a/include/ruckig/position.hpp b/include/ruckig/position.hpp
+index 2f23143..e93e242 100644
+--- a/include/ruckig/position.hpp
++++ b/include/ruckig/position.hpp
+@@ -3,6 +3,8 @@
+ #include <array>
+ #include <optional>
+ 
++#include <ruckig/block.hpp>
++
+ 
+ namespace ruckig {
+ 
+@@ -41,7 +43,14 @@ class PositionThirdOrderStep1 {
+     // Only for zero-limits case
+     bool time_all_single_step(Profile* profile, double vMax, double vMin, double aMax, double aMin, double jMax) const;
+ 
++    // Set when a found profile could not be stored; step 1 then fails
++    mutable bool profile_overflow {false};
++
+     inline void add_profile(ProfileIter& profile) const {
++        if (profile + 1 == valid_profiles.end() && !Block::merge_duplicate_profiles(profile, valid_profiles.size())) {
++            profile_overflow = true;
++            return;
++        }
+         const auto prev_profile = profile;
+         ++profile;
+         profile->set_boundary(*prev_profile);
+@@ -114,7 +123,14 @@ class PositionSecondOrderStep1 {
+     // Only for zero-limits case
+     bool time_all_single_step(Profile* profile, double vMax, double vMin, double aMax, double aMin) const;
+ 
++    // Set when a found profile could not be stored; step 1 then fails
++    mutable bool profile_overflow {false};
++
+     inline void add_profile(ProfileIter& profile) const {
++        if (profile + 1 == valid_profiles.end() && !Block::merge_duplicate_profiles(profile, valid_profiles.size())) {
++            profile_overflow = true;
++            return;
++        }
+         const auto prev_profile = profile;
+         ++profile;
+         profile->set_boundary(*prev_profile);
+diff --git a/include/ruckig/velocity.hpp b/include/ruckig/velocity.hpp
+index 467931c..173badb 100644
+--- a/include/ruckig/velocity.hpp
++++ b/include/ruckig/velocity.hpp
+@@ -3,6 +3,8 @@
+ #include <array>
+ #include <optional>
+ 
++#include <ruckig/block.hpp>
++
+ 
+ namespace ruckig {
+ 
+@@ -27,7 +29,14 @@ class VelocityThirdOrderStep1 {
+     // Only for zero-limits case
+     bool time_all_single_step(Profile* profile, double aMax, double aMin, double jMax) const;
+ 
++    // Set when a found profile could not be stored; step 1 then fails
++    mutable bool profile_overflow {false};
++
+     inline void add_profile(ProfileIter& profile) const {
++        if (profile + 1 == valid_profiles.end() && !Block::merge_duplicate_profiles(profile, valid_profiles.size())) {
++            profile_overflow = true;
++            return;
++        }
+         const auto prev_profile = profile;
+         ++profile;
+         profile->set_boundary(*prev_profile);
+diff --git a/src/ruckig/position_second_step1.cpp b/src/ruckig/position_second_step1.cpp
+index 23eddc3..83052c9 100644
+--- a/src/ruckig/position_second_step1.cpp
++++ b/src/ruckig/position_second_step1.cpp
+@@ -109,6 +109,7 @@ bool PositionSecondOrderStep1::get_profile(const Profile& input, Block& block) {
+ 
+     const ProfileIter start = valid_profiles.begin();
+     ProfileIter profile = start;
++    profile_overflow = false;
+     profile->set_boundary(input);
+ 
+     if (std::abs(vf) < DBL_EPSILON) {
+@@ -135,6 +136,9 @@ bool PositionSecondOrderStep1::get_profile(const Profile& input, Block& block) {
+     }
+ 
+ return_block:
++    if (profile_overflow) {
++        return false;
++    }
+     return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
+ }
+ 
+diff --git a/src/ruckig/position_third_step1.cpp b/src/ruckig/position_third_step1.cpp
+index 25c8543..c371f92 100644
+--- a/src/ruckig/position_third_step1.cpp
++++ b/src/ruckig/position_third_step1.cpp
+@@ -504,6 +504,7 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
+ 
+     const ProfileIter start = valid_profiles.begin();
+     ProfileIter profile = start;
++    profile_overflow = false;
+     profile->set_boundary(input);
+ 
+     if (std::abs(vf) < DBL_EPSILON && std::abs(af) < DBL_EPSILON) {
+@@ -560,6 +561,9 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
+     }
+ 
+ return_block:
++    if (profile_overflow) {
++        return false;
++    }
+     return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
+ }
+ 
+diff --git a/src/ruckig/velocity_third_step1.cpp b/src/ruckig/velocity_third_step1.cpp
+index 7b80032..76ef105 100644
+--- a/src/ruckig/velocity_third_step1.cpp
++++ b/src/ruckig/velocity_third_step1.cpp
+@@ -109,6 +109,7 @@ bool VelocityThirdOrderStep1::get_profile(const Profile& input, Block& block) {
+ 
+     const ProfileIter start = valid_profiles.begin();
+     ProfileIter profile = start;
++    profile_overflow = false;
+     profile->set_boundary(input);
+ 
+     if (std::abs(af) < DBL_EPSILON) {
+@@ -134,6 +135,9 @@ bool VelocityThirdOrderStep1::get_profile(const Profile& input, Block& block) {
+     }
+ 
+ return_block:
++    if (profile_overflow) {
++        return false;
++    }
+     return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
+ }
+ 
+-- 
+2.43.0
+
