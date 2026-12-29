@@ -45,10 +45,10 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_move_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_composite_profile.h>
-#include <tesseract/motion_planners/trajopt/profile/trajopt_osqp_solver_profile.h>
+#include <tesseract/motion_planners/trajopt/profile/trajopt_default_solver_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_composite_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_move_profile.h>
-#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_osqp_solver_profile.h>
+#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_solver_profile.h>
 #include <tesseract/motion_planners/utils.h>
 
 #include <tesseract/command_language/composite_instruction.h>
@@ -262,7 +262,7 @@ bool PickAndPlaceExample::run()
     trajopt_ifopt_composite_profile->smooth_jerks = true;
     trajopt_ifopt_composite_profile->jerk_coeff = Eigen::VectorXd::Constant(1, 1);
 
-    auto trajopt_ifopt_solver_profile = std::make_shared<TrajOptIfoptOSQPSolverProfile>();
+    auto trajopt_ifopt_solver_profile = createTrajOptIfoptDefaultSolverProfile();
     trajopt_ifopt_solver_profile->opt_params.max_iter = 100;
 
     profiles->addProfile(TRAJOPT_IFOPT_DEFAULT_NAMESPACE, "CARTESIAN", trajopt_ifopt_move_profile);
@@ -303,7 +303,7 @@ bool PickAndPlaceExample::run()
     trajopt_composite_profile->smooth_jerks = true;
     trajopt_composite_profile->jerk_coeff = Eigen::VectorXd::Constant(1, 1);
 
-    auto trajopt_solver_profile = std::make_shared<TrajOptOSQPSolverProfile>();
+    auto trajopt_solver_profile = createTrajOptDefaultSolverProfile();
     trajopt_solver_profile->opt_params.max_iter = 100;
 
     profiles->addProfile(TRAJOPT_DEFAULT_NAMESPACE, "CARTESIAN", trajopt_move_profile);

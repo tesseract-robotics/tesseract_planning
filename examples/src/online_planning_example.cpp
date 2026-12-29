@@ -39,7 +39,6 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <trajopt_sqp/ifopt_qp_problem.h>
 #include <trajopt_sqp/trajopt_qp_problem.h>
 #include <trajopt_sqp/trust_region_sqp_solver.h>
-#include <trajopt_sqp/osqp_eigen_solver.h>
 #include <trajopt_sqp/types.h>
 
 #include <trajopt_ifopt/constraints/cartesian_position_constraint.h>
@@ -59,6 +58,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/examples/online_planning_example.h>
+
+#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_solver_profile.h>
 
 #include <tesseract/common/joint_state.h>
 
@@ -288,10 +289,10 @@ tesseract::common::JointTrajectory getJointTrajectory(boost::uuids::uuid uuid,
   return joint_traj;
 }
 
-void OnlinePlanningExample::updateAndPlotTrajectory(const Eigen::VectorXd& osqp_vals)
+void OnlinePlanningExample::updateAndPlotTrajectory(const Eigen::VectorXd& solution_vals)
 {
   // Update manipulator joint values
-  Eigen::Map<const tesseract::common::TrajArray> trajectory(osqp_vals.data(), steps_, 8);
+  Eigen::Map<const tesseract::common::TrajArray> trajectory(solution_vals.data(), steps_, 8);
   current_trajectory_.block(0, 0, steps_, 8) = trajectory;
 
   // Convert to joint trajectory
@@ -310,20 +311,21 @@ void OnlinePlanningExample::updateAndPlotTrajectory(const Eigen::VectorXd& osqp_
 bool OnlinePlanningExample::onlinePlan()
 {
   // Setup Solver
-  auto qp_solver = std::make_shared<trajopt_sqp::OSQPEigenSolver>();
-  trajopt_sqp::TrustRegionSQPSolver solver(qp_solver);
+  // Solve with the QP solver the TrajOpt Ifopt planner defaults to; QP-level output stays off in the online loop
+  std::unique_ptr<trajopt_sqp::TrustRegionSQPSolver> solver =
+      tesseract::motion_planners::createTrajOptIfoptDefaultSolverProfile()->create(false);
 
   // Adjust this to be larger to adapt quicker but more jerkily
-  //  solver.init(qp_problem);
-  solver.verbose = true;
-  solver.solve(nlp_);
-  Eigen::VectorXd x = solver.getResults().best_var_vals;
+  //  solver->init(qp_problem);
+  solver->verbose = true;
+  solver->solve(nlp_);
+  Eigen::VectorXd x = solver->getResults().best_var_vals;
   updateAndPlotTrajectory(x);
   if (plotter_ != nullptr)
     plotter_->waitForInput("View global trajectory. Hit enter to run online planner.");
 
-  solver.params.initial_trust_box_size = box_size_;
-  solver.init(nlp_);
+  solver->params.initial_trust_box_size = box_size_;
+  solver->init(nlp_);
 
   tesseract::common::getLogger()->set_level(spdlog::level::info);
 
@@ -378,10 +380,10 @@ bool OnlinePlanningExample::onlinePlan()
     //    nlp_->setup();
 
     // Reset the box size because now the trust region loop is being ran and it can go to zero
-    solver.params.initial_trust_box_size = box_size_;
+    solver->params.initial_trust_box_size = box_size_;
 
     // Initialize the solver
-    solver.init(nlp_);
+    solver->init(nlp_);
 
     // Loop over the updates because the visualization is slow
     int num_steps = 1;
@@ -389,15 +391,15 @@ bool OnlinePlanningExample::onlinePlan()
     {
       // Step the SQP Solver
       // This will convexify cost and constraints and run the trust region loop
-      solver.stepSQPSolver();
+      solver->stepSQPSolver();
 
       /** @todo Should check status here and maybe solve global plan again */
 
       // Update the results
-      x = solver.getResults().best_var_vals;
+      x = solver->getResults().best_var_vals;
 
       // Rest box size because now the trust region loop is being ran and it can go to zero
-      solver.setBoxSize(box_size_);
+      solver->setBoxSize(box_size_);
     }
 
     auto stop = steady_clock::now();

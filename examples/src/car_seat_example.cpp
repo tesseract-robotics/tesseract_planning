@@ -64,11 +64,11 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/task_composer/task_composer_plugin_factory.h>
 
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_composite_profile.h>
+#include <tesseract/motion_planners/trajopt/profile/trajopt_default_solver_profile.h>
 #include <tesseract/motion_planners/trajopt/profile/trajopt_default_move_profile.h>
-#include <tesseract/motion_planners/trajopt/profile/trajopt_osqp_solver_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_composite_profile.h>
 #include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_move_profile.h>
-#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_osqp_solver_profile.h>
+#include <tesseract/motion_planners/trajopt_ifopt/profile/trajopt_ifopt_default_solver_profile.h>
 #include <tesseract/motion_planners/utils.h>
 
 #include <tesseract/visualization/visualization.h>
@@ -303,7 +303,7 @@ bool CarSeatExample::run()
     trajopt_ifopt_move_profile->joint_cost_config.enabled = false;
     trajopt_ifopt_move_profile->joint_constraint_config.enabled = true;
 
-    auto trajopt_ifopt_solver_profile = std::make_shared<TrajOptIfoptOSQPSolverProfile>();
+    auto trajopt_ifopt_solver_profile = createTrajOptIfoptDefaultSolverProfile();
     trajopt_ifopt_solver_profile->opt_params.max_iter = 200;
     trajopt_ifopt_solver_profile->opt_params.min_approx_improve = 1e-3;
     trajopt_ifopt_solver_profile->opt_params.min_trust_box_size = 1e-3;
@@ -334,7 +334,7 @@ bool CarSeatExample::run()
     trajopt_move_profile->joint_cost_config.enabled = false;
     trajopt_move_profile->joint_constraint_config.enabled = true;
 
-    auto trajopt_solver_profile = std::make_shared<TrajOptOSQPSolverProfile>();
+    auto trajopt_solver_profile = createTrajOptDefaultSolverProfile();
     trajopt_solver_profile->opt_params.max_iter = 200;
     trajopt_solver_profile->opt_params.min_approx_improve = 1e-3;
     trajopt_solver_profile->opt_params.min_trust_box_size = 1e-3;
